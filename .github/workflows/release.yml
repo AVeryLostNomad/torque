@@ -72,14 +72,14 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ env.BUN_VERSION }}
+          bun-download-url: ${{ runner.os == 'Windows' && format('https://github.com/oven-sh/bun/releases/download/bun-v{0}/bun-windows-x64-baseline.zip', env.BUN_VERSION) || '' }}
       - run: bun install --frozen-lockfile
       - name: Set up Windows SDK and MSVC
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
-      - name: Set up macOS icon generation
-        if: runner.os == 'macOS'
-        run: command -v rsvg-convert || brew install librsvg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
       - name: Package app, bundled engine and installer
         run: bun --no-env-file tools/package.ts ${{ matrix.platform }} --installer
       - name: Check mounted app and portable archive
@@ -164,5 +164,11 @@ jobs:
           for file in "${files[@]}"; do test -s "$file"; done
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$TAG" --target "$GITHUB_SHA" --latest --title "Torque $TAG" \
-            --notes 'Download the desktop installer for your platform at https://trytorque.dev/download. ZIPs contain the complete portable app. The separate torque-hub binaries are only for self-hosting.' \
-            "${files[@]}" SHA256SUMS
+            "${files[@]}" SHA256SUMS --notes-file - <<'NOTES'
+          [Download Torque and connect a computer](https://trytorque.dev/download)
+          
+          - **macOS:** Open the DMG for Apple silicon (`arm64`) or Intel (`x64`) and drag Torque to Applications.
+          - **Windows:** Run `Torque-Windows-x64-Setup.exe`, or extract the whole portable ZIP and launch `Torque.exe`.
+          
+          The desktop downloads include the engine. The `torque-hub` binaries are only for self-hosting. Verify downloads against `SHA256SUMS`. These macOS builds are not notarized and the Windows installer is unsigned.
+          NOTES

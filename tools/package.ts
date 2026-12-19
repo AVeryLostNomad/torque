@@ -14,13 +14,15 @@ mkdirSync(dist, { recursive: true })
 const run = (cmd: string, args: string[], cwd = root) => execFileSync(cmd, args, { cwd, stdio: 'inherit' })
 function compile(entry: string, output: string, target: string) {
   const runtime = target === 'windows-x64' || target === 'linux-x64' ? `${target}-baseline` : target
+  // Windows release runners already use baseline Bun. Reuse it instead of fetching another executable.
+  const nativeWindows = target === 'windows-x64' && process.platform === 'win32' && process.arch === 'x64'
   run(process.execPath, [
     'build',
     entry,
     '--compile',
     '--no-compile-autoload-dotenv',
     '--no-compile-autoload-bunfig',
-    `--target=bun-${runtime}`,
+    ...(nativeWindows ? [] : [`--target=bun-${runtime}`]),
     '--outfile',
     output,
   ])
@@ -67,7 +69,8 @@ function desktop() {
       for (const size of [16, 32, 128, 256, 512])
         for (const scale of [1, 2]) {
           const filename = join(set, `icon_${size}x${size}${scale === 2 ? '@2x' : ''}.png`)
-          run('rsvg-convert', ['-w', String(size * scale), 'assets/app.svg', '-o', filename])
+          const pixels = String(size * scale)
+          run('sips', ['-s', 'format', 'png', '-z', pixels, pixels, 'assets/app.svg', '--out', filename])
         }
       run('iconutil', ['-c', 'icns', set, '-o', join(resources, 'Torque.icns')])
     } finally {
