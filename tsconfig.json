@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "lib": ["esnext", "dom", "dom.iterable"],
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    "types": ["bun"],
+    "skipLibCheck": true,
+    "strict": true
+  },
+  "include": ["engine/**/*.ts", "tools/**/*.ts", "cloud/*.ts", "neon.ts"]
+}

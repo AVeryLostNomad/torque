@@ -1,0 +1,14 @@
+{
+  "name": "torque-hub",
+  "main": "dist/hub/worker.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-11-15",
+  "compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{"pattern":"trytorque.dev","custom_domain":true}],
+  "hyperdrive": [{"binding":"HYPERDRIVE","id":"5d66b62da7104b7c9660c37555509583"}],
+  "triggers": {"crons":["*/5 * * * *"]},
+  "keep_vars": true,
+  "build": {"command":"npm run build:cloud"}
+}

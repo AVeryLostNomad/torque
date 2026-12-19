@@ -1,0 +1,120 @@
+import type { Member, Repo, Role } from '../types.ts'
+import { checkLogin, checkRepo, json, numericId, pages, rest } from './api.ts'
+
+export { deviceLogin, ghToken } from './auth.ts'
+export { identity } from './api.ts'
+export { file, files } from './files.ts'
+export { boards, issues, moveCard } from './projects.ts'
+
+type Permissions = { admin?: boolean; maintain?: boolean; push?: boolean; triage?: boolean; pull?: boolean }
+type Repository = {
+  id: number
+  full_name: string
+  default_branch: string
+  private: boolean
+  visibility?: string
+  permissions?: Permissions
+  description: string | null
+  updated_at: string | null
+}
+type Collaborator = { id: number; login: string; type: string; permissions?: Permissions; role_name: string }
+
+function role(permissions?: Permissions): Role | undefined {
+  if (permissions?.admin === true) return 'owner'
+  if (permissions?.maintain === true || permissions?.push === true) return 'editor'
+  if (permissions?.triage === true || permissions?.pull === true) return 'viewer'
+}
+
+function asRepo(row: Repository, role: Role): Repo {
+  return {
+    id: numericId(row.id),
+    fullName: checkRepo(row.full_name),
+    defaultBranch: row.default_branch,
+    private: row.private,
+    role,
+    description: row.description ?? undefined,
+    updatedAt: row.updated_at ?? undefined,
+  }
+}
+
+const affiliated = '/user/repos?affiliation=owner,collaborator,organization_member&sort=full_name'
+
+export async function repos(token: string, signal?: AbortSignal): Promise<Repo[]> {
+  const result: Repo[] = []
+  for await (const page of pages<Repository>(token, affiliated, signal)) {
+    for (const row of page) {
+      const access = role(row.permissions)
+      if (access) result.push(asRepo(row, access))
+    }
+  }
+  return result
+}
+
+export async function repository(token: string, repo: string, signal?: AbortSignal): Promise<Repo> {
+  const row = await json<Repository>(await rest(token, `/repos/${checkRepo(repo)}`, signal))
+  const access = role(row.permissions)
+  if (!access || row.full_name.toLowerCase() !== repo.toLowerCase()) throw new Error('No GitHub repository access')
+  // GET /repos reports pull even for strangers on public repositories. Check
+  // explicit affiliation by immutable ID before admitting a read-only viewer.
+  if (access === 'viewer' && (!row.private || row.visibility === 'internal') && !row.permissions?.triage) {
+    for await (const page of pages<Repository>(token, affiliated, signal)) {
+      if (page.some((candidate) => candidate.id === row.id)) return asRepo(row, access)
+    }
+    throw new Error('GitHub repository membership required')
+  }
+  return asRepo(row, access)
+}
+
+export async function collaborators(token: string, repo: string, signal?: AbortSignal): Promise<Member[]> {
+  const result: Member[] = []
+  for await (const page of pages<Collaborator>(
+    token,
+    `/repos/${checkRepo(repo)}/collaborators?affiliation=all`,
+    signal
+  )) {
+    for (const user of page) {
+      if (user.type !== 'User') continue
+      const access = role(user.permissions) ?? collaboratorRole(user.role_name)
+      result.push({ login: checkLogin(user.login), id: numericId(user.id), role: access })
+    }
+  }
+  return result
+}
+
+function collaboratorRole(name: string): Role {
+  switch (name) {
+    case 'admin':
+      return 'owner'
+    case 'maintain':
+    case 'write':
+    case 'push':
+      return 'editor'
+    case 'moderate':
+    case 'triage':
+    case 'read':
+    case 'pull':
+      return 'viewer'
+    default:
+      throw new Error('Missing GitHub collaborator permissions')
+  }
+}
+
+export async function invite(
+  token: string,
+  repo: string,
+  login: string,
+  role: Role,
+  signal?: AbortSignal
+): Promise<void> {
+  const path = `/repos/${checkRepo(repo)}`
+  checkLogin(login)
+  if (role !== 'owner' && role !== 'editor' && role !== 'viewer') throw new Error('Invalid collaborator role')
+  if (role !== 'editor') {
+    // Personal repositories always grant push; never silently upgrade a viewer.
+    const { owner } = await json<{ owner: { type: string } }>(await rest(token, path, signal))
+    if (owner.type !== 'Organization') throw new Error('Personal GitHub repositories only support editor invitations')
+  }
+  const permission = { owner: 'admin', editor: 'push', viewer: 'pull' }[role]
+  const response = await rest(token, `${path}/collaborators/${login}`, signal, { method: 'PUT', data: { permission } })
+  await response.body?.cancel()
+}

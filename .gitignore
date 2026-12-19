@@ -1,0 +1,12 @@
+/target/
+/dist/
+/node_modules/
+/.torque/
+/.impeccable/
+.env
+.env.*
+!.env.example
+*.sqlite*
+*.log
+.DS_Store
+.neon

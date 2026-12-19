@@ -1,0 +1,87 @@
+export type Provider = 'codex' | 'claude' | 'agy' | 'omp'
+export type Role = 'owner' | 'editor' | 'viewer'
+export type Member = { id?: number; login: string; role: Role }
+export type Repo = {
+  id?: number
+  fullName: string
+  defaultBranch: string
+  private: boolean
+  role: Role
+  description?: string
+  updatedAt?: string
+}
+export type FileEntry = { name: string; path: string; type: 'file' | 'dir' | 'other'; size?: number }
+export type FileContent = { path: string; text?: string; image?: Picture; truncated?: boolean; binary?: boolean }
+export type Board = {
+  id: string
+  title: string
+  number: number
+  url: string
+  statusField: string
+  columns: { id: string; name: string }[]
+  cards: Card[]
+}
+export type Card = {
+  id: string
+  title: string
+  number?: number
+  body?: string
+  status?: string
+  url?: string
+  repo?: string
+}
+export type Picture = { mime: string; base64: string; name?: string }
+export type Device = {
+  id: string
+  login: string
+  name: string
+  os: string
+  arch: string
+  cpu: string
+  cores: number
+  memoryGB: number
+  gpu: string
+  providers: Provider[]
+  online: boolean
+  accepting: boolean
+}
+export type Activity = {
+  kind: 'text' | 'tool' | 'result' | 'error' | 'image' | 'status'
+  text: string
+  title?: string
+  image?: Picture
+  id?: string
+}
+export type HarnessRequest = {
+  provider: Provider
+  model: string
+  cwd: string
+  prompt: string
+  images: Picture[]
+  system: string
+  signal: AbortSignal
+  emit: (event: Activity) => void
+  mcp: { command: string; args: string[]; env: Record<string, string> }
+  env?: Record<string, string>
+  approve: (title: string, detail: string) => Promise<boolean>
+}
+export type Tree = { path: string; branch: string; head: string; detached?: boolean; locked?: boolean }
+export type Change = { path: string; index: string; work: string; from?: string; protected?: boolean }
+export type GitState = { root: string; branch: string; head: string; remote?: string; trees: Tree[]; changes: Change[] }
+export type PreviewTarget = { kind: 'web' | 'ios' | 'window' | 'image'; value: string; label?: string }
+export type Interaction =
+  | { kind: 'click' | 'inspect' | 'move'; x: number; y: number }
+  | { kind: 'scroll'; x: number; y: number; dy: number }
+  | { kind: 'type' | 'key'; text: string }
+  | { kind: 'crop'; x: number; y: number; width: number; height: number }
+  | { kind: 'reload' | 'back' }
+  | { kind: 'snapshot' }
+export type Inspection = { text: string; image?: Picture }
+export type VaultVersion = {
+  id: string
+  author: string
+  at: number
+  content: string
+  privateKeys: string[]
+  changed: string[]
+}

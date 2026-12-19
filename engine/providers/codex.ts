@@ -1,0 +1,181 @@
+import { homedir } from 'node:os'
+import { realpath } from 'node:fs/promises'
+import { isAbsolute, join, relative, sep } from 'node:path'
+import type { HarnessRequest } from '../types.ts'
+import { Activities, approve } from './activity.ts'
+import type { Frame, Protocol } from './process.ts'
+
+async function generatedImage(item: Frame, req: HarnessRequest, events: Activities) {
+  if (item.result && events.image(item.result, undefined, item.id)) return true
+  // Recent versions can return a fileId + savedPath rather than inline bytes.
+  // Never follow paths from assistant prose, or outside the two native stores.
+  if (!item.savedPath || !isAbsolute(item.savedPath)) return false
+  const path = await realpath(item.savedPath).catch(() => undefined)
+  if (!path) return false
+  const home = req.env?.CODEX_HOME || process.env.CODEX_HOME || join(homedir(), '.codex')
+  for (const dir of [join(home, 'generated_images'), req.cwd]) {
+    const root = await realpath(dir).catch(() => undefined)
+    if (!root) continue
+    const child = relative(root, path)
+    if (isAbsolute(child) || child === '..' || child.startsWith(`..${sep}`)) continue
+    const file = Bun.file(path)
+    if (file.size > 0 && file.size <= 32 * 1024 * 1024)
+      return events.image((await file.bytes()).toBase64(), undefined, item.id)
+  }
+  return false
+}
+
+async function permission(method: string, p: Frame, req: HarnessRequest) {
+  switch (method) {
+    case 'item/commandExecution/requestApproval':
+    case 'item/fileChange/requestApproval': {
+      const title = method.includes('fileChange') ? 'Allow file changes?' : 'Allow command?'
+      return { decision: (await approve(req, title, p)) ? 'accept' : 'decline' }
+    }
+    case 'item/permissions/requestApproval':
+      return {
+        permissions: (await approve(req, 'Grant permissions for this turn?', p)) ? p.permissions : {},
+        scope: 'turn',
+      }
+    case 'mcpServer/elicitation/request': {
+      const accepted =
+        p.mode === 'form' &&
+        !p.requestedSchema?.required?.length &&
+        (await approve(req, `Allow request from ${p.serverName}?`, p.message))
+      return { action: accepted ? 'accept' : 'decline', content: accepted ? {} : null, _meta: null }
+    }
+    case 'item/tool/requestUserInput':
+      req.emit({ kind: 'status', text: (p.questions || []).map((q: Frame) => q.question).join('\n') })
+      return { answers: {} }
+  }
+}
+
+export function codex(req?: HarnessRequest): Protocol {
+  const events = req && new Activities(req)
+  let threadId: string | undefined
+  let turnId: string | undefined
+  const streamed = new Set<string>()
+  const changes = new Map<string, unknown>()
+  const models: string[] = []
+  return {
+    start(send) {
+      send({
+        id: 1,
+        method: 'initialize',
+        params: {
+          clientInfo: { name: 'torque', title: 'Torque', version: '0.1.0' },
+          capabilities: { experimentalApi: false, requestAttestation: false, requiredHumanApproval: true },
+        },
+      })
+    },
+    cancel: () => (threadId && turnId ? { id: 4, method: 'turn/interrupt', params: { threadId, turnId } } : undefined),
+    async receive({ id, method, params: p, result, error }, send) {
+      if (error) throw new Error(error.message)
+      if (id != null && method) {
+        const details = method === 'item/fileChange/requestApproval' ? { ...p, changes: changes.get(p.itemId) } : p
+        const answer = req && (await permission(method, details, req))
+        send(answer ? { id, result: answer } : { id, error: { code: -32601, message: 'Unsupported host request' } })
+        return
+      }
+      if (id === 1) {
+        send({ method: 'initialized', params: {} })
+        if (!req) send({ id: 2, method: 'model/list', params: {} })
+        else
+          send({
+            id: 2,
+            method: 'thread/start',
+            params: {
+              cwd: req.cwd,
+              ephemeral: true,
+              approvalPolicy: 'on-request',
+              sandbox: 'workspace-write',
+              approvalsReviewer: 'user',
+              developerInstructions: req.system,
+              model: req.model === 'default' ? undefined : req.model || undefined,
+              config: { mcp_servers: { torque: req.mcp } },
+            },
+          })
+        return
+      }
+      if (!req || !events) {
+        if (id !== 2) return
+        for (const row of result.data) if (!row.hidden) models.push(row.model || row.id)
+        if (!result.nextCursor) return models
+        send({ id: 2, method: 'model/list', params: { cursor: result.nextCursor } })
+        return
+      }
+      if (id === 2) {
+        threadId = result.thread.id
+        const input = [
+          { type: 'text', text: req.prompt, text_elements: [] },
+          ...req.images.map((image) => ({ type: 'image', url: `data:${image.mime};base64,${image.base64}` })),
+        ]
+        send({ id: 3, method: 'turn/start', params: { threadId, input } })
+        return
+      }
+      if (id === 3) turnId = result.turn.id
+      if (!threadId || p?.threadId !== threadId) return
+      if (method === 'turn/started') turnId = p.turn.id
+      if (method === 'turn/completed' && (!turnId || turnId === p.turn.id)) {
+        if (p.turn.status !== 'completed') throw new Error(p.turn.error?.message || `Codex turn ${p.turn.status}`)
+        return []
+      }
+      if (method === 'error' && !p.willRetry) throw new Error(p.error.message)
+      if (method === 'item/agentMessage/delta' && p.delta) {
+        streamed.add(p.itemId)
+        events.text(p.delta)
+      }
+      const done = method === 'item/completed'
+      if (!done && method !== 'item/started') return
+      const item = p.item
+      const failed = item.status === 'failed' || item.status === 'declined' || item.success === false
+      switch (item.type) {
+        case 'agentMessage':
+          if (done && !streamed.has(item.id)) events.text(item.text)
+          break
+        case 'imageGeneration': {
+          events.tool(item.id, 'Generate image', item.revisedPrompt)
+          if (!done) break
+          const shown = !failed && (await generatedImage(item, req, events))
+          events.result(
+            item.id,
+            shown
+              ? item.revisedPrompt || 'Generated image'
+              : item.failure ||
+                  item.savedPath ||
+                  (item.fileId ? `Image ${item.fileId} has no local copy` : 'Image generation failed'),
+            !shown
+          )
+          break
+        }
+        case 'commandExecution':
+          events.tool(item.id, 'Command', item.command)
+          if (done) events.result(item.id, item.aggregatedOutput || item.status, failed || !!item.exitCode)
+          break
+        case 'mcpToolCall':
+        case 'dynamicToolCall':
+        case 'collabAgentToolCall':
+          events.tool(item.id, item.tool, item.arguments ?? item.prompt)
+          if (done)
+            events.result(
+              item.id,
+              item.error ?? item.result?.content ?? item.contentItems ?? item.agentsStates ?? item.status,
+              failed
+            )
+          break
+        case 'fileChange':
+          events.tool(item.id, 'File changes', item.changes)
+          if (done) {
+            changes.delete(item.id)
+            events.result(item.id, item.status, failed)
+          } else changes.set(item.id, item.changes)
+          break
+        case 'webSearch':
+        case 'imageView':
+          events.tool(item.id, item.type === 'webSearch' ? 'Web search' : 'View image', item.query ?? item.path)
+          if (done) events.result(item.id, item.action ?? item.status, failed)
+          break
+      }
+    },
+  }
+}

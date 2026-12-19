@@ -1,0 +1,187 @@
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { delimiter, isAbsolute, join } from 'node:path'
+import type { HarnessRequest, Provider } from '../types.ts'
+import { publicSetting } from '../agent/roles.ts'
+
+// Only the native CLI wire formats cross this boundary. Never evaluate output or
+// interpret an agent's text as a protocol message.
+export type Frame = Record<string, any>
+export type Send = (frame: Frame) => void
+export type Protocol = {
+  start?: (send: Send) => void
+  receive: (message: Frame, send: Send) => Promise<string[] | void>
+  cancel?: () => Frame | undefined
+}
+
+const windows = process.platform === 'win32'
+const home = homedir()
+const local = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local')
+const directories = [
+  ...(process.env.PATH || '').split(delimiter).filter(isAbsolute),
+  join(home, '.local', 'bin'),
+  join(home, '.bun', 'bin'),
+  join(home, '.cargo', 'bin'),
+  ...(windows
+    ? [
+        join(local, 'agy', 'bin'),
+        join(local, 'Microsoft', 'WinGet', 'Links'),
+        join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'npm'),
+        join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs'),
+      ]
+    : [
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        '/Applications/Codex.app/Contents/Resources',
+        join(home, 'Applications/Codex.app/Contents/Resources'),
+      ]),
+]
+function searchPath() {
+  return [...new Set([...directories, ...(process.env.PATH || '').split(delimiter).filter(isAbsolute)])].join(delimiter)
+}
+
+export function command(provider: Exclude<Provider, 'omp'>): string[] | undefined {
+  const path = Bun.which(windows ? `${provider}.exe` : provider, { PATH: searchPath() })
+  if (path && isAbsolute(path)) return [path]
+  if (!windows || provider === 'agy') return
+  // Don't pass arguments through a .cmd shim. Launch the installed entry point directly.
+  const entry = {
+    codex: '@openai/codex/bin/codex.js',
+    claude: '@anthropic-ai/claude-code/cli.js',
+  }[provider]
+  for (const dir of directories) {
+    const root = join(dir, 'node_modules')
+    const native = join(root, '@anthropic-ai/claude-code/bin/claude.exe')
+    if (provider === 'claude' && existsSync(native)) return [native]
+    const script = join(root, entry)
+    if (!existsSync(script)) continue
+    const runtime = Bun.which('node.exe', { PATH: searchPath() })
+    if (runtime) return [runtime, script]
+  }
+}
+
+export const setup = {
+  codex: 'Install or update Codex CLI and run `codex login` with your ChatGPT account.',
+  claude: 'Install or update Claude Code and run `claude auth login`.',
+  agy: 'Install or update Antigravity CLI (agy acp) and sign in with `agy`.',
+}
+
+export function redact(text: string, req?: Partial<Pick<HarnessRequest, 'env' | 'mcp'>>) {
+  if (!req) return text
+  for (const [name, value] of [...Object.entries(req.env || {}), ...Object.entries(req.mcp?.env || {})]) {
+    if (value && !publicSetting(name) && text.includes(value)) text = text.replaceAll(value, '[redacted]')
+  }
+  return text
+}
+
+async function terminate(proc: Bun.Subprocess, cancelled: boolean) {
+  // Give the protocol a bounded opportunity to cancel tools and disconnect MCP.
+  if (proc.exitCode === null && !proc.signalCode) await Promise.race([proc.exited, Bun.sleep(cancelled ? 200 : 500)])
+  if (windows && proc.exitCode === null && !proc.signalCode) {
+    const taskkill = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
+    if (existsSync(taskkill)) {
+      const killer = Bun.spawn([taskkill, '/PID', String(proc.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: ['ignore', 'ignore', 'ignore'],
+        timeout: 2000,
+      })
+      await killer.exited
+    }
+  } else if (!windows) {
+    // The process group can survive its leader, e.g. a hung stdio server.
+    try {
+      process.kill(-proc.pid, 'SIGKILL')
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e
+    }
+  }
+  if (proc.exitCode === null && !proc.signalCode) proc.kill('SIGKILL')
+  await proc.exited
+}
+
+export async function communicate(cmd: string[], cwd: string, wire: Protocol, req?: HarnessRequest): Promise<string[]> {
+  req?.signal.throwIfAborted()
+  const proc = Bun.spawn(cmd, {
+    cwd,
+    env: { ...process.env, PATH: searchPath(), ...req?.env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    detached: !windows,
+  })
+  const stop = Promise.withResolvers<never>()
+  const abort = () => stop.reject(new DOMException('Cancelled', 'AbortError'))
+  req?.signal.addEventListener('abort', abort, { once: true })
+  const timeout = () => stop.reject(new Error(`${cmd[0]} stopped responding`))
+  const deadline = setTimeout(timeout, req ? 2 * 60 * 60_000 : 15_000)
+  let idle = setTimeout(timeout, 90_000)
+  let finished = false
+  let stderr = ''
+  const errors = (async () => {
+    const decoder = new TextDecoder()
+    for await (const chunk of proc.stderr) stderr = (stderr + decoder.decode(chunk, { stream: true })).slice(-4096)
+  })().catch(stop.reject)
+  const send: Send = (frame) => {
+    if (finished) return
+    proc.stdin.write(JSON.stringify(frame) + '\n')
+    const flush = proc.stdin.flush()
+    if (typeof flush !== 'number') void flush.catch(stop.reject)
+  }
+  async function read() {
+    wire.start?.(send)
+    const decoder = new TextDecoder()
+    let pending = ''
+    async function line(raw: string) {
+      if (!raw.trim()) return
+      let frame: Frame
+      try {
+        frame = JSON.parse(raw)
+      } catch {
+        throw new Error('Unexpected CLI output; update the installed CLI.')
+      }
+      clearTimeout(idle)
+      idle = setTimeout(timeout, 10 * 60_000)
+      return wire.receive(frame, send)
+    }
+    for await (const chunk of proc.stdout) {
+      if (finished) break
+      const text = decoder.decode(chunk, { stream: true })
+      let offset = 0
+      // Only scan new bytes: image frames can span thousands of pipe reads.
+      for (let end = text.indexOf('\n'); end >= 0; end = text.indexOf('\n', offset)) {
+        const result = await line(pending + text.slice(offset, end))
+        if (result) return result
+        if (finished) break
+        pending = ''
+        offset = end + 1
+      }
+      pending += text.slice(offset)
+      if (pending.length > 64 * 1024 * 1024) throw new Error('CLI frame exceeded 64 MiB')
+    }
+    if (!finished && pending) {
+      const result = await line(pending + decoder.decode())
+      if (result) return result
+    }
+    await Promise.race([errors, Bun.sleep(100)])
+    throw new Error(`CLI closed before completing the request${stderr.trim() ? ': ' + stderr.trim() : ''}`)
+  }
+  let success = false
+  try {
+    const result = await Promise.race([read(), stop.promise])
+    success = true
+    return result
+  } finally {
+    finished = true
+    req?.signal.removeEventListener('abort', abort)
+    clearTimeout(deadline)
+    clearTimeout(idle)
+    const cancel = !success && wire.cancel?.()
+    try {
+      if (cancel && proc.exitCode === null) proc.stdin.write(JSON.stringify(cancel) + '\n')
+      await Promise.race([Promise.resolve(proc.stdin.end()), Bun.sleep(100)])
+    } catch (e) {
+      if (!['EPIPE', 'EBADF'].includes((e as NodeJS.ErrnoException).code || '')) throw e
+    } finally {
+      await terminate(proc, !success)
+    }
+  }
+}

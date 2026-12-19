@@ -1,0 +1,27 @@
+import type { DirectRequest } from './contracts.ts'
+import type { Controls } from './loop/controls.ts'
+
+export const roleName = /^MODEL_(?:DEFAULT|CHAT|PLAN|REVIEW|VISION|ADVISOR|TASK|FAST|DEEP|COMPACT|FALLBACK)$/
+
+export function publicSetting(name: string) {
+  return (
+    roleName.test(name) ||
+    /^(?:OPENAI_(?:BASE_URL|MODEL|FORMAT)|AZURE_OPENAI_(?:RESOURCE|DEPLOYMENT)|GOOGLE_CLOUD_(?:LOCATION|PROJECT)|AWS_REGION)$/.test(
+      name
+    )
+  )
+}
+
+export function selectModel(req: DirectRequest, turn: Controls) {
+  if (req.model && req.model !== 'default') return req.model
+  const env = req.env ?? {}
+  if (req.images.length && env.MODEL_VISION) return env.MODEL_VISION
+  if (turn.mode !== 'code') {
+    const role = env[`MODEL_${turn.mode.toUpperCase()}`]
+    if (role) return role
+  }
+  if (req.delegated && env.MODEL_TASK) return env.MODEL_TASK
+  if (turn.effort === 'low' && env.MODEL_FAST) return env.MODEL_FAST
+  if (turn.effort === 'high' && env.MODEL_DEEP) return env.MODEL_DEEP
+  return env.MODEL_DEFAULT || 'default'
+}
