@@ -166,6 +166,21 @@ input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px 
 #auth-submit { margin-top: 24px; width: 100%; min-height: 48px; font-size: 1rem; }
 #auth-submit svg { height: 21px; width: 21px; fill: currentColor; stroke: none; }
 #auth-submit[aria-busy] svg { display: none; }
+.get-app {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  border-top: 1px solid var(--line);
+  margin-top: 24px;
+  padding-top: 19px;
+  font-size: 0.93rem;
+  color: var(--muted);
+}
+.get-app a { gap: 5px; }
+.get-app svg { width: 16px; height: 16px; }
+.inline-link { display: inline; }
 .error, .notice, aside { font-size: 0.93rem; line-height: 1.5; border-radius: 10px; padding: 11px 14px; }
 .error { color: #ffb6b8; background: #ff8c9312; border: 1px solid #ff8c932b; }
 .notice { color: #a2e8d0; background: #82debd0d; border: 1px solid #82debd30; }
@@ -228,6 +243,28 @@ aside p { color: var(--text); }
 #review .line { margin: 18px 0 8px; flex-wrap: wrap; }
 #review .device { background: var(--inset); margin-top: 12px; padding: 16px; grid-template-columns: auto minmax(0, 1fr); gap: 12px; }
 
+/* Public installation page */
+.downloads { justify-content: flex-start; }
+.downloads header, .downloads main { width: min(100%, 820px); }
+.downloads header { justify-content: space-between; margin-bottom: clamp(36px, 8vh, 88px); }
+.downloads .brand { padding: 0; }
+.downloads h1 { font-size: clamp(2rem, 6vw, 2.65rem); letter-spacing: -0.045em; }
+.downloads h1 + p { font-size: 1.05rem; }
+.installers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 26px; }
+.installer { padding: clamp(20px, 3.5vw, 28px); display: flex; flex-direction: column; }
+.installer h2 { display: flex; align-items: center; gap: 12px; }
+.installer h2 svg { fill: currentColor; stroke: none; width: 25px; height: 25px; }
+.installer p { margin: 16px 0 24px; }
+.installer .primary { margin-top: auto; min-height: 46px; padding: 0 12px; }
+.installer .secondary { margin-top: 10px; min-height: 44px; }
+.release-info { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin: 18px 0 30px; }
+.release-info a { font-size: 0.9rem; gap: 5px; }
+.setup { display: flex; gap: 20px; align-items: center; padding: 24px; }
+.setup h2 { font-size: 1.1rem; }
+.setup p { max-width: 56ch; }
+.setup a { flex: none; margin-left: auto; }
+.downloads .warning { font-size: 0.87rem; margin-top: 16px; }
+
 @media (max-width: 650px) {
   body { padding: 26px 16px 36px; }
   .orbit i { width: 140vw; }
@@ -237,7 +274,11 @@ aside p { color: var(--text); }
   .account, .device { padding: 18px; }
   .account > div:first-child { padding-right: 0; }
   .account > div + div { padding: 16px 0 0; border: 0; border-top: 1px solid var(--line); }
-  .device-heading { margin-top: 30px; gap: 8px; }
+  .device-heading { margin-top: 30px; gap: 8px; flex-wrap: wrap; }
+  .device-heading .download { width: 100%; order: 1; }
+  .installers { grid-template-columns: 1fr; }
+  .setup { flex-direction: column; align-items: stretch; padding: 20px; gap: 16px; }
+  .setup a { margin-left: 0; }
   .device-heading a { padding: 0 12px; gap: 5px; }
   .device { grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; }
   .computer { display: none; }

@@ -13,10 +13,14 @@ const app = await build({
   define: { 'process.env.NODE_ENV': '"production"' },
 })
 const read = (path: string) => readFileSync(path, 'utf8')
-const html = { content: read('cloud/portal/index.html'), type: 'text/html; charset=utf-8' }
+const page = (name: string) => ({ content: read(`cloud/portal/${name}.html`), type: 'text/html; charset=utf-8' })
+const html = page('index')
+const download = page('download')
 const assets = {
   '/': html,
   '/pair': html,
+  '/download': download,
+  '/download/': download,
   '/app.css': { content: read('cloud/portal/app.css'), type: 'text/css; charset=utf-8' },
   '/app.js': { content: app.outputFiles[0].text, type: 'text/javascript; charset=utf-8' },
   '/icon.png': { content: read('assets/app.svg'), type: 'image/svg+xml' },
