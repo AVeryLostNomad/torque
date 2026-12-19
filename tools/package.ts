@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import manifest from '../package.json'
@@ -25,10 +25,25 @@ function compile(entry: string, output: string, target: string) {
     output,
   ])
 }
+function diskImage(app: string) {
+  const stage = mkdtempSync(join(tmpdir(), 'torque-dmg-'))
+  const image = join(dist, `Torque-macOS-${process.arch}.dmg`)
+  try {
+    run('ditto', [app, join(stage, 'Torque.app')])
+    symlinkSync('/Applications', join(stage, 'Applications'))
+    run('hdiutil', ['create', '-ov', '-volname', 'Torque', '-fs', 'HFS+', '-srcfolder', stage, '-format', 'UDZO', image])
+    run('hdiutil', ['verify', image])
+  } finally {
+    rmSync(stage, { recursive: true })
+  }
+}
+
 function desktop() {
   const mac = platform === 'mac'
   if (mac && process.platform !== 'darwin') throw Error('Build the macOS application on a Mac.')
   const cross = !mac && process.platform !== 'win32'
+  const installer = process.argv.includes('--installer')
+  if (installer && cross) throw Error('Build the Windows installer on Windows with Inno Setup 6.')
   const target = cross ? 'x86_64-pc-windows-gnullvm' : ''
   run('cargo', ['build', '--locked', '--bin', 'torque', '--release', ...(cross ? ['--target', target] : [])])
   const output = join(dist, mac ? 'Torque.app' : 'Torque')
@@ -93,6 +108,7 @@ function desktop() {
       output,
       join(dist, `Torque-macOS-${process.arch}.zip`),
     ])
+    if (installer) diskImage(output)
   } else {
     const archive = 'Torque-Windows-x64.zip'
     if (process.platform === 'win32')
@@ -102,13 +118,17 @@ function desktop() {
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          `Compress-Archive -LiteralPath Torque -DestinationPath ${archive} -Force`,
+          `$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath Torque -DestinationPath ${archive} -Force`,
         ],
         dist
       )
     else {
       rmSync(join(dist, archive), { force: true })
       run('zip', ['-q', archive, 'Torque/Torque.exe', 'Torque/torque-engine.exe'], dist)
+    }
+    if (installer) {
+      const compiler = join(process.env['ProgramFiles(x86)']!, 'Inno Setup 6', 'ISCC.exe')
+      run(compiler, ['/Qp', `/DAppVersion=${manifest.version}`, 'tools/torque.iss'])
     }
   }
   console.log(`Ready: ${output}`)
