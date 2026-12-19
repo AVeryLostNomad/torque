@@ -1,0 +1,71 @@
+name: Sync latest release to Tigris
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: torque-tigris
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    environment: tigris-publish
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the published release before uploading
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.tag }}
+        run: |
+          tag=$(gh release view --json tagName --jq .tagName)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ -n "$EXPECTED" && "$tag" != "$EXPECTED" ]]; then
+            echo "::error::Refusing to promote $EXPECTED over the latest release ($tag)."
+            exit 1
+          fi
+          mapfile -t files < <(jq -r '.files[]' cloud/release.json)
+          gh release download "$tag" --dir release
+          (cd release && sha256sum "${files[@]}" | cmp - SHA256SUMS)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Upload verified files and switch downloads to this version
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.TIGRIS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TIGRIS_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL_S3: https://t3.storage.dev
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          bucket=$(jq -er .bucket cloud/release.json)
+          mapfile -t files < <(jq -r '.files[]' cloud/release.json)
+          cd release
+          for file in "${files[@]}" SHA256SUMS; do
+            checksum=$(openssl dgst -sha256 -binary "$file" | openssl base64 -A)
+            stored=$(aws s3api put-object --bucket "$bucket" --key "releases/$TAG/$file" \
+              --body "$file" --content-type application/octet-stream \
+              --content-disposition "attachment; filename=\"$file\"" \
+              --checksum-sha256 "$checksum" --query ChecksumSHA256 --output text)
+            [[ "$stored" == "$checksum" ]]
+            echo "Verified $file"
+          done
+          # A failed upload must leave all links on the previous complete release.
+          printf '%s' "$TAG" > latest
+          aws s3api put-object --bucket "$bucket" --key releases/latest --body latest \
+            --content-type text/plain --cache-control no-store --no-cli-pager
+          echo "Promoted Torque $TAG"

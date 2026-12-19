@@ -1,0 +1,16 @@
+{
+  "bucket": "trytorque-releases",
+  "files": [
+    "Torque-macOS-arm64.dmg",
+    "Torque-macOS-arm64.zip",
+    "Torque-macOS-x64.dmg",
+    "Torque-macOS-x64.zip",
+    "Torque-Windows-x64.zip",
+    "Torque-Windows-x64-Setup.exe",
+    "torque-hub-linux-x64",
+    "torque-hub-linux-arm64",
+    "torque-hub-darwin-arm64",
+    "torque-hub-darwin-x64",
+    "torque-hub-windows-x64.exe"
+  ]
+}

@@ -3,6 +3,7 @@ import { operation } from '../engine/protocol.ts'
 import { githubCallback, portalAccount, proxy, sameSite } from './auth.ts'
 import { type Context, Database, type Env, Fault } from './database.ts'
 import { authenticated, login, logout, pair, portal, sessionKey } from './devices.ts'
+import { download } from './downloads.ts'
 import { sync } from './projects.ts'
 import { call } from './relay.ts'
 import { transfer } from './transfers.ts'
@@ -72,6 +73,7 @@ async function route(req: Request, env: Env, ctx: Context) {
       headers: { 'Content-Type': type, 'Cache-Control': 'no-cache, no-transform' },
     })
   }
+  if (path.startsWith('/download/')) return download(path.slice('/download/'.length), req.method, env)
   const db = new Database(env)
   if (get && path === '/health') {
     await db.use(ctx, () => db.ready())

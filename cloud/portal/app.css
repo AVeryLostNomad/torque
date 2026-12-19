@@ -257,8 +257,13 @@ aside p { color: var(--text); }
 .installer p { margin: 16px 0 24px; }
 .installer .primary { margin-top: auto; min-height: 46px; padding: 0 12px; }
 .installer .secondary { margin-top: 10px; min-height: 44px; }
-.release-info { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin: 18px 0 30px; }
+.release-info { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin: 18px 0; }
 .release-info a { font-size: 0.9rem; gap: 5px; }
+.more-downloads { border-top: 1px solid var(--line); padding: 16px 0 24px; font-size: 0.93rem; }
+.more-downloads summary { cursor: pointer; font-weight: 550; color: var(--text); }
+.more-downloads summary:hover { color: var(--accent); }
+.more-downloads h3 { margin-top: 18px; font-size: 1rem; }
+.more-downloads div { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-top: 10px; }
 .setup { display: flex; gap: 20px; align-items: center; padding: 24px; }
 .setup h2 { font-size: 1.1rem; }
 .setup p { max-width: 56ch; }

@@ -18,6 +18,12 @@ const env: Env = {
   TORQUE_HUB_KEY: variable('TORQUE_HUB_KEY'),
   NEON_AUTH_BASE_URL: variable('NEON_AUTH_BASE_URL'),
   NEON_AUTH_JWKS_URL: variable('NEON_AUTH_JWKS_URL'),
+  TIGRIS_ACCESS_KEY_ID: process.env.TIGRIS_ACCESS_KEY_ID,
+  TIGRIS_SECRET_ACCESS_KEY: process.env.TIGRIS_SECRET_ACCESS_KEY,
+}
+if (!env.TIGRIS_ACCESS_KEY_ID && process.env.AWS_ENDPOINT_URL_S3?.replace(/\/$/, '') === 'https://t3.storage.dev') {
+  env.TIGRIS_ACCESS_KEY_ID = process.env.AWS_ACCESS_KEY_ID
+  env.TIGRIS_SECRET_ACCESS_KEY = process.env.AWS_SECRET_ACCESS_KEY
 }
 const ctx = {
   waitUntil(promise: Promise<unknown>) {

@@ -7,6 +7,8 @@ export type Env = {
   TORQUE_HUB_KEY: string
   NEON_AUTH_BASE_URL: string
   NEON_AUTH_JWKS_URL: string
+  TIGRIS_ACCESS_KEY_ID?: string
+  TIGRIS_SECRET_ACCESS_KEY?: string
 }
 export type Context = { waitUntil(promise: Promise<unknown>): void }
 export class Fault extends Error {
