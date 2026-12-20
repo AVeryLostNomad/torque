@@ -96,11 +96,6 @@ fn main() {
                     traffic_light_position: Some(point(px(17.), px(19.))),
                 }),
                 app_id: Some("dev.trytorque.desktop".into()),
-                window_background: if cfg!(windows) {
-                    WindowBackgroundAppearance::MicaBackdrop
-                } else {
-                    WindowBackgroundAppearance::Blurred
-                },
                 ..Default::default()
             };
             gpui::open_window(opts, cx, |window, cx| cx.new(|cx| Torque::new(window, cx)))

@@ -9,6 +9,7 @@ import {
   invite,
   issues,
   moveCard,
+  pullRequest,
   repository,
   repos,
 } from './index.ts'
@@ -90,6 +91,35 @@ test('viewer invitations do not silently grant write access on personal reposito
   await invite(token, repo, 'anna', 'viewer')
   expect(api.requests[2].method).toBe('PUT')
   expect(await api.requests[2].json()).toEqual({ permission: 'pull' })
+})
+
+test('a pull request is opened once, reused while open and never yields a foreign address to open', async () => {
+  const page = 'https://github.com/Test-Org/notes/pull/7'
+  {
+    using api = exchange(Response.json({ html_url: page }, { status: 201 }))
+    expect(await pullRequest(token, repo, 'torque/fix-1a2b3c', 'main', 'Fix it')).toBe(page)
+    expect(api.requests[0].method).toBe('POST')
+    expect(new URL(api.requests[0].url).pathname).toBe('/repos/test-org/notes/pulls')
+    expect(await api.requests[0].json()).toEqual({ title: 'Fix it', head: 'torque/fix-1a2b3c', base: 'main' })
+  }
+  {
+    using api = exchange(new Response('{}', { status: 422 }), Response.json([{ html_url: page }]))
+    expect(await pullRequest(token, repo, 'torque/fix-1a2b3c', 'main', 'Fix it')).toBe(page)
+    const lookup = new URL(api.requests[1].url).searchParams
+    expect(Object.fromEntries(lookup)).toEqual({ head: 'test-org:torque/fix-1a2b3c', base: 'main', state: 'open' })
+  }
+  {
+    using _ = exchange(new Response('{}', { status: 422 }), Response.json([]))
+    await expect(pullRequest(token, repo, 'same', 'main', 'Nothing new')).rejects.toThrow('did not open')
+  }
+  for (const html_url of ['https://github.com/other/notes/pull/7', `${page}/../../settings`, 'file:///etc/passwd']) {
+    using _ = exchange(Response.json({ html_url }))
+    await expect(pullRequest(token, repo, 'branch', 'main', 'Title')).rejects.toThrow('Invalid GitHub response')
+  }
+  {
+    using _ = exchange(new Response('{}', { status: 403 }))
+    await expect(pullRequest(token, repo, 'branch', 'main', 'Title')).rejects.toThrow('GitHub (403)')
+  }
 })
 
 test('unsafe inputs are rejected before network access', async () => {

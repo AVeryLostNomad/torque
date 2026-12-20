@@ -18,15 +18,22 @@ import {
   attachBranch,
   checkout,
   commit,
+  commitAll,
   createTree,
   diff,
+  discard,
+  history,
   listFiles,
+  merge,
   push,
   readFile,
   removeTree,
   restore,
+  searchFiles,
+  show,
   snapshot,
   stage,
+  stageAll,
   state,
 } from './index.ts'
 
@@ -203,6 +210,115 @@ test('diff shows both layers and files reject traversal, symlinks and private ma
   await expect(readFile(sender, 'escape/binary')).rejects.toThrow()
   await expect(snapshot(sender)).rejects.toThrow()
   await expect(restore(receiver, join(sender, 'escape', 'nested'), data)).rejects.toThrow()
+})
+
+test('flat search matches every token anywhere in a path and never lists ignored or sensitive files', async () => {
+  await seed()
+  await mkdir(join(sender, 'src', 'Deep'), { recursive: true })
+  await writeFile(join(sender, 'src', 'main.rs'), '')
+  await writeFile(join(sender, 'src', 'Deep', 'Main View.ts'), '')
+  await writeFile(join(sender, 'src', 'Deep', 'id_rsa'), '')
+  for (const name of ['ignored', '.env.local']) await writeFile(join(sender, name), '')
+  expect((await searchFiles(sender, ' MAIN  src ')).map((file) => file.path)).toEqual([
+    'src/main.rs',
+    'src/Deep/Main View.ts',
+  ])
+  expect(await searchFiles(sender, 'view deep')).toEqual([
+    { name: 'src/Deep/Main View.ts', path: 'src/Deep/Main View.ts', type: 'file' },
+  ])
+  // A match in the file name outranks one in a directory name; tracked and new files both count.
+  expect((await searchFiles(sender, 'de')).map((file) => file.path)).toEqual(['delete', 'src/Deep/Main View.ts'])
+  expect((await searchFiles(sender, 's', 2)).length).toBe(2)
+  for (const query of ['ignored', 'env', 'id_rsa', 'main absent', '   '])
+    expect(await searchFiles(sender, query)).toEqual([])
+})
+
+test('stage-all, commit-all and discard never touch protected files; a commit diff withholds them', async () => {
+  await seed()
+  const status = async () => (await state(sender)).changes.map((c) => `${c.index}${c.work} ${c.path}`).sort()
+  await writeFile(join(sender, 'two layers.txt'), 'edited\n')
+  await writeFile(join(sender, 'new.txt'), 'new\n')
+  await writeFile(join(sender, '.env.local'), 'TOKEN=device-only')
+  await unlink(join(sender, 'delete'))
+  await stageAll(sender, true)
+  expect(await status()).toEqual(['?? .env.local', 'A  new.txt', 'D  delete', 'M  two layers.txt'])
+  await stageAll(sender, false)
+  expect(run(sender, 'diff', '--cached', '--name-only')).toBe('')
+  await stage(sender, ['two layers.txt'], true)
+  await writeFile(join(sender, 'two layers.txt'), 'edited twice\n')
+  await discard(sender, 'two layers.txt')
+  expect(await read(join(sender, 'two layers.txt'), 'utf8')).toBe('base\n')
+  await discard(sender, 'delete')
+  expect(await read(join(sender, 'delete'), 'utf8')).toBe('remove me')
+  await discard(sender, 'new.txt')
+  await expect(discard(sender, '.env.local')).rejects.toThrow('Sensitive')
+  await expect(discard(sender, 'old')).rejects.toThrow('no pending changes')
+  await expect(discard(sender, '../outside')).rejects.toThrow('Unsafe')
+  expect(await status()).toEqual(['?? .env.local'])
+  run(sender, 'mv', 'old', 'renamed')
+  await discard(sender, 'renamed')
+  expect(await status()).toEqual(['?? .env.local'])
+  expect(await read(join(sender, 'old'), 'utf8')).toBe('rename me')
+
+  await createTree(sender, 'topic/work', target)
+  expect(await commitAll(target, 'nothing yet')).toBeUndefined()
+  await writeFile(join(target, 'two layers.txt'), 'topic\n')
+  await writeFile(join(target, 'added.txt'), 'added\n')
+  await writeFile(join(target, '.env.production'), 'TOKEN=device-only')
+  const first = await commitAll(target, 'Change two files')
+  expect(first?.files).toBe(2)
+  expect(run(target, 'status', '--porcelain')).toBe('?? .env.production')
+  // An explicit commit takes what is staged and only falls back to everything.
+  await writeFile(join(target, 'added.txt'), 'staged\n')
+  await stage(target, ['added.txt'], true)
+  await writeFile(join(target, 'binary'), 'unstaged')
+  expect((await commitAll(target, 'Staged only', undefined, false))?.files).toBe(1)
+  expect(run(target, 'status', '--porcelain')).toBe(' M binary\n?? .env.production')
+  await discard(target, 'binary')
+  expect(await history(target, 'main')).toMatchObject({
+    ahead: 2,
+    behind: 0,
+    commits: [
+      { subject: 'Staged only', author: 'Test', ahead: true },
+      { id: first!.id, subject: 'Change two files', ahead: true },
+      { subject: 'base', ahead: false },
+    ],
+  })
+  expect((await history(target, 'no-such-branch')).commits.map((c) => c.ahead)).toEqual([false, false, false])
+
+  const shown = await show(target, first!.id)
+  expect(shown.title).toBe('Change two files')
+  expect(shown.diff).toContain('+topic')
+  expect(shown.diff).toContain('+added')
+  expect((await show(target, first!.id.slice(0, 12), 'added.txt')).diff).not.toContain('+topic')
+  run(target, 'add', '-f', '.env.production')
+  await writeFile(join(target, 'added.txt'), 'beside a secret\n')
+  run(target, 'commit', '-qam', 'Leak')
+  const leak = await show(target, run(target, 'rev-parse', 'HEAD'))
+  expect(leak.diff).toContain('+beside a secret')
+  expect(leak.diff).not.toContain('device-only')
+  for (const revision of ['HEAD', '--output=x', 'topic/work', 'deadbeefdeadbeef'])
+    await expect(show(target, revision)).rejects.toThrow('Choose a commit')
+})
+
+test('merge brings a conversation branch into the checked-out base and leaves it untouched on conflict', async () => {
+  await seed()
+  await createTree(sender, 'topic/clean', target)
+  await writeFile(join(target, 'feature'), 'done\n')
+  const made = await commitAll(target, 'Feature')
+  await merge(sender, 'topic/clean')
+  expect(run(sender, 'rev-parse', 'HEAD')).toBe(made!.id)
+  expect(await history(target, 'main')).toMatchObject({ ahead: 0, behind: 0 })
+  await writeFile(join(target, 'two layers.txt'), 'theirs\n')
+  await commitAll(target, 'Theirs')
+  await writeFile(join(sender, 'two layers.txt'), 'ours\n')
+  const ours = await commitAll(sender, 'Ours')
+  expect(await history(target, 'main')).toMatchObject({ ahead: 1, behind: 1 })
+  await expect(merge(sender, 'topic/clean')).rejects.toThrow('conflicts')
+  expect(run(sender, 'rev-parse', 'HEAD')).toBe(ours!.id)
+  expect(run(sender, 'status', '--porcelain')).toBe('')
+  expect(await read(join(sender, 'two layers.txt'), 'utf8')).toBe('ours\n')
+  await expect(merge(sender, '--abort')).rejects.toThrow('Invalid branch')
 })
 
 test('handoff keeps staged removal separate from recreation and supports directory-to-file replacement', async () => {

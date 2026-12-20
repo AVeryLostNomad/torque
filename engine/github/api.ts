@@ -1,5 +1,14 @@
 const api = 'https://api.github.com'
 
+export class GitHubError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message)
+  }
+}
+
 export function checkToken(token: string): string {
   if (typeof token !== 'string' || !/^[a-zA-Z0-9._~-]+$/.test(token)) throw new Error('Invalid GitHub token')
   return token
@@ -54,7 +63,7 @@ async function request(url: string, init: RequestInit, signal?: AbortSignal): Pr
                 : response.status === 422
                   ? 'Check the supplied values and repository permissions.'
                   : 'Request failed.'
-    throw new Error(`GitHub (${response.status}): ${hint}`)
+    throw new GitHubError(`GitHub (${response.status}): ${hint}`, response.status)
   }
   return response
 }

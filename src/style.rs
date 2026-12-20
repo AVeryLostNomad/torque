@@ -1,49 +1,203 @@
 use chrono::{Local, TimeZone};
 use gpui::{
+    base::{
+        animation::cubic_bezier,
+        motion::{MotionReveal, Presence, Transition, TransitionId, transition},
+    },
     component::{Icon, Theme, tooltip::Tooltip},
     prelude::FluentBuilder as _,
     *,
 };
+use std::time::Duration;
 
-pub const FG: u32 = 0xf1eff9;
-pub const TEXT: u32 = 0xd6d6e4;
-pub const MUTED: u32 = 0xa6a6bb;
-pub const FAINT: u32 = 0x9494ab;
-pub const ACCENT: u32 = 0xc2afff;
-pub const MINT: u32 = 0x82debd;
-pub const AMBER: u32 = 0xf1c285;
-pub const RED: u32 = 0xff9c9e;
-pub const INK: u32 = 0x191628;
-pub const SURFACE: u32 = 0x282836;
+// Neon glass on a near-black canvas: one loud accent, cool secondary lights.
+pub const FG: u32 = 0xeef0f6;
+pub const TEXT: u32 = 0xdcdfe9;
+pub const MUTED: u32 = 0x9199ab;
+pub const FAINT: u32 = 0x737b90;
+pub const ACCENT: u32 = 0xffe600;
+pub const CYAN: u32 = 0x00e5ff;
+pub const MAGENTA: u32 = 0xff2e88;
+pub const MINT: u32 = 0x8dff3a;
+pub const AMBER: u32 = 0xffb454;
+pub const RED: u32 = 0xff5c7a;
+pub const INK: u32 = 0x0a0b0f;
 pub const LINE: u32 = 0xffffff17;
-pub const HOVER: u32 = 0xffffff0e;
-pub const SELECT: u32 = 0xb6a7ff23;
-pub const CANVAS: u32 = 0x191922;
-pub const GLASS: u32 = 0x252532df;
+pub const LINE_STRONG: u32 = 0xffffff33;
+pub const TINT: u32 = 0xffffff0d;
+pub const TINT_STRONG: u32 = 0xffffff1a;
+pub const HOVER: u32 = 0xffffff10;
+pub const WELL: u32 = 0x0000004d;
+pub const SELECT: u32 = 0xffe60024;
+pub const CANVAS: u32 = 0x07080c;
 pub const MONO: &str = if cfg!(windows) { "Consolas" } else { "Menlo" };
-pub const RAIL: f32 = 254.;
-pub const TOP: f32 = 53.;
+pub const RAIL: f32 = 296.;
+pub const TOP: f32 = 52.;
+pub const GAP: f32 = 10.;
+
+/// Ring colors a project group can take, by stable name.
+pub const SWATCHES: [(&str, u32); 8] = [
+    ("blue", 0x4da3ff),
+    ("cyan", CYAN),
+    ("green", 0x5fe3a1),
+    ("yellow", ACCENT),
+    ("orange", 0xff9f43),
+    ("red", RED),
+    ("pink", MAGENTA),
+    ("purple", 0xb388ff),
+];
+pub fn swatch(name: &str) -> Option<u32> {
+    SWATCHES
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, color)| *color)
+}
 
 pub fn install(cx: &mut App) {
     Theme::update(cx, |theme| {
-        theme.background = rgba(0x17172240).into();
+        theme.background = rgb(CANVAS).into();
         theme.foreground = rgb(FG).into();
         theme.muted_foreground = rgb(MUTED).into();
-        theme.muted = rgb(SURFACE).into();
+        theme.muted = rgba(0x00000059).into();
         theme.border = rgba(LINE).into();
-        theme.input = rgba(0xffffff22).into();
-        theme.accent = rgba(SELECT).into();
-        theme.link = rgb(ACCENT).into();
+        theme.input = rgba(LINE_STRONG).into();
+        theme.accent = rgba(TINT_STRONG).into();
+        theme.link = rgb(CYAN).into();
         theme.link_hover = rgb(FG).into();
         theme.primary = rgb(ACCENT).into();
         theme.primary_foreground = rgb(INK).into();
         theme.caret = rgb(ACCENT).into();
-        theme.ring = rgba(0xc2afff77).into();
-        theme.selection = rgba(0xb398ff66).into();
-        theme.popover = rgb(0x343344).into();
+        theme.ring = rgba(0xffe60099).into();
+        theme.selection = rgba(0xffe6004d).into();
+        theme.popover = rgb(0x1b1d26).into();
         theme.popover_foreground = rgb(FG).into();
     });
 }
+
+// Motion. One curve for layout, one that overshoots for things that pop.
+pub fn ease(ms: u64) -> Transition {
+    Transition::new(Duration::from_millis(ms)).ease(cubic_bezier(0.2, 0.8, 0.2, 1.))
+}
+pub fn spring(ms: u64) -> Transition {
+    Transition::new(Duration::from_millis(ms)).ease(cubic_bezier(0.3, 1.45, 0.5, 1.))
+}
+/// A value that glides to `target` whenever it changes, like a CSS transition.
+pub fn glide(
+    id: impl Into<TransitionId>,
+    target: f32,
+    ms: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    transition(id, target, ease(ms), window, cx)
+}
+/// 0 → 1 while `open`, back to 0 after. Sample every frame so the state survives.
+pub fn reveal(
+    id: impl Into<TransitionId>,
+    open: bool,
+    ms: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    glide(id, if open { 1. } else { 0. }, ms, window, cx)
+}
+/// Plays once from 0 when the element identified by `id` first appears.
+pub fn appear(id: impl Into<TransitionId>, ms: u64, window: &mut Window, cx: &mut App) -> f32 {
+    Presence::new(id, true)
+        .transition(ease(ms))
+        .sample(window, cx)
+        .progress
+}
+/// Fade and rise into place: the entry every popover, card and row shares.
+pub fn rise<E: Styled>(el: E, progress: f32, distance: f32) -> E {
+    el.opacity(progress.clamp(0., 1.))
+        .mt(px((1. - progress) * distance))
+}
+/// Height-animated region: content slides open instead of popping in.
+pub fn unfold(id: impl Into<ElementId>, progress: f32, body: impl IntoElement) -> AnyElement {
+    if progress >= 1. {
+        return body.into_any_element();
+    }
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .opacity(progress)
+        .child(MotionReveal::new(id, progress, body.into_any_element()))
+        .into_any_element()
+}
+pub fn pulse(id: impl Into<ElementId>, el: Div) -> AnimationElement<Div> {
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(1400))
+            .repeat()
+            .with_easing(pulsating_between(0.35, 1.)),
+        |el, value| el.opacity(value),
+    )
+}
+/// Three dots that breathe in sequence while an agent is thinking.
+pub fn typing(id: &str, color: u32) -> Div {
+    let mut dots = row().gap(px(5.)).h(px(22.));
+    for index in 0..3 {
+        let phase = index as f32 * 0.18;
+        dots = dots.child(
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(rgb(color))
+                .with_animation(
+                    SharedString::from(format!("{id}-dot-{index}")),
+                    Animation::new(Duration::from_millis(1100)).repeat(),
+                    move |el, time| {
+                        let wave = ((time - phase).rem_euclid(1.) * std::f32::consts::TAU).sin();
+                        el.opacity(0.3 + 0.7 * wave.max(0.))
+                    },
+                ),
+        );
+    }
+    dots
+}
+
+fn shade(x: f32, y: f32, blur: f32, spread: f32, color: u32, inset: bool) -> BoxShadow {
+    BoxShadow {
+        color: rgba(color).into(),
+        offset: point(px(x), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset,
+    }
+}
+/// The lit top edge and dark bottom edge that make a surface read as glass.
+pub fn rim() -> Vec<BoxShadow> {
+    vec![
+        shade(0., 1., 0., 0., 0xffffff2b, true),
+        shade(0., -1., 0., 0., 0x0000004d, true),
+    ]
+}
+pub fn lift() -> Vec<BoxShadow> {
+    let mut shadows = rim();
+    shadows.push(shade(0., 24., 60., -16., 0x000000a6, false));
+    shadows
+}
+/// A colored aura whose strength can be animated, e.g. on focus.
+pub fn halo(color: u32, strength: f32) -> BoxShadow {
+    let alpha = (strength.clamp(0., 1.) * 255.) as u32;
+    shade(0., 0., 46., -14., (color << 8) | alpha, false)
+}
+pub fn glow(color: u32, alpha: u32) -> Vec<BoxShadow> {
+    vec![shade(0., 8., 24., -6., (color << 8) | alpha, false)]
+}
+/// A soft colored light behind the glass. GPUI has no radial gradient, so a
+/// point with a very wide shadow stands in for one.
+pub fn haze(left: f32, top: f32, color: u32, alpha: u32) -> Div {
+    div()
+        .absolute()
+        .left(relative(left))
+        .top(relative(top))
+        .size(px(2.))
+        .rounded_full()
+        .shadow(vec![shade(0., 0., 340., 170., (color << 8) | alpha, false)])
+}
+
 pub fn row() -> Div {
     div().flex().flex_row().items_center().min_w_0()
 }
@@ -59,7 +213,7 @@ pub fn rule() -> Div {
 pub fn label(s: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(13.))
-        .line_height(px(18.))
+        .line_height(px(19.))
         .text_color(rgb(TEXT))
         .child(s.into())
 }
@@ -74,6 +228,31 @@ pub fn heading(s: impl Into<SharedString>) -> Div {
 }
 pub fn section(s: impl Into<SharedString>) -> Div {
     heading(s).mt(px(12.)).mb(px(2.))
+}
+/// Small uppercase mono caption above a group of rows.
+pub fn eyebrow(s: impl AsRef<str>) -> Div {
+    div()
+        .font_family(MONO)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(10.))
+        .line_height(px(14.))
+        .text_color(rgb(FAINT))
+        .child(s.as_ref().to_uppercase())
+}
+pub fn kbd(s: impl Into<SharedString>) -> Div {
+    div()
+        .px(px(5.))
+        .h(px(18.))
+        .flex_shrink_0()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgba(LINE))
+        .bg(rgba(TINT))
+        .font_family(MONO)
+        .text_size(px(10.5))
+        .line_height(px(16.))
+        .text_color(rgb(MUTED))
+        .child(s.into())
 }
 pub fn dot(color: u32) -> Div {
     div()
@@ -93,23 +272,53 @@ pub fn mark(size: f32) -> Icon {
         .size(px(size))
         .text_color(rgb(ACCENT))
 }
+/// Thin glass: the sidebar, the chat header, the composer, the inspector.
+pub fn pane() -> Div {
+    col()
+        .bg(linear_gradient(
+            160.,
+            linear_color_stop(rgba(0x262931b3), 0.),
+            linear_color_stop(rgba(0x14171fb3), 0.42),
+        ))
+        .border_1()
+        .border_color(rgba(LINE))
+        .shadow(lift())
+}
+/// Thick glass: menus, palettes and dialogs that float over everything.
 pub fn glass() -> Div {
     col()
-        .bg(rgb(0x2c2b3b))
-        .rounded(px(14.))
+        .bg(linear_gradient(
+            160.,
+            linear_color_stop(rgba(0x282a33fc), 0.),
+            linear_color_stop(rgba(0x14161efc), 0.42),
+        ))
+        .rounded(px(22.))
         .border_1()
-        .border_color(rgba(0xffffff22))
+        .border_color(rgba(LINE_STRONG))
+        .shadow(lift())
         .p(px(6.))
         .gap(px(2.))
 }
 pub fn inset() -> Div {
     col()
-        .rounded(px(10.))
-        .bg(rgba(0x09091258))
+        .rounded(px(14.))
+        .bg(rgba(WELL))
         .border_1()
         .border_color(rgba(LINE))
-        .p(px(11.))
-        .gap(px(7.))
+        .p(px(12.))
+        .gap(px(8.))
+}
+/// A square identity tile: initials for people, a mark for agents.
+pub fn tile(size: f32, tone: u32) -> Div {
+    row()
+        .size(px(size))
+        .flex_shrink_0()
+        .justify_center()
+        .rounded(px(size * 0.3))
+        .bg(rgba((tone << 8) | 0x1c))
+        .border_1()
+        .border_color(rgba((tone << 8) | 0x57))
+        .text_color(rgb(tone))
 }
 pub type Control = gpui::base::ObservedElement<Stateful<Div>>;
 fn clickable(id: impl Into<SharedString>, name: impl Into<SharedString>) -> Control {
@@ -124,44 +333,91 @@ fn clickable(id: impl Into<SharedString>, name: impl Into<SharedString>) -> Cont
         .text_size(px(13.))
         .line_height(px(18.))
         .gap(px(7.))
-        .h(px(30.))
-        .rounded(px(7.))
+        .h(px(32.))
+        .rounded(px(10.))
         .flex_shrink_0()
         .cursor_pointer()
-        .focus_visible(|s| s.border_1().border_color(rgb(ACCENT)))
+        .border_1()
+        .border_color(rgba(0))
+        .focus_visible(|s| s.border_color(rgb(CYAN)))
 }
 pub fn control(id: impl Into<SharedString>, name: impl Into<SharedString>) -> Control {
     clickable(id, name)
         .hover(|s| s.bg(rgba(HOVER)).text_color(rgb(FG)))
-        .active(|s| s.bg(rgba(SELECT)))
+        .active(|s| s.bg(rgba(TINT_STRONG)))
+}
+// GPUI accepts one hover style per element, so every variant sets its own.
+fn filled(
+    id: impl Into<SharedString>,
+    name: impl Into<SharedString>,
+    color: u32,
+    lit: u32,
+) -> Control {
+    clickable(id, name)
+        .bg(rgb(color))
+        .text_color(rgb(INK))
+        .shadow(glow(color, 0x8c))
+        .hover(move |s| s.bg(rgb(lit)))
+        .active(move |s| s.bg(rgb(color)))
 }
 fn accent_control(id: impl Into<SharedString>, name: impl Into<SharedString>) -> Control {
-    clickable(id, name)
-        .bg(rgb(ACCENT))
-        .text_color(rgb(INK))
-        .hover(|s| s.bg(rgb(0xd3c4ff)))
-        .active(|s| s.bg(rgb(0xaa94ee)))
+    filled(id, name, ACCENT, 0xfff04d)
 }
-pub fn send_button(id: &'static str, name: &'static str, icon: &'static str) -> Control {
-    accent_control(id, name)
-        .size(px(33.))
+/// The round action at the end of the composer.
+#[derive(Clone, Copy, PartialEq)]
+pub enum SendState {
+    Ready,
+    Stop,
+    Off,
+}
+pub fn send_button(
+    id: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    state: SendState,
+) -> Control {
+    match state {
+        SendState::Ready => accent_control(id, name),
+        SendState::Stop => filled(id, name, RED, 0xff7a92),
+        SendState::Off => clickable(id, name)
+            .bg(rgba(TINT_STRONG))
+            .text_color(rgb(FAINT))
+            .cursor_default(),
+    }
+    .size(px(38.))
+    .rounded_full()
+    .justify_center()
+    .tooltip(move |w, c| Tooltip::new(name).build(w, c))
+    .child(glyph(icon, 18.))
+}
+fn round(
+    id: impl Into<SharedString>,
+    name: impl Into<SharedString>,
+    icon: &'static str,
+    size: f32,
+    mark: f32,
+) -> Control {
+    let name = name.into();
+    clickable(id, name.clone())
+        .size(px(size))
         .rounded_full()
         .justify_center()
-        .tooltip(move |w, c| Tooltip::new(name).build(w, c))
-        .child(glyph(icon, 17.))
+        .text_color(rgb(MUTED))
+        .hover(|s| s.bg(rgba(TINT_STRONG)).text_color(rgb(FG)))
+        .active(|s| s.bg(rgba(LINE_STRONG)))
+        .tooltip(move |w, c| Tooltip::new(name.clone()).build(w, c))
+        .child(glyph(icon, mark))
 }
 pub fn icon_button(
     id: impl Into<SharedString>,
     name: impl Into<SharedString>,
     icon: &'static str,
 ) -> Control {
-    let name = name.into();
-    control(id, name.clone())
-        .w(px(30.))
-        .justify_center()
-        .text_color(rgb(MUTED))
-        .tooltip(move |w, c| Tooltip::new(name.clone()).build(w, c))
-        .child(glyph(icon, 16.))
+    round(id, name, icon, 32., 16.)
+}
+/// The larger borderless buttons along the composer's edge.
+pub fn ghost(id: &'static str, name: &'static str, icon: &'static str) -> Control {
+    round(id, name, icon, 38., 19.)
 }
 pub fn button(
     id: impl Into<SharedString>,
@@ -170,9 +426,9 @@ pub fn button(
 ) -> Control {
     let name = name.into();
     control(id, name.clone())
-        .px(px(10.))
-        .bg(rgba(0xffffff0d))
-        .border_1()
+        .px(px(13.))
+        .rounded_full()
+        .bg(rgba(TINT))
         .border_color(rgba(LINE))
         .font_weight(FontWeight::MEDIUM)
         .when(!icon.is_empty(), |el| el.child(glyph(icon, 14.)))
@@ -185,10 +441,20 @@ pub fn primary(
 ) -> Control {
     let name = name.into();
     accent_control(id, name.clone())
-        .px(px(10.))
-        .font_weight(FontWeight::MEDIUM)
+        .px(px(14.))
+        .rounded_full()
+        .font_weight(FontWeight::SEMIBOLD)
         .when(!icon.is_empty(), |el| el.child(glyph(icon, 14.)))
         .child(name)
+}
+/// The lit state shared by every picked row: a yellow wash with a hairline ring.
+pub fn picked<E: Styled>(el: E) -> E {
+    el.bg(linear_gradient(
+        90.,
+        linear_color_stop(rgba(0xffe60029), 0.),
+        linear_color_stop(rgba(0xffe6000a), 1.),
+    ))
+    .border_color(rgba(0xffe60047))
 }
 pub fn option(
     id: impl Into<SharedString>,
@@ -199,12 +465,25 @@ pub fn option(
     let name = name.into();
     control(id, name.clone())
         .w_full()
+        .h(px(34.))
         .px(px(9.))
         .gap(px(9.))
+        .rounded(px(12.))
         .aria_selected(selected)
-        .when(selected, |el| el.bg(rgba(SELECT)).text_color(rgb(ACCENT)))
-        .when(!icon.is_empty(), |el| el.child(glyph(icon, 15.)))
+        .when(selected, |el| picked(el).text_color(rgb(FG)))
+        .when(!icon.is_empty(), |el| {
+            el.child(glyph(icon, 15.).text_color(rgb(if selected { ACCENT } else { MUTED })))
+        })
         .child(div().flex_1().truncate().child(name))
+}
+/// A segmented choice: tabs, shells, roles.
+pub fn chip(id: impl Into<SharedString>, name: &'static str, selected: bool) -> Control {
+    control(id, name)
+        .px(px(11.))
+        .h(px(28.))
+        .rounded_full()
+        .when(selected, |el| picked(el).text_color(rgb(ACCENT)))
+        .child(name)
 }
 pub fn format_time(at: i64, day: bool) -> String {
     Local
@@ -215,6 +494,22 @@ pub fn format_time(at: i64, day: bool) -> String {
                 .to_string()
         })
         .unwrap_or_default()
+}
+/// Compact age for dense lists: now, 5m, 3h, 2d, then a date.
+pub fn ago(at: i64) -> String {
+    let minutes = (Local::now().timestamp_millis() - at) / 60_000;
+    match minutes {
+        _ if at <= 0 => String::new(),
+        i64::MIN..1 => "now".into(),
+        1..60 => format!("{minutes}m"),
+        60..1440 => format!("{}h", minutes / 60),
+        1440..10080 => format!("{}d", minutes / 1440),
+        _ => Local
+            .timestamp_millis_opt(at)
+            .single()
+            .map(|date| date.format("%b %-d").to_string())
+            .unwrap_or_default(),
+    }
 }
 pub fn provider_label(name: &str) -> &'static str {
     match name {
@@ -229,7 +524,16 @@ pub fn provider_icon(name: &str) -> &'static str {
         "codex" => "hexagon",
         "claude" => "asterisk",
         "agy" => "orbit",
-        _ => "square-terminal",
+        _ => "zap",
+    }
+}
+/// Each harness keeps one light so a running agent is recognisable at a glance.
+pub fn provider_tone(name: &str) -> u32 {
+    match name {
+        "codex" => 0x5fe3a1,
+        "claude" => 0xff9f43,
+        "agy" => CYAN,
+        _ => ACCENT,
     }
 }
 pub fn short(s: &str, max: usize) -> String {

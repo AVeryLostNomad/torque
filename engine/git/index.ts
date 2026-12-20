@@ -1,11 +1,12 @@
 import { realpath, rmdir } from 'node:fs/promises'
 import { dirname, normalize, resolve } from 'node:path'
-import type { Change, GitState, Tree } from '../types.ts'
-import { hasPrivateKey, reserve, sensitive, statIfPresent, validate } from './files.ts'
-import { fields, git, github, origin, root, text, transfer } from './process.ts'
+import type { Change, Commit, GitState, Tree } from '../types.ts'
+import { hasPrivateKey, remove, reserve, sensitive, statIfPresent, validate } from './files.ts'
+import { fields, git, github, origin, root, text, transfer, type Author } from './process.ts'
 
-export { listFiles, readFile } from './files.ts'
+export { listFiles, readFile, searchFiles } from './files.ts'
 export { snapshot, restore, type Snapshot } from './handoff.ts'
+export type { Author } from './process.ts'
 
 async function trees(cwd: string) {
   const result: Tree[] = []
@@ -40,16 +41,50 @@ async function changes(cwd: string) {
   return result
 }
 
+// '' on a detached HEAD.
+export function current(cwd: string) {
+  return text(cwd, ['symbolic-ref', '--short', '-q', 'HEAD'], { allow: [1] })
+}
+
 export async function state(cwd: string): Promise<GitState> {
   const top = await root(cwd)
   const [branch, head, remote, worktrees, status] = await Promise.all([
-    text(top, ['symbolic-ref', '--short', '-q', 'HEAD'], { allow: [1] }),
+    current(top),
     text(top, ['rev-parse', '--verify', '-q', 'HEAD'], { allow: [1] }),
     origin(top),
     trees(top),
     changes(top),
   ])
   return { root: top, branch: branch || 'HEAD', head, remote: github(remote), trees: worktrees, changes: status }
+}
+
+// Compare with the local base branch, else with its copy of origin. Only an
+// exact, existing ref name ever reaches the revision parser.
+async function baseRef(cwd: string, base: string) {
+  for (const ref of [`refs/heads/${base}`, `refs/remotes/origin/${base}`]) {
+    const found = await git(cwd, ['show-ref', '--verify', '--hash', '--', ref], { allow: [1, 128] })
+    if (found.length) return ref
+  }
+  return ''
+}
+
+// The newest commits of a checkout that has at least one, and how far it is
+// from the branch a merge or pull request would target.
+export async function history(cwd: string, base: string) {
+  const ref = base && (await baseRef(cwd, base))
+  const [log, counts, unmerged] = await Promise.all([
+    text(cwd, ['log', '-n', '50', '--no-show-signature', '--format=%H%x1f%an%x1f%at%x1f%s', 'HEAD', '--']),
+    ref ? text(cwd, ['rev-list', '--left-right', '--count', `${ref}...HEAD`, '--']) : '',
+    ref ? text(cwd, ['rev-list', '-n', '50', `${ref}..HEAD`, '--']) : '',
+  ])
+  const [behind = 0, ahead = 0] = counts ? counts.split('\t').map(Number) : []
+  const fresh = new Set(unmerged.split('\n'))
+  const commits: Commit[] = []
+  for (const line of log ? log.split('\n') : []) {
+    const [id, author, at, ...subject] = line.split('\x1f')
+    commits.push({ id, subject: subject.join('\x1f'), author, at: Number(at) * 1000, ahead: fresh.has(id) })
+  }
+  return { ahead, behind, commits }
 }
 
 export async function checkout(repo: string, destination: string, token?: string): Promise<string> {
@@ -134,6 +169,83 @@ export async function diff(cwd: string, path?: string): Promise<string> {
   return index.toString() + work.toString()
 }
 
+// One commit against its first parent, with the same exclusions as `diff`.
+export async function show(cwd: string, commit: string, path?: string): Promise<{ title: string; diff: string }> {
+  if (!/^[a-f\d]{7,64}$/.test(commit)) throw new Error('Choose a commit of this checkout.')
+  if (path) validate(path)
+  const top = await root(cwd)
+  const id = await text(top, ['rev-parse', '--verify', '-q', '--end-of-options', `${commit}^{commit}`], {
+    allow: [1],
+  })
+  if (!id) throw new Error('Choose a commit of this checkout.')
+  const scope = ['--no-show-signature', '--no-renames', '--diff-merges=first-parent', '--format=']
+  const [title, names] = await Promise.all([
+    text(top, ['show', '-s', '--no-show-signature', '--format=%s', id, '--']),
+    git(top, ['show', ...scope, '--name-only', '-z', id, '--']),
+  ])
+  const touched = fields(names).filter(Boolean)
+  const safe = touched.filter((file) => !sensitive(file) && (!path || file === path || file.startsWith(`${path}/`)))
+  if (!safe.length) return { title, diff: '' }
+  // Name the files only when some are withheld: a large commit would not fit in argv.
+  const only = safe.length < touched.length ? safe : []
+  const patch = await git(top, ['show', ...scope, '--no-ext-diff', '--no-textconv', '--no-color', id, '--', ...only], {
+    literal: true,
+  })
+  if (hasPrivateKey(patch)) throw new Error('Private keys cannot be previewed.')
+  return { title, diff: patch.toString() }
+}
+
+// What `git add` may take without a review: never secrets, nested repositories
+// or names that could address Git metadata.
+async function pending(top: string) {
+  const paths: string[] = []
+  for (const change of await changes(top)) {
+    if (change.work === ' ' || change.protected || change.path.endsWith('/')) continue
+    try {
+      validate(change.path)
+    } catch {
+      continue
+    }
+    if (!(await statIfPresent(resolve(top, change.path)))?.isDirectory()) paths.push(change.path)
+  }
+  return paths
+}
+
+export async function stageAll(cwd: string, staged: boolean): Promise<void> {
+  const top = await root(cwd)
+  if (!staged) {
+    await git(top, ['reset', '-q'])
+    return
+  }
+  const paths = await pending(top)
+  if (paths.length)
+    await git(top, ['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], {
+      literal: true,
+      input: paths.join('\0') + '\0',
+    })
+}
+
+// Tracked files return to HEAD in both layers; an untracked file is deleted.
+export async function discard(cwd: string, path: string): Promise<void> {
+  validate(path)
+  const top = await root(cwd)
+  const change = (await changes(top)).find((c) => c.path === path)
+  if (!change) throw new Error('This file has no pending changes.')
+  if (change.protected || (change.from && sensitive(change.from)))
+    throw new Error('Sensitive files must be managed separately.')
+  if (change.index === '?') return remove(top, path)
+  const head = await text(top, ['rev-parse', '--verify', '-q', 'HEAD'], { allow: [1] })
+  await git(
+    top,
+    [
+      ...(head ? ['restore', '--source=HEAD', '--staged', '--worktree'] : ['rm', '-q', '-f']),
+      '--pathspec-from-file=-',
+      '--pathspec-file-nul',
+    ],
+    { literal: true, input: [path, ...(change.from ? [change.from] : [])].join('\0') + '\0' }
+  )
+}
+
 export async function stage(cwd: string, paths: string[], staged: boolean): Promise<void> {
   if (!paths.length) return
   const top = await root(cwd)
@@ -156,14 +268,46 @@ export async function stage(cwd: string, paths: string[], staged: boolean): Prom
   })
 }
 
-export async function commit(cwd: string, message: string): Promise<string> {
+// Sign with the supplied identity only when Git has none configured: never
+// override the author a user chose for this repository.
+async function signature(cwd: string, author?: Author) {
+  return author && !(await text(cwd, ['config', '--get', 'user.email'], { allow: [1] })) ? author : undefined
+}
+
+export async function commit(cwd: string, message: string, author?: Author): Promise<string> {
   if (!message.trim()) throw new Error('Enter a commit message.')
   const staged = fields(
     await git(cwd, ['diff', '--cached', '--name-only', '--no-renames', '--diff-filter=ACMRT', '-z'])
   )
   if (staged.some(sensitive)) throw new Error('Unstage environment files or private keys before committing.')
-  await git(cwd, ['commit', '-F', '-'], { input: message })
+  await git(cwd, ['commit', '-F', '-'], { input: message, author: await signature(cwd, author) })
   return text(cwd, ['rev-parse', 'HEAD'])
+}
+
+// Commit what is staged, staging every pending change first when `everything`
+// is set or the index is empty. Nothing to commit is not an error here.
+export async function commitAll(cwd: string, message: string, author?: Author, everything = true) {
+  const top = await root(cwd)
+  const count = async () => fields(await git(top, ['diff', '--cached', '--name-only', '--no-renames', '-z'])).length
+  let files = everything ? 0 : await count()
+  if (!files) {
+    await stageAll(top, true)
+    files = await count()
+  }
+  if (files) return { id: await commit(top, message, author), files }
+}
+
+// Runs in the checkout that has the target branch checked out. A conflict
+// leaves that checkout exactly as it was.
+export async function merge(cwd: string, branch: string, author?: Author): Promise<void> {
+  await checkBranch(cwd, branch)
+  try {
+    await git(cwd, ['merge', '--no-edit', `refs/heads/${branch}`], { author: await signature(cwd, author) })
+  } catch (error) {
+    if (!(await text(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], { allow: [1] }))) throw error
+    await git(cwd, ['merge', '--abort'])
+    throw new Error(`${branch} conflicts with the project folder, so nothing was merged.`)
+  }
 }
 
 export async function push(cwd: string, token?: string): Promise<void> {

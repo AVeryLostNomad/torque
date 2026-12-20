@@ -4,7 +4,16 @@ import { Connection } from './hub/client.ts'
 import { localUser, profileKey, type Profile } from './profile.ts'
 import { Store } from './storage.ts'
 import { Room } from './room.ts'
-import { id, requiresExecution, type Actor, type Edit, type Envelope, type Frame, type Project } from './protocol.ts'
+import {
+  emptyDraft,
+  id,
+  requiresExecution,
+  type Actor,
+  type Edit,
+  type Envelope,
+  type Frame,
+  type Project,
+} from './protocol.ts'
 import type { Device, Repo } from './types.ts'
 
 export type Broadcast = (event: string, fields: Record<string, unknown>) => void
@@ -92,14 +101,25 @@ export class Mesh {
     room.setPath(path, '')
     return room
   }
+  removeLocal(key: string) {
+    this.local.removeLocal(this.actor.user, key)
+    this.merge(
+      this.catalog.filter((p) => !p.local),
+      this.local.execute(this.actor, { op: 'list' }).catalog!
+    )
+    this.hooks.state()
+  }
+  // The device-private scope of a project: its checkout, selection and worktrees.
+  workspace(project: Project) {
+    return `workspace:${project.local ? this.actor.user.id : this.namespace}:${project.id}`
+  }
   room(key: string) {
     const project = this.catalog.find((p) => p.id === key)
     if (!project) throw Error('Choose a project you have access to.')
     let room = this.rooms.get(key)
     if (!room) {
       const channel = (!project.local && this.online) || this.local.channel(this.actor)
-      const local = `workspace:${project.local ? this.actor.user.id : this.namespace}:${key}`
-      room = new Room(project, channel, this.profile.store, local, this.hooks.change)
+      room = new Room(project, channel, this.profile.store, this.workspace(project), this.hooks.change)
       this.rooms.set(key, room)
     }
     return room
@@ -111,17 +131,28 @@ export class Mesh {
     this.watching = enabled
     this.frame = 0
   }
-  async open(key: string) {
+  // `thread` selects that conversation ('' is the unsaved draft); without it
+  // the previous selection is kept. Only a project opened for the first time,
+  // or one whose conversation is gone, lands on its newest conversation.
+  async open(key: string, thread?: string) {
     const turn = ++this.serial
     const room = this.room(key)
     await room.pull()
     if (this.closed || turn !== this.serial) return
-    if (!room.thread) room.select(room.sorted[0]?.id || '')
+    if (thread !== undefined) room.select(thread)
+    else if (!room.thread && (room.selected || room.store.get(room.local, 'selected') === undefined))
+      room.select(room.sorted.find((t) => !emptyDraft(t))?.id || '')
     this.active = room
     this.profile.store.put(this.namespace, 'project', key)
     this.watch(false)
     this.hooks.state()
     return room
+  }
+  leave() {
+    this.active = undefined
+    this.profile.store.remove(this.namespace, 'project')
+    this.watch(false)
+    this.hooks.state()
   }
   async layout(key: string, group: string, hidden: boolean) {
     const room = this.room(key)

@@ -1,5 +1,5 @@
 import type { Member, Repo, Role } from '../types.ts'
-import { checkLogin, checkRepo, json, numericId, pages, rest } from './api.ts'
+import { checkLogin, checkRepo, GitHubError, json, numericId, pages, rest } from './api.ts'
 
 export { deviceLogin, ghToken } from './auth.ts'
 export { identity } from './api.ts'
@@ -79,6 +79,36 @@ export async function collaborators(token: string, repo: string, signal?: AbortS
     }
   }
   return result
+}
+
+// Open a pull request for a pushed branch, or return the one already open for
+// it. The address is opened in a browser afterwards: accept nothing except a
+// pull request page of this repository.
+export async function pullRequest(
+  token: string,
+  repo: string,
+  head: string,
+  base: string,
+  title: string,
+  signal?: AbortSignal
+): Promise<string> {
+  const path = `/repos/${checkRepo(repo)}/pulls`
+  let pull: { html_url?: unknown } | undefined
+  try {
+    pull = await json(await rest(token, path, signal, { method: 'POST', data: { title, head, base } }))
+  } catch (error) {
+    if (!(error instanceof GitHubError) || error.status !== 422) throw error
+    const query = new URLSearchParams({ head: `${repo.slice(0, repo.indexOf('/'))}:${head}`, base, state: 'open' })
+    const open = await json<unknown>(await rest(token, `${path}?${query}`, signal))
+    pull = Array.isArray(open) ? open[0] : undefined
+    if (!pull)
+      throw new Error('GitHub did not open a pull request. Check that the branch has new commits and its base exists.')
+  }
+  const url = pull?.html_url
+  const prefix = `https://github.com/${repo.toLowerCase()}/pull/`
+  if (typeof url !== 'string' || !url.toLowerCase().startsWith(prefix) || !/^\d+$/.test(url.slice(prefix.length)))
+    throw new Error('Invalid GitHub response')
+  return url
 }
 
 function collaboratorRole(name: string): Role {

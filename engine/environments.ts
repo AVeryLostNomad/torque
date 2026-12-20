@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Room } from './room.ts'
 import type { Broadcast } from './mesh.ts'
@@ -18,14 +19,25 @@ export class Environments {
   async describe(room: Room, file: string) {
     const versions = room.history(file)
     const cwd = room.path()
-    const content = cwd ? await vault.readEnv(cwd, file) : versions[0]?.content || ''
-    const keys = [...new Set([...vault.keys(content), ...(versions[0]?.privateKeys || [])])]
+    const local = cwd ? await vault.inspectEnv(cwd, file, true) : undefined
+    if (local?.healed)
+      this.send('notice', { message: `Changed ${file} to mode 0600 so only your account can read it.` })
+    const rows = local ? vault.parse(local.content).rows.map(({ key, value }) => ({ key, value })) : []
+    const shared = versions[0]?.content || ''
+    const keys = [...new Set([...vault.keys(local ? local.content : shared), ...(versions[0]?.privateKeys || [])])]
+    const files = new Set([...room.versions.values()].map((v) => v.file))
+    if (cwd)
+      for (const entry of await readdir(cwd, { withFileTypes: true }))
+        if (vault.fileName.test(entry.name) && !entry.isDirectory()) files.add(entry.name)
+    files.delete('.env')
     this.send('environment', {
       project: room.project.id,
       file,
+      files: ['.env', ...[...files].sort()],
+      exists: !!local?.exists,
+      rows,
       keys,
       privateKeys: versions[0]?.privateKeys || [],
-      files: [...new Set(['.env', ...[...room.versions.values()].map((v) => v.file)])],
       history: versions.map(({ content: _, ...safe }) => safe),
     })
   }
@@ -44,15 +56,16 @@ export class Environments {
     if (rows) room.store.put(room.local, key, rows)
     else room.store.remove(room.local, key)
   }
-  async localValue(room: Room, file: string, key: string, value: string, expected: string) {
-    const latest = room.history(file)[0]
-    if (!latest || latest.id !== expected || !latest.privateKeys.includes(key))
-      throw Error('Reload the environment and select a published machine-only key.')
+  // Set (or, without a value, remove) one key of the local file. A value that
+  // is hidden from the shared history is also kept for the next checkout.
+  async edit(room: Room, file: string, key: string, value?: string) {
     const cwd = room.path()
     if (!cwd) throw Error('Check out the project first.')
-    const content = await vault.setLocal(cwd, file, key, value)
-    this.remember(room, file, content, latest.privateKeys)
-    this.send('notice', { message: `Saved ${key} on this machine only.` })
+    const content =
+      value === undefined ? await vault.removeValue(cwd, file, key) : await vault.setValue(cwd, file, key, value)
+    const latest = room.history(file)[0]
+    if (latest) this.remember(room, file, content, latest.privateKeys)
+    await this.describe(room, file)
   }
   async publish(room: Room, file: string, privateKeys: string[], expected: string) {
     const local = room.path()

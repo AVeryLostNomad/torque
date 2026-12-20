@@ -11,9 +11,9 @@ import { endpoint, globalHub, pairDevice } from './hub/client.ts'
 import { saveCloudSetting, validateEndpoint } from './agent/models.ts'
 import { modelId } from './agent/loop/controls.ts'
 import { roleName } from './agent/roles.ts'
-import { id, picture, provider, type Edit } from './protocol.ts'
+import { emptyDraft, id, picture, provider, type Edit, type Project } from './protocol.ts'
 import type { Room } from './room.ts'
-import type { Interaction, Picture, PreviewTarget, Repo } from './types.ts'
+import type { Interaction, Picture, PreviewTarget, Provider, Repo } from './types.ts'
 import * as git from './git/index.ts'
 import * as github from './github/index.ts'
 import * as providers from './providers/index.ts'
@@ -32,6 +32,9 @@ const mimeTypes: Record<string, string> = {
 export type Command = { op: string; [key: string]: unknown }
 const str = (x: unknown) => (typeof x === 'string' ? x : '')
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
+// Repositories an account can reach are only sources. The sidebar holds local
+// folders and the repositories a user added to it.
+const inSidebar = (p: Project) => p.local === true || p.hidden === false
 
 export class Desktop {
   private mesh!: Mesh
@@ -42,16 +45,26 @@ export class Desktop {
   private auth?: AbortController
   private polling?: ReturnType<typeof setInterval>
   private rules?: ReturnType<typeof setInterval>
+  private sidebar?: ReturnType<typeof setInterval>
   private lastProblem = ''
   private refreshing = false
   private switching = false
   private catalog = ''
   private submitting = false
   private closing = false
+  private loaded = false
+  private migrating = false
+  private sweeping = false
+  private resweep = false
+  private unreachable = new Set<string>()
+  private lists = new Map<string, string>()
+  private ui: unknown
   constructor(
     private profile: Profile,
     private send: Broadcast
-  ) {}
+  ) {
+    this.ui = profile.store.get('desktop', 'ui') ?? null
+  }
 
   private save() {
     this.profile.store.put('desktop', 'settings', this.profile.settings)
@@ -62,32 +75,14 @@ export class Desktop {
     const mesh = this.mesh
     const room = mesh.active
     const projects = JSON.stringify(mesh.catalog)
-    if (projects !== this.catalog) {
+    const fresh = projects !== this.catalog
+    if (fresh) {
       this.catalog = projects
       this.send('projects', { projects: mesh.catalog })
     }
     this.send('state', {
       project: room?.project.id || '',
       thread: room?.selected || '',
-      // Send only the head's control metadata, never the full transcripts or
-      // inline images of background conversations.
-      threads:
-        room?.sorted.map((thread) => {
-          const head = room.messages.get(thread.head)
-          if (head?.role !== 'assistant') return thread
-          const prompt = room.messages.get(head.parent)?.parts[0]?.text.match(/^[^\r\n]{1,100}/u)?.[0]
-          const agent = {
-            prompt: prompt !== thread.title ? prompt : undefined,
-            state: head.state,
-            device: head.deviceName,
-            provider: head.provider,
-            model: head.model,
-            at: head.at,
-            mine: head.userId === mesh.actor.user.id,
-            usage: head.parts.findLast((part) => part.kind === 'status' && part.title === 'Usage')?.text,
-          }
-          return { ...thread, agent }
-        }) ?? [],
       actions: room ? [...room.actions.values()].filter((a) => !a.deleted) : [],
       cwd: room?.path() || '',
       root: room?.root || '',
@@ -102,36 +97,155 @@ export class Desktop {
       clientId: settings.clientId,
       provider: settings.provider,
       model: settings.model,
+      ui: this.ui,
     })
+    // Selecting a conversation or giving it a worktree changes its own row.
+    if (room) this.threads(room)
+    if (fresh && this.loaded) void this.catalogChanged()
+  }
+  // One list per sidebar project, resent only when it changed. It carries the
+  // head's control metadata, never transcripts or inline images.
+  private threads(room: Room) {
+    if (this.closing) return
+    const mesh = this.mesh
+    const project = room.project.id
+    const selected = room === mesh.active ? room.selected : undefined
+    const threads = []
+    for (const thread of room.sorted) {
+      if (emptyDraft(thread) && thread.id !== selected) continue
+      const head = room.messages.get(thread.head)
+      const prompt =
+        head?.role === 'assistant'
+          ? room.messages.get(head.parent)?.parts[0]?.text.match(/^[^\r\n]{1,100}/u)?.[0]
+          : undefined
+      threads.push({
+        id: thread.id,
+        title: thread.title,
+        head: thread.head,
+        at: thread.at,
+        origin: thread.origin,
+        card: thread.card,
+        tree: room.bound(thread.id) !== '',
+        agent:
+          head?.role === 'assistant'
+            ? {
+                prompt: prompt !== thread.title ? prompt : undefined,
+                state: head.state,
+                device: head.deviceName,
+                provider: head.provider,
+                model: head.model,
+                at: head.at,
+                mine: head.userId === mesh.actor.user.id,
+                usage: head.parts.findLast((part) => part.kind === 'status' && part.title === 'Usage')?.text,
+              }
+            : undefined,
+      })
+    }
+    const list = JSON.stringify(threads)
+    if (this.lists.get(project) === list) return
+    this.lists.set(project, list)
+    this.send('threads', { project, threads })
   }
   private history(room: Room) {
     if (room !== this.mesh.active) return
     this.send('history', { project: room.project.id, thread: room.selected, messages: room.conversation })
   }
   private change(room: Room, edits: Edit[]) {
-    if (room !== this.mesh.active || this.closing) return
+    if (this.closing) return
+    const active = room === this.mesh.active
     let refresh = false
     let state = false
+    let list = false
     for (const { value } of edits) {
       if (value.kind === 'thread') {
-        state = true
-        if (value.id === room.selected) refresh = true
+        list = true
+        if (active && value.id === room.selected) {
+          refresh = true
+          // Deleted on another device while open here: fall back to the draft.
+          if (value.deleted) {
+            room.select('')
+            state = true
+          }
+        }
       }
       // Begin advances the thread head, but completion, failure, and stop
-      // only update the message. Streaming deltas stay out of workspace state.
-      if (
-        value.kind === 'action' ||
-        (value.kind === 'message' && value.role === 'assistant' && value.state !== 'running')
-      )
-        state = true
+      // only update the message. Streaming deltas stay out of the lists.
+      if (value.kind === 'message' && value.role === 'assistant' && value.state !== 'running') list = true
+      if (!active) continue
+      if (value.kind === 'action') state = true
       if (value.kind === 'env') this.send('environmentChanged', { file: value.file, project: room.project.id })
     }
     if (state) this.state()
+    else if (list && (active || inSidebar(room.project))) this.threads(room)
+    if (!active) return
     if (refresh) this.history(room)
     else
       for (const { value } of edits)
         if (value.kind === 'message' && room.thread?.head === value.id)
           this.send('message', { thread: room.selected, message: value })
+  }
+  // Before repositories were added to the sidebar one by one, every reachable
+  // repository was listed. Keep the ones this device has worked in, once.
+  private async migrate() {
+    const mesh = this.mesh
+    const store = this.profile.store
+    if (this.migrating || (mesh.online && !mesh.connected) || store.get(mesh.namespace, 'sidebar')) return
+    this.migrating = true
+    try {
+      for (const project of mesh.catalog) {
+        if (project.local || project.hidden !== undefined) continue
+        const scope = mesh.workspace(project)
+        if (store.get(scope, 'root') || store.get(scope, 'selected') !== undefined)
+          await mesh.layout(project.id, project.group || '', false)
+        if (mesh !== this.mesh || this.closing) return
+      }
+      store.put(mesh.namespace, 'sidebar', true)
+    } finally {
+      this.migrating = false
+    }
+  }
+  private async catalogChanged() {
+    await this.migrate().catch((err) => this.background(err))
+    void this.sweep()
+  }
+  // The hub only pushes changes of the open project. Pull the other sidebar
+  // projects one after another, so their conversation lists stay current too.
+  private async sweep() {
+    if (this.sweeping) {
+      this.resweep = true
+      return
+    }
+    if (this.closing || this.switching || !this.loaded) return
+    this.sweeping = true
+    const mesh = this.mesh
+    const failed = new Set<string>()
+    try {
+      for (const project of mesh.catalog.filter(inSidebar).slice(0, 24)) {
+        if (project.id === mesh.active?.project.id || !mesh.catalog.some((p) => p.id === project.id)) continue
+        // The connection reports its own outage; do not repeat it per project.
+        if (mesh.online && !mesh.connected && !project.local) continue
+        try {
+          const room = mesh.room(project.id)
+          await room.pull()
+          if (this.closing || this.switching || mesh !== this.mesh) return
+          this.threads(room)
+        } catch (err) {
+          if (this.closing || this.switching || mesh !== this.mesh) return
+          // The working-copy poll resets background()'s memory every few
+          // seconds: remember here what an earlier sweep already reported.
+          const message = errorText(err)
+          if (!failed.has(message) && !this.unreachable.has(message)) this.background(err)
+          failed.add(message)
+        }
+      }
+      this.unreachable = failed
+    } finally {
+      this.sweeping = false
+      if (this.resweep) {
+        this.resweep = false
+        void this.sweep()
+      }
+    }
   }
   private background(err: unknown) {
     const message = errorText(err)
@@ -151,6 +265,9 @@ export class Desktop {
     this.output = new Outputs(mesh, this.send)
     this.agents = new Agents(mesh, this.trees, this.output, this.send)
     this.boards = new Boards(mesh, this.trees, this.agents, this.send)
+    this.loaded = false
+    this.lists.clear()
+    this.unreachable.clear()
     this.state()
     const { settings, hardware } = this.profile
     if (!hardware.gpu)
@@ -167,12 +284,16 @@ export class Desktop {
           .repos(settings.credential)
           .then((items) => mesh.refresh(items))
           .catch((e) => this.background(e))
+      await this.migrate().catch((err) => this.background(err))
       const last = this.profile.store.get<string>(mesh.namespace, 'project')
-      if (last && mesh.catalog.some((p) => p.id === last && !p.hidden)) await this.selectProject(last)
+      if (last && mesh.catalog.some((p) => p.id === last && inSidebar(p))) await this.selectProject(last)
     } finally {
       mesh.start()
+      this.loaded = true
       this.polling = setInterval(() => void this.refreshWorkingCopy(), 5000)
       this.rules = setInterval(() => void this.boards.poll().catch((err) => this.background(err)), 90_000)
+      this.sidebar = setInterval(() => void this.sweep(), 8000)
+      void this.sweep()
     }
   }
   private async refreshWorkingCopy() {
@@ -192,6 +313,7 @@ export class Desktop {
   private async disconnect() {
     clearInterval(this.polling)
     clearInterval(this.rules)
+    clearInterval(this.sidebar)
     await this.agents.stop()
     await this.output.close()
     await this.mesh.close()
@@ -222,8 +344,12 @@ export class Desktop {
       }
       this.save()
       this.send('accountChanged', {})
+      // The UI drops its lists with the account: send every one again.
+      this.lists.clear()
+      this.state()
     } finally {
       this.switching = false
+      void this.sweep()
     }
   }
   private async login(q: Command) {
@@ -273,9 +399,12 @@ export class Desktop {
       if (controller === this.auth) this.send('loginCode', {})
     }
   }
-  private async selectProject(key: string) {
-    const room = await this.mesh.open(key)
+  private async selectProject(key: string, thread?: string) {
+    const previous = this.mesh.active
+    const room = await this.mesh.open(key, thread)
     if (!room) return
+    // The empty draft it had selected is listed only while it is open.
+    if (previous && previous !== room && inSidebar(previous.project)) this.threads(previous)
     this.history(room)
     if (room.project.role === 'owner' && room.project.repo && this.mesh.online) {
       void this.mesh.online.sync(key, room.project.repo.fullName).catch((err) => this.background(err))
@@ -418,24 +547,75 @@ export class Desktop {
         return
       }
       case 'models': {
-        const engine = provider.parse(q.provider)
         const device = str(q.device) || hardware.id
-        if (device !== hardware.id && (!room || room.project.local))
-          throw Error('Choose a shared project to discover remote models.')
-        const models =
-          device === hardware.id
-            ? await providers.models(engine, settings.apiKeys)
+        const local = device === hardware.id
+        if (!local && (!room || room.project.local)) throw Error('Choose a shared project to discover remote models.')
+        const discover = async (engine: Provider) =>
+          local
+            ? providers.models(engine, settings.apiKeys)
             : z
                 .array(z.string().min(1).max(640))
                 .max(20_000)
                 .parse(await this.mesh.ask(room!, device, 'models', engine, 30_000))
-        this.send('models', { provider: engine, device, models })
+        if (q.provider != null) {
+          const engine = provider.parse(q.provider)
+          this.send('models', { provider: engine, device, models: await discover(engine) })
+          return
+        }
+        const target = this.mesh.devices.find((d) => d.id === device)
+        if (!local && !target?.online) throw Error('That device is offline. Choose another device.')
+        const listed = local ? await providers.providers() : target!.providers
+        // Every harness answers on its own: a slow or signed-out one never
+        // holds back the rest, and still accepts an explicit model name.
+        await Promise.all(
+          [...listed].sort((a, b) => Number(b === 'omp') - Number(a === 'omp')).map(async (engine) => {
+            let models = ['default']
+            try {
+              models = await discover(engine)
+            } catch (err) {
+              this.background(err)
+            }
+            this.send('models', { provider: engine, device, models })
+          })
+        )
         return
       }
       case 'add':
-        return this.selectProject(await this.trees.add(path))
+      case 'addRepo': {
+        const project = q.op === 'add' ? await this.trees.add(path) : this.mesh.catalog.find((p) => p.id === key)
+        if (!project) throw Error('Choose a project you have access to.')
+        if (!inSidebar(project)) await this.mesh.layout(project.id, project.group || '', false)
+        return this.selectProject(project.id)
+      }
+      case 'removeProject': {
+        const project = this.mesh.catalog.find((p) => p.id === key)
+        if (!project) throw Error('Choose a project you have access to.')
+        const messages = this.mesh.room(key).messages
+        if ([...this.agents.running.keys()].some((turn) => messages.has(turn)))
+          throw Error('Stop the running turn first.')
+        // Forgetting never deletes a folder, a checkout or shared history.
+        if (project.local) this.mesh.removeLocal(key)
+        else {
+          await this.mesh.layout(key, project.group || '', true)
+          if (this.mesh.active?.project.id === key) this.mesh.leave()
+        }
+        this.lists.delete(key)
+        return
+      }
       case 'project':
         return this.selectProject(key)
+      case 'open': {
+        const target = str(q.project)
+        if (room?.project.id !== target) return this.selectProject(target, key)
+        return this.selectThread(room, key)
+      }
+      case 'ui': {
+        const value = q.value ?? null
+        if (Buffer.byteLength(JSON.stringify(value)) > 65_536) throw Error('Interface state is limited to 64 KB.')
+        this.ui = value
+        this.profile.store.put('desktop', 'ui', value)
+        return
+      }
       case 'layout':
         return this.mesh.layout(key, str(q.group), q.hidden === true)
       case 'approve':
@@ -471,7 +651,7 @@ export class Desktop {
         return this.selectThread(room, key)
       case 'files':
       case 'file':
-        return this.trees.browse(room, path, q.op === 'file')
+        return this.trees.browse(room, path, q.op === 'file', str(q.query).trim())
       case 'git':
         await this.trees.refresh(room)
         return
@@ -484,9 +664,15 @@ export class Desktop {
         this.state()
         await this.trees.refresh(room)
         return
-      case 'diff':
-        this.send('diff', { project, path, diff: await git.diff(await this.trees.ensure(room), path || undefined) })
+      case 'diff': {
+        const cwd = await this.trees.ensure(room)
+        const commit = str(q.commit)
+        const shown = commit
+          ? await git.show(cwd, commit, path || undefined)
+          : { title: path || 'All changes', diff: await git.diff(cwd, path || undefined) }
+        this.send('diff', { project, path, commit, ...shown })
         return
+      }
       case 'members':
       case 'syncMembers': {
         if (!this.mesh.online || !room.project.repo) throw Error('Connect to a hub to manage project access.')
@@ -502,8 +688,10 @@ export class Desktop {
         return
       case 'environment':
         return this.trees.env.describe(room, file)
-      case 'privateValue':
-        return this.trees.env.localValue(room, file, key, str(q.value), str(q.previous))
+      case 'setEnv':
+        return this.trees.env.edit(room, file, str(q.key), str(q.value))
+      case 'removeEnv':
+        return this.trees.env.edit(room, file, str(q.key))
       case 'compare':
         this.trees.env.compare(room, key)
         return
@@ -526,8 +714,19 @@ export class Desktop {
     }
     if (room.project.role === 'viewer') throw Error('This project is read-only.')
     switch (q.op) {
+      // The draft is saved as a conversation by its first message.
       case 'new':
-        return this.selectThread(room, (await room.create()).id)
+        return this.selectThread(room, '')
+      case 'deleteThread': {
+        const thread = room.threads.get(key)
+        if (!thread || thread.deleted) throw Error('Conversation no longer available.')
+        if (room.messages.get(thread.head)?.state === 'running') throw Error('Stop the running turn first.')
+        await this.output.stop(key).catch((err) => this.background(err))
+        // The change hook has already moved an open conversation to the draft.
+        await room.write({ op: 'discard', project, thread: key, expected: thread.head })
+        await this.trees.release(room, key)
+        break
+      }
       case 'fork':
         return this.selectThread(
           room,
@@ -597,30 +796,24 @@ export class Desktop {
       }
       case 'publishEnv':
         return this.trees.env.publish(room, file, z.array(z.string()).parse(q.privateKeys), str(q.previous))
-      case 'attachBranch':
-        await git.attachBranch(await this.trees.ensure(room), str(q.branch).trim())
+      case 'stage': {
+        const cwd = await this.trees.ensure(room)
+        if (path) await git.stage(cwd, [path], q.staged === true)
+        else await git.stageAll(cwd, q.staged === true)
         break
-      case 'createTree': {
-        const branch = str(q.branch).trim()
-        const thread = await this.trees.create(room, branch, {
-          origin: room.thread,
-          base: str(q.base).trim() || undefined,
-        })
-        return this.selectThread(room, thread.id)
       }
-      case 'switchTree':
-        if (!room.thread) room.select((await room.create()).id)
-        await this.trees.switch(room, path)
-        break
-      case 'removeTree':
-        await this.trees.remove(room, path)
-        break
-      case 'stage':
-        await git.stage(await this.trees.ensure(room), [path], q.staged === true)
+      case 'discard':
+        await git.discard(await this.trees.ensure(room), path)
         break
       case 'commit':
-        await git.commit(await this.trees.ensure(room), str(q.message))
+        await this.trees.commit(room, str(q.message))
         this.send('notice', { message: 'Commit created.' })
+        break
+      case 'merge':
+        await this.trees.merge(room)
+        break
+      case 'pullRequest':
+        await this.trees.pullRequest(room, str(q.title))
         break
       case 'push':
         await git.push(await this.trees.ensure(room), settings.credential)

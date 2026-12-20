@@ -22,11 +22,13 @@ type Options = {
   allow?: number[]
   literal?: boolean
   isolated?: boolean
+  author?: Author
 }
+export type Author = { name: string; email: string }
 
 // Do not let the invoking terminal redirect Git to a different index, worktree,
 // object store or config, or trace an HTTP Authorization header to disk.
-function environment({ token, literal, isolated }: Options) {
+function environment({ token, literal, isolated, author }: Options) {
   const env = { ...process.env }
   for (const key of Object.keys(env)) {
     if (/^GIT_/i.test(key) && !/^GIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL)$/i.test(key)) delete env[key]
@@ -38,6 +40,7 @@ function environment({ token, literal, isolated }: Options) {
   env.LC_ALL = 'C'
   if (literal) env.GIT_LITERAL_PATHSPECS = '1'
   const config: [string, string][] = []
+  if (author) config.push(['user.name', author.name], ['user.email', author.email])
   if (isolated) {
     config.push(
       ['core.hooksPath', process.platform === 'win32' ? 'NUL' : '/dev/null'],

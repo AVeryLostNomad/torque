@@ -1,9 +1,9 @@
-mod agents;
 mod boards;
 mod chat;
 mod chrome;
 mod composer;
 mod fields;
+mod fuzzy;
 mod inspector;
 mod preview;
 mod settings;
@@ -21,10 +21,11 @@ use gpui::{
     prelude::FluentBuilder as _,
     *,
 };
+use inspector::{Files, GitView, Vault};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
     time::Duration,
 };
 
@@ -32,7 +33,6 @@ use std::{
 enum Panel {
     #[default]
     Closed,
-    Agents,
     Files,
     Source,
     Boards,
@@ -41,12 +41,10 @@ enum Panel {
     Environment,
     People,
     Settings,
-    Projects,
 }
 impl Panel {
     fn title(self) -> &'static str {
         match self {
-            Self::Agents => "Agent activity",
             Self::Files => "Files",
             Self::Source => "Source control",
             Self::Boards => "GitHub Projects",
@@ -55,13 +53,11 @@ impl Panel {
             Self::Environment => "Environment",
             Self::People => "Project access",
             Self::Settings => "Settings",
-            Self::Projects => "Manage projects",
             Self::Closed => "",
         }
     }
     fn icon(self) -> &'static str {
         match self {
-            Self::Agents => "messages-square",
             Self::Files => "files",
             Self::Source => "git-branch",
             Self::Boards => "columns-3",
@@ -70,46 +66,54 @@ impl Panel {
             Self::Environment => "key-round",
             Self::People => "users",
             Self::Settings => "settings",
-            Self::Projects => "folders",
             Self::Closed => "x",
         }
+    }
+    /// Wide panels show a canvas; the rest are lists.
+    fn wide(self) -> bool {
+        matches!(self, Self::Preview | Self::Boards)
     }
 }
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Popup {
     #[default]
     None,
-    Provider,
     Device,
     Model,
     Mention,
-    Groups,
+    // Sidebar menus. `Torque::menu` names the project or group they act on.
+    Sort,
+    Add,
+    Project,
+    Group,
+}
+impl Popup {
+    fn composer(self) -> bool {
+        matches!(self, Self::Device | Self::Model | Self::Mention)
+    }
+}
+/// Sidebar arrangement, stored on this device and restored on launch.
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+struct Prefs {
+    sort: String,
+    collapsed: Vec<String>,
+    folded: Vec<String>,
+    colors: HashMap<String, String>,
+}
+/// A sent turn shown before the engine has stored it.
+struct Outgoing {
+    project: String,
+    // Empty when sent from a draft: the conversation did not exist yet.
+    thread: String,
+    prompt: String,
+    pictures: Vec<Photo>,
 }
 struct Confirmation {
     title: String,
     detail: String,
     button: String,
     command: Value,
-}
-#[derive(Default)]
-struct Files {
-    path: String,
-    entries: Vec<FileEntry>,
-    open: Option<Content>,
-}
-#[derive(Default)]
-struct GitView {
-    data: Option<Git>,
-    diff: Option<(String, String)>,
-    creating: bool,
-}
-#[derive(Default)]
-struct Vault {
-    data: Environment,
-    editing: Option<String>,
-    selected: HashSet<String>,
-    diff: Option<(String, Vec<Difference>)>,
-    stale: bool,
 }
 #[derive(Default)]
 struct BoardView {
@@ -159,10 +163,13 @@ struct Composer {
     next: u64,
     provider: String,
     model: String,
-    models: Vec<String>,
+    // Every harness's models on `catalog_device`, loaded once and kept warm.
+    catalog: HashMap<String, Vec<String>>,
+    catalog_device: String,
     device: String,
     choice: usize,
     submitted: Option<(String, String)>,
+    outgoing: Option<Outgoing>,
 }
 pub struct Torque {
     bridge: Option<Bridge>,
@@ -171,13 +178,19 @@ pub struct Torque {
     fields: Fields,
     workspace: Workspace,
     projects: Vec<Project>,
+    threads: HashMap<String, Vec<Thread>>,
     messages: Vec<Message>,
     ready: bool,
     rail: bool,
-    group: String,
-    show_hidden: bool,
-    manage_id: String,
+    prefs: Option<Prefs>,
+    more: HashSet<String>,
+    menu: String,
     panel: Panel,
+    // The last panel and composer menu stay drawn while they animate out.
+    shown_panel: Panel,
+    shown_popup: Popup,
+    panel_width: f32,
+    last_notice: Option<(bool, String)>,
     popup: Popup,
     files: Files,
     git: GitView,
@@ -247,13 +260,18 @@ impl Torque {
             composer,
             workspace: Workspace::default(),
             projects: vec![],
+            threads: HashMap::new(),
             messages: vec![],
             ready: false,
             rail: true,
-            group: String::new(),
-            show_hidden: false,
-            manage_id: String::new(),
+            prefs: None,
+            more: HashSet::new(),
+            menu: String::new(),
             panel: Panel::Closed,
+            shown_panel: Panel::Closed,
+            shown_popup: Popup::None,
+            panel_width: 0.,
+            last_notice: None,
             popup: Popup::None,
             files: Files::default(),
             git: GitView::default(),
@@ -281,18 +299,40 @@ impl Torque {
     fn readonly(&self) -> bool {
         self.project().is_some_and(|p| p.role == "viewer")
     }
+    fn chats(&self, project: &str) -> &[Thread] {
+        self.threads.get(project).map_or(&[], Vec::as_slice)
+    }
     fn thread(&self) -> Option<&Thread> {
-        self.workspace
-            .threads
+        self.chats(&self.workspace.project)
             .iter()
             .find(|t| t.id == self.workspace.thread)
+    }
+    fn prefs(&self) -> &Prefs {
+        static EMPTY: std::sync::LazyLock<Prefs> = std::sync::LazyLock::new(Prefs::default);
+        self.prefs.as_ref().unwrap_or(&EMPTY)
+    }
+    fn update_prefs(&mut self, change: impl FnOnce(&mut Prefs), cx: &mut Context<Self>) {
+        let prefs = self.prefs.get_or_insert_default();
+        change(prefs);
+        let value = json!(prefs);
+        self.issue(json!({"op":"ui","value":value}), cx);
+    }
+    fn set_popup(&mut self, popup: Popup, cx: &mut Context<Self>) {
+        self.popup = popup;
+        if popup.composer() {
+            self.shown_popup = popup;
+        }
+        cx.notify();
     }
     fn busy(&self, op: &str) -> bool {
         self.pending.values().any(|s| s == op)
     }
     fn issue(&mut self, mut value: Value, cx: &mut Context<Self>) {
         let op = value["op"].as_str().unwrap_or_default().to_owned();
-        if !matches!(op.as_str(), "watch" | "interact" | "approve" | "stopJob") {
+        if !matches!(
+            op.as_str(),
+            "watch" | "interact" | "approve" | "stopJob" | "ui"
+        ) {
             self.sequence += 1;
             value["ticket"] = json!(self.sequence);
             self.pending.insert(self.sequence, op);
@@ -344,6 +384,11 @@ impl Torque {
             Event::Error { message, op } => {
                 if matches!(op.as_deref(), Some("send" | "steer")) {
                     self.composer.submitted = None;
+                    self.composer.outgoing = None;
+                }
+                if op.as_deref() == Some("files") {
+                    // A listing that failed is not still on its way.
+                    self.files.loading.clear();
                 }
                 self.notify(message, true, cx)
             }
@@ -352,6 +397,7 @@ impl Torque {
                 self.pending.remove(&ticket);
                 if op == "send" || op == "steer" {
                     self.composer.submitted = None;
+                    self.composer.outgoing = None;
                 }
             }
             Event::State { state } => {
@@ -363,7 +409,9 @@ impl Torque {
                     self.expanded.clear();
                     self.chat_scroll = ScrollHandle::new();
                     self.preview = PreviewView::default();
-                    self.popup = Popup::None;
+                    if self.popup.composer() {
+                        self.popup = Popup::None;
+                    }
                     self.zoom = None;
                     if self.panel == Panel::Preview {
                         self.issue(json!({"op":"watch","enabled":true}), cx)
@@ -371,16 +419,13 @@ impl Torque {
                 }
                 let checkout_changed = self.workspace.cwd != state.cwd;
                 if moved || checkout_changed {
-                    self.fields.set("privateValue", "", window, cx);
-                    self.git = GitView::default();
-                    self.files = Files::default();
-                    self.vault = Vault::default();
+                    self.reset_checkout(window, cx);
                 }
                 if switched {
                     self.board = BoardView::default();
                     self.account.members.clear();
                     self.notice = None;
-                    if self.panel != Panel::Settings {
+                    if state.project.is_empty() && self.panel != Panel::Settings {
                         self.panel = Panel::Closed;
                     }
                 }
@@ -399,29 +444,53 @@ impl Torque {
                 if self.workspace.hub != state.hub {
                     self.fields.set("hub", state.hub.clone(), window, cx);
                 }
+                if self.prefs.is_none() {
+                    self.prefs = Some(serde_json::from_value(state.ui.clone()).unwrap_or_default());
+                }
                 self.workspace = state;
                 self.ready = true;
                 if let Some(p) = self.project() {
-                    window.set_window_title(&format!("{} — Torque", p.name))
+                    window.set_window_title(&format!("{} — Torque", p.title()))
                 } else {
                     window.set_window_title("Torque")
+                }
+                // Keep every harness's model list warm so the picker opens complete.
+                let executor = self.executor().id.clone();
+                if self.composer.catalog_device != executor {
+                    self.composer.catalog.clear();
+                    self.composer.catalog_device = executor.clone();
+                    self.issue(json!({"op":"models","device":executor}), cx);
                 }
                 if (moved || checkout_changed) && !self.workspace.project.is_empty() {
                     if moved && self.panel == Panel::Closed {
                         self.composer.field.update(cx, |s, cx| s.focus(window, cx));
                     }
-                    if checkout_changed && self.panel == Panel::Source {
-                        self.issue(json!({"op":"git"}), cx)
+                    self.load_panel(self.panel, window, cx);
+                    if checkout_changed && !moved && self.panel != Panel::Source {
+                        // A worktree was just created: the branch in the header is stale.
+                        self.issue(json!({"op":"git"}), cx);
                     }
-                    if self.panel == Panel::Files {
-                        self.issue(json!({"op":"files"}), cx)
-                    }
-                    if self.panel == Panel::Environment {
-                        self.issue(json!({"op":"environment"}), cx)
+                    if switched && matches!(self.panel, Panel::Boards | Panel::People) {
+                        self.open_panel(self.panel, window, cx);
                     }
                 }
             }
-            Event::Projects { projects } => self.projects = projects,
+            Event::Projects { projects } => {
+                self.threads
+                    .retain(|id, _| projects.iter().any(|p| &p.id == id));
+                self.projects = projects
+            }
+            Event::Threads {
+                project: p,
+                threads,
+            } => {
+                self.threads.insert(p, threads);
+            }
+            Event::Browse { url } => {
+                if url.starts_with("https://") {
+                    cx.open_url(&url)
+                }
+            }
             Event::History {
                 thread: t,
                 project: p,
@@ -446,33 +515,25 @@ impl Torque {
                 if self.git.data == state {
                     return;
                 }
-                if self.git.data.as_ref().is_some_and(|g| g.branch == "HEAD")
-                    && state.as_ref().is_some_and(|g| g.branch != "HEAD")
-                {
-                    self.fields.set("attachBranch", "", window, cx);
-                }
                 self.git.data = state;
             }
             Event::Files {
                 project: p,
                 path,
+                query,
                 entries,
-            } if &p == project => {
-                self.files = Files {
-                    path,
-                    entries,
-                    open: None,
-                }
-            }
+            } if &p == project => self.on_files(path, query, entries, cx),
             Event::File {
                 project: p,
                 content,
-            } if &p == project => self.files.open = Some(content),
+            } if &p == project => self.on_file(content, cx),
             Event::Diff {
                 project: p,
                 path,
+                commit,
+                title,
                 diff,
-            } if &p == project => self.git.diff = Some((path, diff)),
+            } if &p == project => self.on_diff(path, commit, title, diff, window, cx),
             Event::Members {
                 project: p,
                 members,
@@ -495,23 +556,15 @@ impl Torque {
                 self.board.loaded = true;
             }
             Event::Environment { project: p, data } if &p == project => {
-                self.fields.set("env", data.file.clone(), window, cx);
-                self.fields.set("privateValue", "", window, cx);
-                self.vault = Vault {
-                    selected: data.private_keys.iter().cloned().collect(),
-                    data,
-                    ..Default::default()
-                };
+                self.on_environment(data, window, cx)
             }
             Event::EnvironmentDiff {
                 project: p,
                 id,
                 changes,
-            } if &p == project => self.vault.diff = Some((id, changes)),
-            Event::EnvironmentChanged { project: p, file }
-                if &p == project && file == self.vault.data.file =>
-            {
-                self.vault.stale = true
+            } if &p == project => self.on_environment_diff(id, changes, cx),
+            Event::EnvironmentChanged { project: p, file } if &p == project => {
+                self.on_environment_changed(file, cx)
             }
             Event::Targets {
                 project: p,
@@ -542,8 +595,8 @@ impl Torque {
                 provider,
                 device,
                 models,
-            } if self.composer.provider == provider && self.executor().id == device => {
-                self.composer.models = models
+            } if self.composer.catalog_device == device => {
+                self.composer.catalog.insert(provider, models);
             }
             Event::Compiled { script } => self.console.compiled = Some(script),
             Event::Job {
@@ -614,7 +667,10 @@ impl Torque {
             }
             Event::AccountChanged => {
                 self.panel = Panel::Closed;
-                self.group.clear();
+                self.threads.clear();
+                self.more.clear();
+                self.composer.catalog_device.clear();
+                self.composer.outgoing = None;
                 self.composer.drafts.clear();
                 self.console = Console::default();
                 self.fields = Fields::new(window, cx);
@@ -629,7 +685,7 @@ impl Torque {
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.composer.pictures.clear();
                 self.composer.submitted = None;
-                self.vault = Vault::default();
+                self.reset_checkout(window, cx);
                 self.confirm = None;
                 self.popup = Popup::None;
             }
@@ -671,23 +727,14 @@ impl Torque {
         if self.panel == Panel::Preview && panel != Panel::Preview {
             self.issue(json!({"op":"watch","enabled":false}), cx)
         }
-        if self.panel == Panel::Environment && panel != Panel::Environment {
-            self.vault.editing = None;
-            self.fields.set("privateValue", "", window, cx);
-        }
         self.panel = panel;
+        self.load_panel(panel, window, cx);
         match panel {
-            Panel::Files => self.issue(json!({"op":"files","path":self.files.path}), cx),
-            Panel::Source => self.issue(json!({"op":"git"}), cx),
             Panel::Boards if self.project().is_some_and(|p| p.repo.is_some()) => {
                 self.issue(json!({"op":"boards"}), cx)
             }
             Panel::Terminal => self.fields.script.update(cx, |f, cx| f.focus(window, cx)),
             Panel::Preview => self.issue(json!({"op":"watch","enabled":true}), cx),
-            Panel::Environment => self.issue(
-                json!({"op":"environment","file":self.fields.get("env",cx)}),
-                cx,
-            ),
             Panel::People
                 if self.workspace.connected && self.project().is_some_and(|p| !p.local) =>
             {
@@ -726,27 +773,18 @@ impl Torque {
             "apiKey" => self.save_provider_setting(window, cx),
             "keyName" => self.fields.focus("apiKey", window, cx),
             "search" => {
-                if let Some(p) = self.visible_projects(cx).first() {
+                if let Some(p) = self.sidebar_projects(cx).first() {
                     self.issue(json!({"op":"project","id":p.id}), cx)
                 }
             }
-            "model" => self.pick_model(self.fields.get("model", cx), window, cx),
-            "branch" | "base" => self.create_tree(cx),
-            "attachBranch" => self.attach_branch(cx),
-            "group" => self.set_group(cx),
-            "env" => self.issue(
-                json!({"op":"environment","file":self.fields.get("env",cx)}),
-                cx,
-            ),
-            "privateValue" => {
-                if let Some(name) = self.vault.editing.take() {
-                    let data = &self.vault.data;
-                    self.issue(json!({"op":"privateValue","id":name,"project":self.workspace.project,
-                        "file":data.file,"previous":data.history.first().map(|h|h.id.as_str()).unwrap_or(""),
-                        "value":self.fields.get("privateValue",cx)}),cx);
-                    self.fields.set("privateValue", "", window, cx);
-                }
+            "model" => {
+                self.picker_key("enter", window, cx);
             }
+            "group" => self.set_group(window, cx),
+            "repo" => self.add_first_repo(cx),
+            "fileFilter" => self.filter_files(cx),
+            "commit" => self.commit_changes(window, cx),
+            "envKey" | "envValue" => self.save_env_row(window, cx),
             "url" => self.preview_url(cx),
             "type" => self.preview_type(window, cx),
             "device" => self.update_device(self.workspace.hardware.accepting, cx),

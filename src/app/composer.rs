@@ -83,27 +83,15 @@ const COMMANDS: &[Shortcut] = &[
     ),
     (
         "/model",
-        "Choose a model",
+        "Choose an agent and model",
         "cpu",
         Command::Picker(Popup::Model),
-    ),
-    (
-        "/provider",
-        "Choose an agent",
-        "orbit",
-        Command::Picker(Popup::Provider),
     ),
     (
         "/device",
         "Choose where to run",
         "monitor",
         Command::Picker(Popup::Device),
-    ),
-    (
-        "/agents",
-        "View running agents and recent conversations",
-        "messages-square",
-        Command::Panel(Panel::Agents),
     ),
     ("/new", "New conversation", "plus", Command::New),
     (
@@ -173,15 +161,42 @@ fn slash_query(text: &str, cursor: usize) -> Option<&str> {
 enum Pick {
     Command(&'static Shortcut),
     Mention(Box<Suggestion>),
-    Provider(&'static str),
     Device(usize),
     Settings(usize),
-    DefaultModel,
-    Model(usize),
+    // `model` is "default" for the harness's own choice.
+    Model { provider: String, model: String },
     CustomModel,
 }
+/// One row of a menu: a caption above a section, or a choice by index.
+enum Line {
+    Caption(String, String),
+    Pick(usize),
+}
 
-const AGENTS: [&str; 4] = ["omp", "codex", "claude", "agy"];
+// Harness order in the model menu. Torque's own agent groups its models by API.
+const AGENTS: [&str; 4] = ["claude", "codex", "agy", "omp"];
+
+/// The caption a model is listed under: one per harness, and for Torque's
+/// built-in agent one per API provider (`anthropic/…`, `openrouter/…`).
+fn section(provider: &str, model: &str) -> String {
+    match (provider, model.split_once('/')) {
+        ("omp", Some((api, _))) => format!("Torque · {api}"),
+        ("omp", None) => "Torque".into(),
+        ("claude", _) => "Claude Code".into(),
+        ("codex", _) => "ChatGPT · Codex".into(),
+        _ => provider_label(provider).into(),
+    }
+}
+/// What a model is called inside its section.
+fn model_title(provider: &str, model: &str) -> String {
+    if model == "default" {
+        return format!("{} default", provider_label(provider));
+    }
+    match (provider, model.split_once('/')) {
+        ("omp", Some((_, id))) => id.into(),
+        _ => model.into(),
+    }
+}
 
 struct Suggestion {
     value: String,
@@ -217,6 +232,7 @@ impl Composer {
                         });
                     if mention || command {
                         this.popup = Popup::Mention;
+                        this.shown_popup = Popup::Mention;
                         this.composer.choice = 0;
                         if mention
                             && !this.board.loaded
@@ -225,8 +241,7 @@ impl Composer {
                         {
                             this.issue(json!({"op":"boards","cached":true}), cx)
                         }
-                    } else if matches!(this.popup, Popup::Mention | Popup::Provider | Popup::Device)
-                    {
+                    } else if matches!(this.popup, Popup::Mention | Popup::Device) {
                         this.popup = Popup::None;
                     }
                     cx.notify();
@@ -242,10 +257,12 @@ impl Composer {
             next: 0,
             provider: "omp".into(),
             model: "default".into(),
-            models: vec![],
+            catalog: HashMap::new(),
+            catalog_device: String::new(),
             device: String::new(),
             choice: 0,
             submitted: None,
+            outgoing: None,
         }
     }
 }
@@ -323,6 +340,7 @@ impl Torque {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.composer.outgoing = None;
         if let Some((from, prompt)) = self.composer.submitted.take() {
             self.composer.drafts.remove(&from);
             if project == self.workspace.project
@@ -439,7 +457,7 @@ impl Torque {
             );
         }
         for project in &self.projects {
-            if !project.hidden && project.repo.is_some() {
+            if project.hidden != Some(true) && project.repo.is_some() {
                 add(
                     format!("@{}", project.name),
                     project.name.clone(),
@@ -528,28 +546,24 @@ impl Torque {
         match pick {
             Pick::Command(cmd) => return self.run_command(cmd, w, cx),
             Pick::Mention(s) => return self.complete_mention(s, w, cx),
-            Pick::Provider(p) => {
-                if self.composer.provider != *p {
-                    self.composer.provider = (*p).to_owned();
-                    self.composer.model = "default".into();
-                    self.composer.models.clear();
-                }
-            }
             Pick::Device(index) => {
                 let d = &self.workspace.devices[*index];
                 if !self.usable(d) {
                     return;
                 }
                 self.composer.device.clone_from(&d.id);
-                self.composer.models.clear();
             }
             Pick::Settings(tab) => {
                 self.account.tab = *tab;
                 return self.open_panel(Panel::Settings, w, cx);
             }
-            Pick::Model(i) => return self.pick_model(self.composer.models[*i].clone(), w, cx),
-            Pick::DefaultModel => return self.pick_model("default".into(), w, cx),
-            Pick::CustomModel => return self.pick_model(self.fields.get("model", cx), w, cx),
+            Pick::Model { provider, model } => {
+                self.composer.provider.clone_from(provider);
+                self.composer.model.clone_from(model);
+            }
+            Pick::CustomModel => {
+                self.composer.model = self.fields.get("model", cx).trim().to_owned()
+            }
         }
         self.popup = Popup::None;
         self.composer.field.update(cx, |s, cx| s.focus(w, cx));
@@ -569,17 +583,15 @@ impl Torque {
         }
     }
 
-    fn picker_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        if matches!(self.popup, Popup::None | Popup::Groups)
-            || !matches!(key, "up" | "down" | "tab" | "enter" | "escape")
-        {
+    pub(super) fn picker_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.popup.composer() || !matches!(key, "up" | "down" | "tab" | "enter" | "escape") {
             return false;
         }
         if key == "escape" {
             self.popup = Popup::None;
             self.composer.field.update(cx, |s, cx| s.focus(w, cx));
         } else {
-            let picks = self.picks(cx);
+            let picks = self.picks(self.popup, cx);
             if picks.is_empty() {
                 return false;
             }
@@ -665,6 +677,19 @@ impl Torque {
             return;
         }
         self.composer.submitted = Some((draft_key(&self.workspace), prompt.clone()));
+        // Show the turn at once; the stored messages replace it when they arrive.
+        self.composer.outgoing = Some(Outgoing {
+            project: self.workspace.project.clone(),
+            thread: self.workspace.thread.clone(),
+            prompt: prompt.clone(),
+            pictures: field
+                .tokens()
+                .iter()
+                .filter_map(|span| self.composer.pictures.get(span.token().id().as_ref()))
+                .cloned()
+                .collect(),
+        });
+        self.chat_scroll.scroll_to_bottom();
         self.popup = Popup::None;
         let device = if self.project().is_some_and(|p| p.local) {
             &self.workspace.hardware.id
@@ -672,21 +697,6 @@ impl Torque {
             &self.composer.device
         };
         self.issue(json!({"op":"send","prompt":prompt,"provider":self.composer.provider,"model":self.composer.model,"device":device,"images":images,"project":self.workspace.project}),cx);
-    }
-    pub(super) fn pick_model(
-        &mut self,
-        model: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.composer.model = if model.trim().is_empty() {
-            "default".into()
-        } else {
-            model.trim().into()
-        };
-        self.popup = Popup::None;
-        self.composer.field.update(cx, |s, cx| s.focus(window, cx));
-        cx.notify();
     }
     fn popup(&mut self, popup: Popup, w: &mut Window, cx: &mut Context<Self>) {
         self.popup = if self.popup == popup {
@@ -701,17 +711,21 @@ impl Torque {
                 .iter()
                 .position(|d| d.id == self.executor().id)
                 .unwrap_or(0),
-            Popup::Provider => AGENTS
-                .iter()
-                .position(|p| *p == self.composer.provider)
-                .unwrap_or(0),
             _ => 0,
         };
         if self.popup == Popup::Model {
             self.fields.set("model", "", w, cx);
             self.fields.focus("model", w, cx);
-            self.composer.models.clear();
-            self.issue(json!({"op":"models","provider":self.composer.provider,"device":self.executor().id}), cx);
+            self.composer.choice = self
+                .picks(Popup::Model, cx)
+                .iter()
+                .position(|pick| {
+                    matches!(pick, Pick::Model { provider, model }
+                        if *provider == self.composer.provider && *model == self.composer.model)
+                })
+                .unwrap_or(0);
+            // The cached catalog is shown immediately; this refreshes it underneath.
+            self.issue(json!({"op":"models","device":self.executor().id}), cx);
         } else {
             self.composer.field.update(cx, |s, cx| s.focus(w, cx));
         }
@@ -733,9 +747,70 @@ impl Torque {
         device.id == self.workspace.hardware.id
             || device.online && device.accepting && self.project().is_some_and(|p| !p.local)
     }
-
-    fn picks(&self, cx: &App) -> Vec<Pick> {
-        match self.popup {
+    /// Every model of every installed harness, best match first when searching.
+    fn models(&self, cx: &App) -> Vec<Pick> {
+        let text = self.fields.get("model", cx);
+        let query = fuzzy::query(&text);
+        let installed = &self.executor().providers;
+        let fallback = ["default".to_owned()];
+        let mut found = Vec::new();
+        for (rank, provider) in AGENTS.into_iter().enumerate() {
+            if provider != "omp" && !installed.iter().any(|p| p == provider) {
+                continue;
+            }
+            let models = self
+                .composer
+                .catalog
+                .get(provider)
+                .map_or(&fallback[..], Vec::as_slice);
+            for (index, model) in models.iter().enumerate() {
+                let title = section(provider, model);
+                let key = if query.is_empty() {
+                    (0, 0, 0)
+                } else {
+                    // Search what is displayed: the section name, then the id.
+                    let name = if model == "default" { "default" } else { model };
+                    let Some(score) = query.score(&format!("{title} {provider} {name}")) else {
+                        continue;
+                    };
+                    (query.tier(model), (score / 10.).round() as i32, model.len())
+                };
+                found.push((key, rank, index, title, provider, model));
+            }
+        }
+        // The harness in use leads an unfiltered menu.
+        let current = |provider: &str| provider != self.composer.provider;
+        found.sort_by(|a, b| (a.0, current(a.4), a.1, a.2).cmp(&(b.0, current(b.4), b.1, b.2)));
+        // Keep a section together, placed where its best match ranks.
+        let mut sections = Vec::<&str>::new();
+        for entry in &found {
+            if !sections.contains(&entry.3.as_str()) {
+                sections.push(&entry.3)
+            }
+        }
+        let mut picks = Vec::with_capacity(found.len() + 2);
+        for name in sections {
+            for entry in found.iter().filter(|entry| entry.3 == name) {
+                picks.push(Pick::Model {
+                    provider: entry.4.to_owned(),
+                    model: entry.5.clone(),
+                })
+            }
+        }
+        let typed = text.trim();
+        if !typed.is_empty()
+            && !typed.contains(char::is_whitespace)
+            && !picks
+                .iter()
+                .any(|pick| matches!(pick, Pick::Model { model, .. } if model == typed))
+        {
+            picks.push(Pick::CustomModel)
+        }
+        picks.push(Pick::Settings(2));
+        picks
+    }
+    fn picks(&self, menu: Popup, cx: &App) -> Vec<Pick> {
+        match menu {
             Popup::Mention => {
                 let field = self.composer.field.read(cx);
                 if mention_range(field).is_some() {
@@ -757,53 +832,37 @@ impl Torque {
                         .collect()
                 }
             }
-            Popup::Provider => AGENTS
-                .into_iter()
-                .map(Pick::Provider)
-                .chain([Pick::Settings(2)])
-                .collect(),
             Popup::Device => (0..self.workspace.devices.len())
                 .map(Pick::Device)
                 .chain([Pick::Settings(1)])
                 .collect(),
-            Popup::Model => {
-                let query = self.fields.get("model", cx);
-                let query = query.trim();
-                let needle = query.to_ascii_lowercase();
-                let mut items = Vec::new();
-                let custom = !query.is_empty() && query != "default";
-                if custom {
-                    items.push(Pick::CustomModel);
-                }
-                if "default".contains(&needle) {
-                    items.push(Pick::DefaultModel);
-                }
-                for (i, model) in self.composer.models.iter().enumerate() {
-                    if model == "default" {
-                        continue;
-                    }
-                    if custom && model == query {
-                        items[0] = Pick::Model(i);
-                    } else if needle.is_empty()
-                        || model
-                            .as_bytes()
-                            .windows(needle.len())
-                            .any(|part| part.eq_ignore_ascii_case(needle.as_bytes()))
-                    {
-                        items.push(Pick::Model(i));
-                    }
-                }
-                if items.len() > 1 && matches!(items[0], Pick::CustomModel) {
-                    items.swap(0, 1);
-                }
-                items
-            }
+            Popup::Model => self.models(cx),
             _ => vec![],
         }
+    }
+    /// Menu rows: picks, with a caption wherever the model section changes.
+    fn lines(&self, picks: &[Pick]) -> Vec<Line> {
+        let mut lines = Vec::with_capacity(picks.len() + 8);
+        let mut last = String::new();
+        for (index, pick) in picks.iter().enumerate() {
+            if let Pick::Model { provider, model } = pick {
+                let name = section(provider, model);
+                if name != last {
+                    lines.push(Line::Caption(name.clone(), provider.clone()));
+                    last = name;
+                }
+            } else if !last.is_empty() {
+                lines.push(Line::Caption("More".into(), String::new()));
+                last.clear();
+            }
+            lines.push(Line::Pick(index));
+        }
+        lines
     }
 
     fn picker_item(
         &self,
+        menu: Popup,
         pick: &Pick,
         index: usize,
         width: f32,
@@ -812,6 +871,7 @@ impl Torque {
         let selected = index == self.composer.choice;
         let mut checked = false;
         let mut enabled = true;
+        let mut tone = MUTED;
         let (id, title, icon, detail) = match pick {
             Pick::Command((name, hint, icon, _)) => (
                 format!(
@@ -831,22 +891,6 @@ impl Torque {
                 s.icon,
                 s.detail.clone(),
             ),
-            Pick::Provider(p) => {
-                checked = *p == self.composer.provider;
-                let detail = match *p {
-                    "omp" => "Built in · API & local models",
-                    _ if !self.executor().providers.iter().any(|v| v == *p) => "Not installed",
-                    "codex" => "Codex CLI",
-                    "agy" => "agy · ACP",
-                    _ => "Claude Code",
-                };
-                (
-                    format!("use-{p}"),
-                    provider_label(p).to_owned(),
-                    provider_icon(p),
-                    detail.to_owned(),
-                )
-            }
             Pick::Settings(2) => (
                 "agent-settings".into(),
                 "Providers and API keys".into(),
@@ -881,44 +925,79 @@ impl Torque {
                     detail,
                 )
             }
-            Pick::Model(_) | Pick::DefaultModel => {
-                let model = if let Pick::Model(i) = pick {
-                    self.composer.models[*i].as_str()
-                } else {
-                    "default"
-                };
-                checked = model == self.composer.model;
-                let title = if model == "default" {
-                    "Provider default"
-                } else {
-                    model
-                };
+            Pick::Model { provider, model } => {
+                checked = *provider == self.composer.provider && *model == self.composer.model;
+                tone = provider_tone(provider);
                 (
-                    format!("model-{model}"),
-                    title.to_owned(),
-                    "cpu",
-                    String::new(),
+                    format!("model-{provider}-{model}"),
+                    model_title(provider, model),
+                    provider_icon(provider),
+                    if model == "default" {
+                        "Let the harness choose".to_owned()
+                    } else {
+                        String::new()
+                    },
                 )
             }
             Pick::CustomModel => (
                 "custom-model".into(),
-                format!("Use {}", self.fields.get("model", cx).trim()),
+                format!("Use “{}”", self.fields.get("model", cx).trim()),
                 "corner-down-left",
-                "Custom ID".into(),
+                format!("Custom ID · {}", provider_label(&self.composer.provider)),
             ),
         };
-        option(id, title, icon, selected)
-            .h(px(34.))
-            .when(!detail.is_empty(), |item| {
-                item.child(dim(detail).max_w(px((width - 190.).min(218.))).truncate())
-            })
+        let command = matches!(pick, Pick::Command(_));
+        control(id, title.clone())
+            .w_full()
+            .h(px(40.))
+            .px(px(7.))
+            .gap(px(11.))
+            .rounded(px(14.))
+            .aria_selected(selected)
+            .when(selected, picked)
+            .child(
+                row()
+                    .size(px(28.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .rounded(px(9.))
+                    .bg(rgba(TINT))
+                    .border_1()
+                    .border_color(rgba(if selected { 0xffe60066 } else { 0 }))
+                    .child(glyph(icon, 15.).text_color(rgb(if selected { ACCENT } else { tone }))),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(relative(0.62))
+                    .truncate()
+                    .text_color(rgb(FG))
+                    .when(command || matches!(pick, Pick::Model { .. }), |el| {
+                        el.font_family(MONO).text_size(px(12.5))
+                    })
+                    .child(title),
+            )
+            .child(
+                dim(detail)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .max_w(px((width - 190.).max(60.))),
+            )
             .when(checked, |item| {
                 item.child(glyph("check", 14.).text_color(rgb(MINT)))
             })
-            .when(!enabled, |item| item.opacity(0.6).cursor_default())
+            .when(selected && enabled, |item| {
+                item.child(kbd(if command && menu == Popup::Mention {
+                    "tab"
+                } else {
+                    "↵"
+                }))
+            })
+            .when(!enabled, |item| item.opacity(0.5).cursor_default())
             .when(enabled, |item| {
                 item.on_click(cx.listener(move |this, _, w, cx| {
-                    if let Some(pick) = this.picks(cx).get(index) {
+                    if let Some(pick) = this.picks(this.shown_popup, cx).get(index) {
                         this.choose(pick, w, cx);
                     }
                 }))
@@ -926,31 +1005,37 @@ impl Torque {
     }
 
     fn picker(&mut self, width: f32, w: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.popup;
-        if matches!(menu, Popup::None | Popup::Groups) {
+        let open = self.popup.composer();
+        let shown = reveal("composer-menu", open, 220, w, cx);
+        let menu = self.shown_popup;
+        if shown <= 0.001 || !menu.composer() {
             return None;
         }
-        let width = (width - if width < 625. { 28. } else { 64. }).min(460.);
+        let width = (width - 24.).min(if menu == Popup::Model { 560. } else { 480. });
         let input = self.composer.field.read(cx);
         let lines = input
             .visible_row_range()
             .map_or(2, |rows| rows.len().clamp(2, 9));
         let height =
-            (w.viewport_size().height.as_f32() - TOP - 140. - 23. * lines as f32).clamp(145., 360.);
+            (w.viewport_size().height.as_f32() - TOP - 170. - 24. * lines as f32).clamp(170., 420.);
         let query = match menu {
             Popup::Model => self.fields.get("model", cx),
             Popup::Mention => input.cursor().to_string(),
             _ => String::new(),
         };
-        let items = self.picks(cx);
-        let count = items.len();
         let mention = menu == Popup::Mention && mention_range(input).is_some();
+        let items = self.picks(menu, cx);
+        let count = items.len();
+        if count == 0 && !mention {
+            return None;
+        }
+        let rows = self.lines(&items);
         let state = w.use_state(cx, |_, _| {
             (menu, String::new(), None, UniformListScrollHandle::new())
         });
         let scroll = state.update(cx, |(last_menu, last_query, last_choice, scroll), _| {
             if menu != *last_menu || *last_query != query {
-                if menu == Popup::Model {
+                if menu == Popup::Model && *last_menu == menu {
                     self.composer.choice = 0;
                 }
                 *last_query = query;
@@ -959,71 +1044,90 @@ impl Torque {
             }
             self.composer.choice = self.composer.choice.min(count.saturating_sub(1));
             if count > 0 && *last_choice != Some(self.composer.choice) {
-                scroll.scroll_to_item(self.composer.choice, ScrollStrategy::Nearest);
+                let line = rows
+                    .iter()
+                    .position(|line| matches!(line, Line::Pick(i) if *i == self.composer.choice))
+                    .unwrap_or(0);
+                // Keep a section's caption in view with its first model.
+                let line = if line > 0 && matches!(rows[line - 1], Line::Caption(..)) {
+                    line - 1
+                } else {
+                    line
+                };
+                scroll.scroll_to_item(line, ScrollStrategy::Nearest);
                 *last_choice = Some(self.composer.choice);
             }
             scroll.clone()
         });
         let title = match menu {
-            Popup::Provider => "Agents".to_owned(),
-            Popup::Device => "Execution device".to_owned(),
-            Popup::Model => format!(
-                "{} · {}",
-                provider_label(&self.composer.provider),
-                self.executor().name
-            ),
+            Popup::Device => "Run on".to_owned(),
+            Popup::Model => format!("Models on {}", self.executor().name),
             _ if mention => "Add context".to_owned(),
             _ => "Commands".to_owned(),
         };
         let header = row()
-            .h(px(26.))
-            .px(px(8.))
-            .gap(px(7.))
+            .h(px(28.))
+            .px(px(9.))
+            .gap(px(8.))
             .flex_shrink_0()
-            .child(
-                dim(title)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(ACCENT)),
-            )
+            .child(eyebrow(title).text_color(rgb(ACCENT)))
             .child(space())
-            .when(count > 0, |e| {
-                e.child(dim(format!("{} / {count}", self.composer.choice + 1)))
+            .when(menu == Popup::Model && self.busy("models"), |e| {
+                e.child(dim("Refreshing…").text_size(px(11.)))
             })
-            .child(dim("↑ ↓  ·  Enter  ·  Esc").text_color(rgb(FAINT)));
-        if count == 0 && !mention {
-            return None;
-        }
+            .when(count > 0, |e| {
+                e.child(
+                    dim(format!("{} / {count}", self.composer.choice + 1))
+                        .font_family(MONO)
+                        .text_size(px(10.5))
+                        .text_color(rgb(FAINT)),
+                )
+            });
         let mut body = glass()
             .id("composer-picker")
             .occlude()
             .absolute()
             .left(px(0.))
             .bottom(relative(1.))
-            .mb(px(8.))
+            .mb(px(8. - (1. - shown) * 10.))
+            .opacity(shown)
             .w(px(width))
             .max_h(px(height))
+            .rounded(px(24.))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.popup = Popup::None;
-                cx.notify()
+                if this.popup.composer() {
+                    this.popup = Popup::None;
+                    cx.notify()
+                }
             }))
             .child(header);
-        let mut room = height - 44.;
+        let mut room = height - 46.;
         if menu == Popup::Model {
-            body = body.child(self.fields.input("model").cleanable(true));
-            room -= 40.;
-            if self.busy("models") {
-                body = body.child(dim("Discovering models…").px(px(8.)));
-                room -= 20.;
-            } else if self.composer.provider == "omp"
-                && self.composer.models.iter().all(|id| id == "default")
-            {
-                body = body.child(
-                    dim("Enter provider/model, add an API key or start a local model.")
-                        .truncate()
-                        .px(px(8.)),
-                );
-                room -= 20.;
-            }
+            body = body.child(
+                row()
+                    .mx(px(3.))
+                    .mb(px(4.))
+                    .pl(px(11.))
+                    .pr(px(6.))
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgba(WELL))
+                    .border_1()
+                    .border_color(rgba(LINE))
+                    .gap(px(6.))
+                    .child(glyph("search", 14.).text_color(rgb(MUTED)))
+                    .child(
+                        div().flex_1().child(
+                            self.fields
+                                .input("model")
+                                .appearance(false)
+                                .bordered(false)
+                                .cleanable(true),
+                        ),
+                    ),
+            );
+            room -= 44.;
         }
         if count == 0 {
             return Some(
@@ -1038,17 +1142,35 @@ impl Torque {
                 .into_any_element(),
             );
         }
+        let total = rows.len();
         let list = uniform_list(
             "picker-scroll",
-            count,
+            total,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 range
-                    .map(|index| this.picker_item(&items[index], index, width, cx))
+                    .map(|line| match &rows[line] {
+                        Line::Caption(name, provider) => row()
+                            .h(px(40.))
+                            .px(px(9.))
+                            .pt(px(14.))
+                            .gap(px(7.))
+                            .when(!provider.is_empty(), |el| {
+                                el.child(
+                                    glyph(provider_icon(provider), 12.)
+                                        .text_color(rgb(provider_tone(provider))),
+                                )
+                            })
+                            .child(eyebrow(name))
+                            .into_any_element(),
+                        Line::Pick(index) => this
+                            .picker_item(menu, &items[*index], *index, width, cx)
+                            .into_any_element(),
+                    })
                     .collect()
             }),
         )
         .w_full()
-        .h(px(room.min(count as f32 * 34.)))
+        .h(px(room.min(total as f32 * 40.)))
         .track_scroll(&scroll);
         Some(body.child(list).into_any_element())
     }
@@ -1058,8 +1180,8 @@ impl Torque {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let compact = width < 625.;
-        let tiny = width < 545.;
+        let compact = width < 640.;
+        let tiny = width < 520.;
         let disabled = self.composer.field.read(cx).value().trim().is_empty()
             || self.composer.submitted.is_some();
         let running = self.messages.last().filter(|m| m.state == "running");
@@ -1078,32 +1200,32 @@ impl Torque {
             .aria_label("Message")
             .appearance(false)
             .bordered(false)
-            .text_size(px(15.))
-            .line_height(px(23.))
+            .text_size(px(15.5))
+            .line_height(px(24.))
             .token(move |ctx, _, _| {
                 if let Some(photo) = photos.get(ctx.token().id().as_ref()) {
                     row()
                         .h(ctx.line_height())
-                        .rounded(px(5.))
+                        .rounded(px(7.))
                         .overflow_hidden()
-                        .bg(rgba(SELECT))
+                        .bg(rgba(TINT_STRONG))
                         .gap(px(5.))
-                        .pr(px(5.))
+                        .pr(px(6.))
                         .child(
                             img(photo.clone())
                                 .w(px(34.))
                                 .h_full()
                                 .object_fit(ObjectFit::Cover),
                         )
-                        .child(dim(ctx.token().label().clone()).text_color(rgb(ACCENT)))
+                        .child(dim(ctx.token().label().clone()).text_color(rgb(FG)))
                         .into_any_element()
                 } else {
                     row()
                         .h(ctx.line_height())
-                        .px(px(4.))
-                        .rounded(px(4.))
-                        .bg(rgba(SELECT))
-                        .child(label(format!("@{}", ctx.token().label())).text_color(rgb(ACCENT)))
+                        .px(px(5.))
+                        .rounded(px(6.))
+                        .bg(rgba(0x00e5ff24))
+                        .child(label(format!("@{}", ctx.token().label())).text_color(rgb(CYAN)))
                         .into_any_element()
                 }
             })
@@ -1146,34 +1268,18 @@ impl Torque {
                 accepted
             });
         let device = self.executor();
-        let model = &self.composer.model;
+        let provider = self.composer.provider.as_str();
+        let model = self.composer.model.as_str();
+        let menu_open = self.popup.composer();
         let tools = row()
             .w_full()
-            .gap(px(if tiny { 0. } else { 3. }))
+            .gap(px(if tiny { 0. } else { 2. }))
             .child(
-                icon_button("attach", "Attach images", "paperclip")
+                ghost("attach", "Attach images", "paperclip")
                     .on_click(cx.listener(|this, _, w, cx| this.choose_path("attach", w, cx))),
             )
-            .when(!tiny, |e| {
-                e.child(
-                    icon_button("mention", "Mention a device, repository or card", "at-sign")
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.composer.field.update(cx, |s, cx| {
-                                let prefix = if s.cursor() > 0
-                                    && !s.value()[..s.cursor()].ends_with(char::is_whitespace)
-                                {
-                                    " @"
-                                } else {
-                                    "@"
-                                };
-                                s.insert(prefix, w, cx);
-                                s.focus(w, cx)
-                            });
-                        })),
-                )
-            })
             .child(
-                icon_button("commands", "Commands · /", "slash").on_click(cx.listener(
+                ghost("commands", "Commands · /", "slash").on_click(cx.listener(
                     |this, _, w, cx| {
                         if this.composer.field.read(cx).value().is_empty() {
                             this.composer.field.update(cx, |field, cx| {
@@ -1189,78 +1295,142 @@ impl Torque {
                     },
                 )),
             )
-            .child(div().h(px(15.)).w(px(1.)).mx(px(3.)).bg(rgba(LINE)))
+            .when(!tiny, |e| {
+                e.child(
+                    ghost("mention", "Mention a device, repository or card", "at-sign").on_click(
+                        cx.listener(|this, _, w, cx| {
+                            this.composer.field.update(cx, |s, cx| {
+                                let prefix = if s.cursor() > 0
+                                    && !s.value()[..s.cursor()].ends_with(char::is_whitespace)
+                                {
+                                    " @"
+                                } else {
+                                    "@"
+                                };
+                                s.insert(prefix, w, cx);
+                                s.focus(w, cx)
+                            });
+                        }),
+                    ),
+                )
+            })
             .child(
-                control("provider", "Select agent")
-                    .px(px(6.))
-                    .gap(px(5.))
-                    .when(self.composer.provider == "omp", |e| e.child(mark(15.)))
-                    .when(self.composer.provider != "omp", |e| {
+                control("model-select", "Choose agent and model")
+                    .h(px(34.))
+                    .pl(px(9.))
+                    .pr(px(10.))
+                    .ml(px(4.))
+                    .gap(px(7.))
+                    .rounded_full()
+                    .bg(rgba(TINT))
+                    .when(self.popup == Popup::Model, picked)
+                    .child(
+                        glyph(provider_icon(provider), 15.)
+                            .text_color(rgb(provider_tone(provider))),
+                    )
+                    .when(!tiny, |e| {
                         e.child(
-                            glyph(provider_icon(&self.composer.provider), 15.)
-                                .text_color(rgb(ACCENT)),
+                            div()
+                                .text_color(rgb(FG))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(provider_label(provider)),
                         )
                     })
-                    .child(provider_label(&self.composer.provider))
-                    .child(glyph("chevron-down", 12.).text_color(rgb(FAINT)))
-                    .on_click(cx.listener(|this, _, w, cx| this.popup(Popup::Provider, w, cx))),
-            )
-            .child(
-                control("model-select", "Select model")
-                    .px(px(6.))
-                    .gap(px(4.))
-                    .text_color(rgb(MUTED))
-                    .when(tiny, |e| e.child(glyph("cpu", 15.)))
-                    .when(!tiny, |e| {
-                        e.child(if model == "default" {
-                            "Default".to_owned()
-                        } else {
-                            short(model, if compact { 9 } else { 20 })
-                        })
+                    .when(model != "default" && !compact, |e| {
+                        let name = model_title(provider, model);
+                        e.child(
+                            dim(short(name.rsplit('/').next().unwrap_or(&name), 24))
+                                .font_family(MONO)
+                                .text_size(px(11.5)),
+                        )
                     })
-                    .child(glyph("chevron-down", 12.))
+                    .child(glyph("chevron-down", 12.).text_color(rgb(FAINT)))
                     .on_click(cx.listener(|this, _, w, cx| this.popup(Popup::Model, w, cx))),
             )
-            .child(space())
             .child(
-                control("executor", "Select execution device")
-                    .text_color(rgb(MUTED))
-                    .px(px(6.))
+                control("executor", "Choose where this runs")
+                    .h(px(34.))
+                    .px(px(9.))
                     .gap(px(6.))
+                    .rounded_full()
+                    .text_color(rgb(MUTED))
+                    .when(self.popup == Popup::Device, picked)
                     .child(glyph("monitor", 15.))
-                    .when(!tiny, |e| {
-                        e.child(short(&device.name, if compact { 10 } else { 18 }))
-                    })
-                    .child(glyph("chevron-down", 12.))
+                    .when(!compact, |e| e.child(short(&device.name, 18)))
                     .on_click(cx.listener(|this, _, w, cx| this.popup(Popup::Device, w, cx))),
             )
+            .child(space())
+            .when(!compact, |e| {
+                e.child(
+                    row()
+                        .gap(px(5.))
+                        .mr(px(8.))
+                        .text_size(px(11.))
+                        .text_color(rgb(FAINT))
+                        .children(
+                            if menu_open {
+                                [("↑↓", "choose"), ("↵", "take"), ("esc", "close")]
+                            } else {
+                                [("↵", "send"), ("⇧↵", "new line"), ("/", "commands")]
+                            }
+                            .into_iter()
+                            .flat_map(|(key, hint)| [kbd(key), div().mr(px(4.)).child(hint)]),
+                        ),
+                )
+            })
             .when(
                 owned && running.is_some_and(|m| m.provider == "omp") && !disabled,
                 |e| {
                     e.child(
-                        send_button("steer-turn", "Guide the running agent · Enter", "arrow-up")
-                            .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
+                        send_button(
+                            "steer-turn",
+                            "Guide the running agent · Enter",
+                            "arrow-up",
+                            SendState::Ready,
+                        )
+                        .mr(px(4.))
+                        .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
                     )
                 },
             )
             .child(if let Some(m) = running {
                 let key = m.id.clone();
                 if owned {
-                    send_button("cancel-turn", "Stop this turn", "square").on_click(cx.listener(
-                        move |this, _, _, cx| this.issue(json!({"op":"cancel","id":key}), cx),
-                    ))
+                    send_button("cancel-turn", "Stop this turn", "square", SendState::Stop)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.issue(json!({"op":"cancel","id":key}), cx)
+                        }))
                 } else {
-                    icon_button("view-running", "View agent activity", "messages-square").on_click(
-                        cx.listener(|this, _, w, cx| this.open_panel(Panel::Agents, w, cx)),
+                    ghost(
+                        "view-running",
+                        "Someone else's turn is running",
+                        "loader-circle",
                     )
                 }
             } else {
-                send_button("send", "Send message · Enter", "arrow-up")
-                    .when(disabled, |e| e.opacity(0.45).cursor_default())
-                    .when(!disabled, |e| {
-                        e.on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
-                    })
+                send_button(
+                    "send",
+                    "Send message · Enter",
+                    "arrow-up",
+                    if disabled {
+                        SendState::Off
+                    } else {
+                        SendState::Ready
+                    },
+                )
+                .when(!disabled, |e| {
+                    e.on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
+                })
             });
+        let focus = reveal(
+            "composer-focus",
+            self.composer.field.focus_handle(cx).is_focused(w),
+            350,
+            w,
+            cx,
+        );
+        let mut shadows = lift();
+        shadows.push(halo(CYAN, 0.3 * focus));
         col()
             // GPUI dispatches bound input actions before raw key events. Catch them
             // here so navigation doesn't move the caret or insert a literal tab.
@@ -1284,36 +1454,27 @@ impl Torque {
             .w_full()
             .items_center()
             .flex_shrink_0()
-            .px(px(if compact { 14. } else { 32. }))
-            .pt(px(9.))
-            .pb(px(23.))
+            .px(px(if compact { 2. } else { 12. }))
+            .pb(px(4.))
             .child(
                 col()
                     .relative()
                     .w_full()
-                    .max_w(px(822.))
+                    .max_w(px(896.))
                     .child(
-                        col()
+                        pane()
                             .w_full()
-                            .rounded(px(20.))
-                            .border_1()
-                            .border_color(rgba(
-                                if self.composer.field.focus_handle(cx).is_focused(w) {
-                                    0xc9b5ff80
-                                } else {
-                                    0xffffff2c
-                                },
-                            ))
-                            .bg(linear_gradient(
-                                175.,
-                                linear_color_stop(rgb(0x303041), 0.),
-                                linear_color_stop(rgb(0x282835), 1.),
-                            ))
-                            .px(px(12.))
-                            .pb(px(11.))
-                            .pt(px(11.))
-                            .gap(px(10.))
-                            .child(div().px(px(2.)).child(field))
+                            .rounded(px(28.))
+                            .border_color(if focus > 0.01 {
+                                rgba(0x00e5ff00 | (0x17 + (focus * 96.) as u32))
+                            } else {
+                                rgba(LINE)
+                            })
+                            .shadow(shadows)
+                            .pt(px(2.))
+                            .px(px(6.))
+                            .pb(px(6.))
+                            .child(div().px(px(13.)).pt(px(12.)).pb(px(6.)).child(field))
                             .child(tools),
                     )
                     .children(self.picker(width, w, cx)),

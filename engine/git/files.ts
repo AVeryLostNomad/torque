@@ -1,8 +1,8 @@
 import { constants } from 'node:fs'
-import { lstat, mkdir, open, readdir, realpath } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises'
 import { basename, dirname, join, parse, resolve } from 'node:path'
 import type { FileContent, FileEntry } from '../types.ts'
-import { MiB, root, tooLarge } from './process.ts'
+import { fields, git, MiB, root, tooLarge } from './process.ts'
 
 const privateName =
   /^(?:\.env(?:$|[._-]|rc$|ironment)|\.ssh$|\.gnupg$|\.netrc$|\.npmrc$|id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?$|.*\.(?:pem|key|p12|pfx|ppk|keystore)$)/i
@@ -71,9 +71,7 @@ export async function reserve(cwd: string, path: string) {
   return destination
 }
 
-// Check every ancestor, including junctions. The final open also refuses to
-// follow a substituted symlink on platforms with O_NOFOLLOW.
-export async function local(root: string, path: string, createParents = false) {
+async function ancestors(root: string, path: string, createParents: boolean) {
   validate(path)
   let parent = root
   for (const part of path.split('/').slice(0, -1)) {
@@ -82,9 +80,21 @@ export async function local(root: string, path: string, createParents = false) {
     if (!stat && createParents) await mkdir(parent)
     else if (!stat?.isDirectory()) throw new Error(`Not a regular workspace directory: ${path}`)
   }
-  const target = join(parent, basename(path))
+  return join(parent, basename(path))
+}
+
+// Check every ancestor, including junctions. The final open also refuses to
+// follow a substituted symlink on platforms with O_NOFOLLOW.
+export async function local(root: string, path: string, createParents = false) {
+  const target = await ancestors(root, path, createParents)
   if ((await statIfPresent(target))?.isSymbolicLink()) throw new Error(`Cannot follow workspace symlink: ${path}`)
   return target
+}
+
+// Unlinking never follows the final component: only its ancestors can redirect
+// the deletion outside the checkout.
+export async function remove(root: string, path: string) {
+  await unlink(await ancestors(root, path, false))
 }
 
 async function bytes(root: string, path: string, preview: boolean, limit: number) {
@@ -126,6 +136,26 @@ export async function listFiles(cwd: string, path = ''): Promise<FileEntry[]> {
     })
   }
   return items.sort((a, b) => Number(b.type === 'dir') - Number(a.type === 'dir') || a.name.localeCompare(b.name))
+}
+
+// A flat finder over tracked and unignored files. Every whitespace-separated
+// token must occur in the path; names matching the last token come first.
+export async function searchFiles(cwd: string, query: string, limit = 200): Promise<FileEntry[]> {
+  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean)
+  if (!tokens.length) return []
+  const top = await root(cwd)
+  const listed = fields(await git(top, ['ls-files', '-co', '--exclude-standard', '-z'], { isolated: true }))
+  const last = tokens.at(-1)!
+  const matches: { path: string; rank: number }[] = []
+  for (const path of new Set(listed)) {
+    const lower = path.toLowerCase()
+    if (path.endsWith('/') || sensitive(path) || !tokens.every((token) => lower.includes(token))) continue
+    matches.push({ path, rank: lower.slice(lower.lastIndexOf('/') + 1).includes(last) ? 0 : 1 })
+  }
+  return matches
+    .sort((a, b) => a.rank - b.rank || a.path.length - b.path.length || a.path.localeCompare(b.path))
+    .slice(0, limit)
+    .map(({ path }) => ({ name: path, path, type: 'file' }))
 }
 
 function imageType(b: Buffer) {

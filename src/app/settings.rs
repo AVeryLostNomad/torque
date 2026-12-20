@@ -58,16 +58,12 @@ impl Torque {
         let mut tabs = row().gap(px(4.)).flex_wrap();
         for (tab, name) in ["Account", "Devices", "Providers"].into_iter().enumerate() {
             tabs = tabs.child(
-                control(format!("account-{tab}"), name)
-                    .px(px(10.))
-                    .when(tab == self.account.tab, |el| {
-                        el.bg(rgba(SELECT)).text_color(rgb(ACCENT))
-                    })
-                    .child(name)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                chip(format!("account-{tab}"), name, tab == self.account.tab).on_click(
+                    cx.listener(move |this, _, _, cx| {
                         this.account.tab = tab;
                         cx.notify()
-                    })),
+                    }),
+                ),
             );
         }
         panel = panel.child(tabs);
@@ -259,7 +255,7 @@ impl Torque {
                 for key in &self.workspace.keys {
                     let name = key.clone();
                     panel=panel.child(row().child(dim(key.clone()).font_family(MONO).truncate().flex_1())
-                        .child(icon_button(format!("remove-key-{name}"),"Remove saved setting","trash-2").on_click(cx.listener(move|this,_,_,cx|{
+                        .child(icon_button(format!("remove-key-{name}"),"Remove saved setting","trash").on_click(cx.listener(move|this,_,_,cx|{
                             let message=match name.as_str() {
                                 "OPENAI_BASE_URL" => "Restore the OpenAI endpoint? Its key, format, default and associated role models will be removed.".to_string(),
                                 "AZURE_OPENAI_RESOURCE" => "Remove the Azure resource, deployment and credentials?".to_string(),
@@ -323,64 +319,6 @@ impl Torque {
         }
         panel.into_any_element()
     }
-    pub(super) fn projects_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut panel = panel_scroll("manage-list");
-        if let Some(p) = self.projects.iter().find(|p| p.id == self.manage_id) {
-            let key = p.id.clone();
-            let hidden = p.hidden;
-            let group = p.group.clone();
-            panel = panel
-                .child(heading(p.name.clone()))
-                .child(dim("Group and visibility preferences are personal."))
-                .child(
-                    row()
-                        .gap(px(7.))
-                        .child(div().flex_1().child(self.fields.input("group")))
-                        .child(
-                            button("save-group", "Save", "check")
-                                .on_click(cx.listener(|this, _, _, cx| this.set_group(cx))),
-                        ),
-                )
-                .child(
-                    button(
-                        "hide-project",
-                        if hidden {
-                            "Show project"
-                        } else {
-                            "Hide project"
-                        },
-                        if hidden { "eye" } else { "eye-off" },
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.issue(
-                            json!({"op":"layout","id":key,"group":group,"hidden":!hidden}),
-                            cx,
-                        )
-                    })),
-                )
-                .child(rule());
-        }
-        panel = panel.child(heading("All projects"));
-        for p in &self.projects {
-            let key = p.id.clone();
-            let group = p.group.clone();
-            panel = panel.child(
-                option(
-                    format!("organize-{key}"),
-                    p.name.clone(),
-                    if p.hidden { "eye-off" } else { "folder" },
-                    key == self.manage_id,
-                )
-                .child(dim(short(&group, 13)))
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.fields.set("group", group.clone(), w, cx);
-                    this.manage_id = key.clone();
-                    cx.notify()
-                })),
-            );
-        }
-        panel.into_any_element()
-    }
     pub(super) fn people_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut panel = panel_scroll("people-panel");
         if !self.workspace.connected || self.project().is_none_or(|p| p.local) {
@@ -433,16 +371,12 @@ impl Torque {
                 .enumerate()
             {
                 roles = roles.child(
-                    control(format!("role-{index}"), label)
-                        .px(px(7.))
-                        .when(self.account.role == index, |e| {
-                            e.bg(rgba(SELECT)).text_color(rgb(ACCENT))
-                        })
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    chip(format!("role-{index}"), label, self.account.role == index).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.account.role = index;
                             cx.notify()
-                        })),
+                        }),
+                    ),
                 );
             }
             let role = ["viewer", "editor", "owner", "none", "github"][self.account.role];
@@ -503,178 +437,5 @@ impl Torque {
     fn needs_hub(&self, panel: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         panel.child(dim("Select a GitHub repository on a connected collaboration hub to share this project across devices."))
             .child(button("setup-hub","Account settings","settings").on_click(cx.listener(|this,_,w,cx|{this.account.tab=0;this.open_panel(Panel::Settings,w,cx)})))
-    }
-    pub(super) fn env_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let data = &self.vault.data;
-        let mut panel = panel_scroll("env-panel");
-        if !self.workspace.connected || self.project().is_some_and(|p| p.local) {
-            panel = self
-                .needs_hub(
-                    panel.child(dim("Local encrypted history only.").text_color(rgb(AMBER))),
-                    cx,
-                )
-                .child(rule());
-        }
-        panel = panel.child(
-            row()
-                .gap(px(6.))
-                .child(div().flex_1().child(self.fields.input("env")))
-                .child(
-                    button("load-env", "Load", "")
-                        .on_click(cx.listener(|this, _, w, cx| this.submit_field("env", w, cx))),
-                ),
-        );
-        if data.files.len() > 1 {
-            let mut files = row().gap(px(4.)).flex_wrap();
-            for name in &data.files {
-                let file = name.clone();
-                files = files.child(button(format!("env-{name}"), name.clone(), "").on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.issue(json!({"op":"environment","file":file}), cx)
-                    }),
-                ));
-            }
-            panel = panel.child(files);
-        }
-        if self.workspace.cwd.is_empty() {
-            panel = panel.child(self.checkout_prompt(cx));
-        }
-        if self.vault.stale {
-            panel = panel.child(
-                dim("A new version is available. Reload before publishing.").text_color(rgb(AMBER)),
-            );
-        }
-        if !data.file.is_empty() && !self.workspace.cwd.is_empty() {
-            panel=panel.child(heading("Machine-only rows")).child(dim("Select values that must stay on this computer. Other rows sync with everyone who has project access. New keys require review."));
-            if data.keys.is_empty() {
-                panel=panel.child(dim(format!("Add assignments to {} in the project folder, then reload. On macOS use chmod 600.",data.file)))
-            }
-            let mut list = col().flex_shrink_0();
-            for key in &data.keys {
-                let private = self.vault.selected.contains(key);
-                let name = key.clone();
-                let mut line = row().gap(px(5.)).child(
-                    div().flex_1().min_w_0().child(
-                        option(
-                            format!("private-{name}"),
-                            name.clone(),
-                            if private { "square-check" } else { "square" },
-                            private,
-                        )
-                        .font_family(MONO)
-                        .child(dim(if private { "Local" } else { "Shared" }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.readonly() {
-                                return;
-                            }
-                            if !this.vault.selected.remove(&name) {
-                                this.vault.selected.insert(name.clone());
-                            }
-                            cx.notify()
-                        })),
-                    ),
-                );
-                let editable = private && data.private_keys.contains(key) && !self.vault.stale;
-                if editable {
-                    let name = key.clone();
-                    line = line.child(
-                        icon_button(
-                            format!("edit-private-{key}"),
-                            "Set value on this machine",
-                            "pencil",
-                        )
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.vault.editing = Some(name.clone());
-                            this.fields.set("privateValue", "", w, cx);
-                            this.fields.focus("privateValue", w, cx);
-                            cx.notify();
-                        })),
-                    );
-                }
-                list = list.child(line);
-                if editable && self.vault.editing.as_ref() == Some(key) {
-                    list = list.child(
-                        row()
-                            .gap(px(6.))
-                            .py(px(5.))
-                            .child(div().flex_1().child(self.fields.input("privateValue")))
-                            .child(button("save-private", "Save locally", "check").on_click(
-                                cx.listener(|this, _, w, cx| {
-                                    this.submit_field("privateValue", w, cx)
-                                }),
-                            ))
-                            .child(icon_button("cancel-private", "Cancel", "x").on_click(
-                                cx.listener(|this, _, w, cx| {
-                                    this.vault.editing = None;
-                                    this.fields.set("privateValue", "", w, cx);
-                                    cx.notify();
-                                }),
-                            )),
-                    );
-                }
-            }
-            panel = panel.child(list);
-            if !self.readonly() && !data.keys.is_empty() {
-                panel=panel.child(primary("publish-env",if data.history.is_empty(){"Start sharing"}else{"Publish changes"},"lock-keyhole").on_click(cx.listener(|this,_,_,cx|{
-                    let v=&this.vault.data;
-                    this.prompt(format!("Share {}?",v.file),"Unselected values and file comments will be visible to all project members. Changes stay in encrypted version history, even if you make a key private later.","Publish",json!({"op":"publishEnv","file":v.file,"privateKeys":this.vault.selected,"previous":v.history.first().map(|h|h.id.as_str()).unwrap_or("")}),cx);
-                })));
-            }
-        }
-        if !data.history.is_empty() {
-            panel = panel
-                .child(rule())
-                .child(heading("Version history"))
-                .child(dim("Open a version to reveal its changed values."));
-            for version in &data.history {
-                let key = version.id.clone();
-                let open = self.vault.diff.as_ref().is_some_and(|(id, _)| id == &key);
-                panel = panel.child(
-                    option(
-                        format!("version-{key}"),
-                        format!("{} · {}", version.author, format_time(version.at, true)),
-                        if open { "eye-off" } else { "eye" },
-                        open,
-                    )
-                    .child(dim(format!("{} keys", version.changed.len())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if open {
-                            this.vault.diff = None;
-                            cx.notify()
-                        } else {
-                            this.issue(json!({"op":"compare","id":key}), cx)
-                        }
-                    })),
-                );
-                if open && let Some((_, changes)) = &self.vault.diff {
-                    for change in changes {
-                        panel = panel.child(
-                            col()
-                                .gap(px(3.))
-                                .flex_shrink_0()
-                                .child(label(change.key.clone()).font_family(MONO))
-                                .when_some(change.before.clone(), |e, s| {
-                                    e.child(
-                                        dim(format!("− {s}"))
-                                            .text_color(rgb(RED))
-                                            .font_family(MONO),
-                                    )
-                                })
-                                .when_some(change.after.clone(), |e, s| {
-                                    e.child(
-                                        dim(format!("+ {s}"))
-                                            .text_color(rgb(MINT))
-                                            .font_family(MONO),
-                                    )
-                                }),
-                        );
-                    }
-                }
-            }
-            if !self.workspace.cwd.is_empty() {
-                panel=panel.child(button("force-sync","Use shared version","download").on_click(cx.listener(|this,_,_,cx|this.prompt("Replace conflicting local edits?","The newest shared version will replace local changes to shared rows. Machine-only values are preserved.","Use shared",json!({"op":"acceptEnv","file":this.vault.data.file}),cx))))
-            }
-        }
-        panel.into_any_element()
     }
 }

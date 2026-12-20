@@ -141,10 +141,9 @@ impl Torque {
             let key = item.id.clone();
             choices = choices.child(
                 control(format!("board-{key}"), item.title.clone())
-                    .px(px(9.))
-                    .when(key == selected, |el| {
-                        el.bg(rgba(SELECT)).text_color(rgb(ACCENT))
-                    })
+                    .px(px(11.))
+                    .rounded_full()
+                    .when(key == selected, |el| picked(el).text_color(rgb(ACCENT)))
                     .child(short(&format!("#{} {}", item.number, item.title), 30))
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.select_board(key.clone(), w, cx)),
@@ -153,10 +152,9 @@ impl Torque {
         }
         choices = choices.child(
             control("issues", "Open issues and pull requests")
-                .px(px(8.))
-                .when(selected.is_empty(), |e| {
-                    e.text_color(rgb(ACCENT)).bg(rgba(SELECT))
-                })
+                .px(px(11.))
+                .rounded_full()
+                .when(selected.is_empty(), |e| picked(e).text_color(rgb(ACCENT)))
                 .child("Issues & PRs")
                 .on_click(cx.listener(|this, _, w, cx| this.select_board(String::new(), w, cx))),
         );
@@ -271,8 +269,10 @@ impl Torque {
                     .h_full()
                     .flex_shrink_0()
                     .overflow_y_scroll()
-                    .bg(rgba(0x11111b70))
-                    .rounded(px(12.))
+                    .bg(rgba(WELL))
+                    .border_1()
+                    .border_color(rgba(LINE))
+                    .rounded(px(16.))
                     .p(px(8.))
                     .gap(px(8.))
                     .child(

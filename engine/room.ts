@@ -33,22 +33,27 @@ export class Room {
     this.root = store.get<string>(local, 'root') || ''
   }
   get thread() {
-    return this.threads.get(this.selected)
+    const thread = this.threads.get(this.selected)
+    return thread?.deleted ? undefined : thread
   }
   get sorted() {
-    return [...this.threads.values()].sort((a, b) => b.at - a.at)
+    return [...this.threads.values()].filter((t) => !t.deleted).sort((a, b) => b.at - a.at)
   }
   get conversation() {
     return ancestry(this.messages, this.thread?.head || '')
   }
   path(thread = this.selected) {
-    // Forks created on another machine have no local binding yet. Their
-    // source can be a restored worktree, not this machine's main checkout.
+    return this.bound(thread) || this.root
+  }
+  // The worktree bound to this conversation, '' while it still shares the
+  // project's main checkout. Forks created on another machine have no local
+  // binding yet: their source can be a restored worktree.
+  bound(thread = this.selected) {
     for (let key = thread; key; key = this.threads.get(key)?.origin || '') {
       const path = this.store.get<string>(this.local, `tree:${key}`)
-      if (path) return path
+      if (path) return path === this.root ? '' : path
     }
-    return this.root
+    return ''
   }
   setPath(path: string, thread = this.selected) {
     if (thread) this.store.put(this.local, `tree:${thread}`, path)
@@ -58,7 +63,8 @@ export class Room {
     }
   }
   select(thread: string) {
-    if (thread && !this.threads.has(thread)) throw Error('Conversation no longer available.')
+    const target = this.threads.get(thread)
+    if (thread && (!target || target.deleted)) throw Error('Conversation no longer available.')
     this.selected = thread
     this.store.put(this.local, 'selected', thread)
   }
@@ -112,7 +118,7 @@ export class Room {
   async create(title = 'New conversation', head = '', origin?: string, card?: string) {
     const { thread } = await this.write({ op: 'thread', project: this.project.id, id: id(), title, head, origin, card })
     if (!thread) throw Error('Conversation was not saved.')
-    const inherited = origin && this.path(origin)
+    const inherited = origin && this.bound(origin)
     if (inherited) this.setPath(inherited, thread.id)
     return thread
   }

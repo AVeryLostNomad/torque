@@ -203,7 +203,7 @@ impl Torque {
                             .when(
                                 self.preview.mode == mode
                                     || self.preview.mode.is_empty() && mode == "click",
-                                |e| e.bg(rgba(SELECT)).text_color(rgb(ACCENT)),
+                                |e| picked(e).text_color(rgb(ACCENT)),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.preview.region = None;

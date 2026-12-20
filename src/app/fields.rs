@@ -11,23 +11,22 @@ impl Fields {
         let mut single = HashMap::new();
         for (key, prompt) in [
             ("answer", "Or type an answer…"),
-            ("search", "Find a project"),
+            ("search", "Search projects and chats"),
             ("group", "Group name"),
-            ("branch", "Branch name"),
-            ("attachBranch", "New branch name"),
-            ("base", "Start at HEAD, branch or commit"),
-            ("commit", "Commit message"),
+            ("repo", "Find a repository"),
+            ("commit", "Message"),
+            ("fileFilter", "Filter files"),
+            ("envKey", "NAME"),
+            ("envValue", "value"),
             ("client", "OAuth client ID"),
             ("pat", "GitHub access token"),
             ("hub", "https://your-hub.example.com"),
             ("device", "Device name"),
             ("keyName", "OPENAI_API_KEY"),
             ("apiKey", "Key or setting value"),
-            ("model", "Type a model ID or search"),
+            ("model", "Search models"),
             ("action", "Action name"),
             ("login", "GitHub username"),
-            ("env", ".env"),
-            ("privateValue", "Value for this machine"),
             ("url", "http://localhost:3000"),
             ("type", "Type in the preview"),
             ("cards", "Find a card"),
@@ -36,7 +35,7 @@ impl Fields {
             let field = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(prompt)
-                    .masked(matches!(key, "pat" | "apiKey" | "privateValue"))
+                    .masked(matches!(key, "pat" | "apiKey"))
             });
             cx.subscribe_in(
                 &field,

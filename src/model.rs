@@ -78,7 +78,6 @@ impl<'de> Deserialize<'de> for Photo {
 pub struct Workspace {
     pub project: String,
     pub thread: String,
-    pub threads: Vec<Thread>,
     pub actions: Vec<QuickAction>,
     pub cwd: String,
     pub root: String,
@@ -93,6 +92,7 @@ pub struct Workspace {
     pub client_id: String,
     pub provider: String,
     pub model: String,
+    pub ui: Value,
 }
 #[derive(Deserialize, Default, Clone)]
 #[serde(default, rename_all = "camelCase")]
@@ -120,9 +120,22 @@ pub struct Project {
     pub name: String,
     pub group: String,
     pub role: String,
-    pub hidden: bool,
+    // None: an accessible repository that was never placed in the sidebar.
+    pub hidden: Option<bool>,
     pub local: bool,
     pub repo: Option<Repo>,
+}
+impl Project {
+    pub fn listed(&self) -> bool {
+        self.local || self.hidden == Some(false)
+    }
+    /// `owner/repo` shows as `repo`; the owner is surfaced on hover.
+    pub fn title(&self) -> &str {
+        self.name.rsplit('/').next().unwrap_or(&self.name)
+    }
+    pub fn owner(&self) -> Option<&str> {
+        self.name.rsplit_once('/').map(|(owner, _)| owner)
+    }
 }
 #[derive(Deserialize, Default, Clone)]
 #[serde(default, rename_all = "camelCase")]
@@ -136,23 +149,20 @@ pub struct Thread {
     pub id: String,
     pub title: String,
     pub head: String,
+    #[serde(default)]
+    pub at: i64,
     pub origin: Option<String>,
     pub card: Option<String>,
+    #[serde(default)]
+    pub tree: bool,
     pub agent: Option<AgentSummary>,
-}
-impl Thread {
-    pub fn running(&self) -> bool {
-        self.agent.as_ref().is_some_and(|a| a.state == "running")
-    }
 }
 #[derive(Deserialize)]
 pub struct AgentSummary {
-    pub prompt: Option<String>,
     pub state: String,
     pub device: String,
     pub provider: String,
     pub model: String,
-    pub at: i64,
     pub mine: bool,
     pub usage: Option<String>,
 }
@@ -185,19 +195,27 @@ pub struct Part {
     pub image: Option<Photo>,
 }
 #[derive(Deserialize, Default, PartialEq)]
+#[serde(default)]
 pub struct Git {
     pub branch: String,
     pub head: String,
-    pub trees: Vec<Tree>,
+    pub own: bool,
+    pub base: String,
+    pub ahead: u32,
+    pub behind: u32,
+    pub remote: String,
+    pub pr: String,
     pub changes: Vec<Change>,
+    pub commits: Vec<Commit>,
 }
 #[derive(Deserialize, PartialEq)]
-pub struct Tree {
-    pub path: String,
-    pub branch: String,
-    pub head: String,
+pub struct Commit {
+    pub id: String,
+    pub subject: String,
+    pub author: String,
+    pub at: i64,
     #[serde(default)]
-    pub locked: bool,
+    pub ahead: bool,
 }
 #[derive(Deserialize, PartialEq)]
 pub struct Change {
@@ -267,11 +285,18 @@ pub struct Member {
     pub login: String,
     pub role: String,
 }
+#[derive(Deserialize)]
+pub struct EnvRow {
+    pub key: String,
+    pub value: String,
+}
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Environment {
     pub file: String,
     pub files: Vec<String>,
+    pub exists: bool,
+    pub rows: Vec<EnvRow>,
     pub keys: Vec<String>,
     pub private_keys: Vec<String>,
     pub history: Vec<Version>,
@@ -333,6 +358,13 @@ pub enum Event {
     Projects {
         projects: Vec<Project>,
     },
+    Threads {
+        project: String,
+        threads: Vec<Thread>,
+    },
+    Browse {
+        url: String,
+    },
     History {
         thread: String,
         project: String,
@@ -357,6 +389,8 @@ pub enum Event {
     Files {
         project: String,
         path: String,
+        #[serde(default)]
+        query: String,
         entries: Vec<FileEntry>,
     },
     File {
@@ -366,6 +400,10 @@ pub enum Event {
     Diff {
         project: String,
         path: String,
+        #[serde(default)]
+        commit: String,
+        #[serde(default)]
+        title: String,
         diff: String,
     },
     Boards {

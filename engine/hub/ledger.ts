@@ -46,6 +46,13 @@ export class Ledger {
     this.store.put(acl(user.id), project.id, { manual: 'owner' })
   }
 
+  // Forgetting a local project only drops this user's access row: its
+  // conversations stay in the ledger and no file is touched.
+  removeLocal(user: Identity, project: string) {
+    if (!this.store.get<Project>('projects', project)?.local) throw Error('Only a local project can be forgotten.')
+    this.store.remove(acl(user.id), project)
+  }
+
   enroll(user: Identity, repos: Repo[]) {
     this.store.transaction(() => {
       this.remember(user)

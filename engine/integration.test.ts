@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Agents, mention, type Runner } from './agents.ts'
@@ -14,7 +14,7 @@ import { Outputs } from './output.ts'
 import type { Profile } from './profile.ts'
 import { id, text, type Hardware, type Identity } from './protocol.ts'
 import { Store } from './storage.ts'
-import type { HarnessRequest, Repo } from './types.ts'
+import type { GitView, HarnessRequest, Repo } from './types.ts'
 import { Worktrees } from './worktrees.ts'
 import * as vault from './vault/index.ts'
 
@@ -124,6 +124,12 @@ function clones(root: string) {
   git(left, 'add', '.')
   git(left, 'commit', '-qm', 'base')
   git(root, 'clone', '-q', left, right)
+  // Torque commits finished turns itself: never depend on this machine's Git settings.
+  for (const cwd of [left, right]) {
+    git(cwd, 'config', 'user.name', 'QA')
+    git(cwd, 'config', 'user.email', 'qa@example.invalid')
+    git(cwd, 'config', 'commit.gpgSign', 'false')
+  }
   return { left, right }
 }
 async function session(root: string, url: string, name: string, runner?: Runner, login = 'north') {
@@ -266,13 +272,18 @@ test('two executors stream turns, change harness, preserve Git layers both ways,
     device: a.hardware.id,
   })
   await until(() => a.room.messages.get(first)?.state === 'done', 'first output')
-  writeFileSync(join(left, 'pushed-later'), 'secretless')
-  git(left, 'add', 'pushed-later')
-  git(left, 'commit', '-qm', 'not yet pushed')
-  writeFileSync(join(left, 'note'), 'index\n')
-  git(left, 'add', 'note')
-  writeFileSync(join(left, 'note'), 'working\n')
-  writeFileSync(join(left, 'untracked'), 'new')
+  // The first turn that may edit moved the conversation into its own worktree.
+  const own = a.room.bound(thread.id)
+  expect(files[0]).toBe(own)
+  expect(own).not.toBe(left)
+  expect(git(own, 'branch', '--show-current')).toStartWith('torque/first-request-')
+  writeFileSync(join(own, 'pushed-later'), 'secretless')
+  git(own, 'add', 'pushed-later')
+  git(own, 'commit', '-qm', 'not yet pushed')
+  writeFileSync(join(own, 'note'), 'index\n')
+  git(own, 'add', 'note')
+  writeFileSync(join(own, 'note'), 'working\n')
+  writeFileSync(join(own, 'untracked'), 'new')
   const second = await a.agents.submit(a.room, a.room.thread!, {
     prompt: '@Desk Pro finish',
     images: [],
@@ -321,10 +332,11 @@ test('two executors stream turns, change harness, preserve Git layers both ways,
     expect(readFileSync(join(cwd, 'note'), 'utf8')).toBe('working\n')
     expect(readFileSync(join(cwd, 'untracked'), 'utf8')).toBe('new')
     expect(readFileSync(join(cwd, 'result.md'), 'utf8').trim()).toBe('from desktop')
-    expect(git(cwd, 'rev-parse', 'HEAD')).toBe(git(left, 'rev-parse', 'HEAD'))
+    expect(git(cwd, 'rev-parse', 'HEAD')).toBe(git(own, 'rev-parse', 'HEAD'))
   }
   expect(git(right, 'status', '--porcelain')).toBe('')
-  expect(files[2]).not.toBe(left)
+  expect(readFileSync(join(left, 'note'), 'utf8')).toBe('base\n')
+  expect(files[2]).not.toBe(own)
   const fork = await a.room.create('Parallel', first, thread.id)
   await a.room.write({ op: 'rewind', project, thread: thread.id, head: second, expected: third })
   await b.room.pull()
@@ -377,7 +389,10 @@ test('invalid branches do not publish conversations; a failed handoff leaves the
     device: a.hardware.id,
   })
   await until(() => a.room.messages.get(mid)?.state === 'done', 'local recovery')
-  expect(text(a.room.messages.get(mid)!)).toBe(left)
+  // It ran here, from this device's checkout, without asking the device that failed.
+  expect(a.room.bound(thread.id)).not.toBe('')
+  expect(text(a.room.messages.get(mid)!)).toBe(a.room.bound(thread.id))
+  expect(git(a.room.bound(thread.id), 'rev-parse', 'HEAD')).toBe(git(left, 'rev-parse', 'HEAD'))
 }, 10000)
 
 test('new GitHub cards create exactly one worktree with the selected model and card context, without stealing focus', async () => {
@@ -453,6 +468,8 @@ test('model delegation uses actual capability tools, isolates a remote child and
   const { root, url } = hub()
   const { left, right } = clones(root)
   const a = await session(root, url, 'Laptop', async (req) => {
+    // Uncommitted work of the delegating turn travels with the delegation.
+    writeFileSync(join(req.cwd, 'task.txt'), 'Result from Studio')
     const devices = JSON.parse(await tool(req, 'torque_devices', {})) as Hardware[]
     const target = devices.find((d) => d.name === 'Studio')!
     req.emit({
@@ -463,7 +480,6 @@ test('model delegation uses actual capability tools, isolates a remote child and
   const b = await session(root, url, 'Studio', async (req) =>
     req.emit({ kind: 'text', text: readFileSync(join(req.cwd, 'task.txt'), 'utf8') })
   )
-  writeFileSync(join(left, 'task.txt'), 'Result from Studio')
   a.room.setPath(left, '')
   b.room.setPath(right, '')
   const thread = await a.room.create()
@@ -577,15 +593,17 @@ test('an explicitly targeted local worker isolates inherited changes and can req
   }
   const first = await a.agents.submit(a.room, t, turn)
   await until(() => a.room.messages.get(first)?.state !== 'running', 'photo')
-  writeFileSync(join(left, 'note'), 'parent changes')
+  const own = a.room.bound(t.id)
+  writeFileSync(join(own, 'note'), 'parent changes')
   const child = await a.room.create('Child', first, t.id)
   const mid = await a.agents.submit(a.room, child, { ...turn, prompt: 'inspect photo', images: [], isolate: true })
   await until(() => a.room.messages.get(mid)?.state !== 'running', 'isolated reply')
   expect(a.room.messages.get(mid)?.state).toBe('done')
   expect(earlier).toBe(image.base64)
-  expect(childDir).not.toBe(left)
+  expect(childDir).not.toBe(own)
   expect(inherited).toBe('parent changes')
-  expect(readFileSync(join(left, 'note'), 'utf8')).toBe('parent changes')
+  expect(readFileSync(join(own, 'note'), 'utf8')).toBe('parent changes')
+  expect(readFileSync(join(left, 'note'), 'utf8')).toBe('base\n')
   expect(
     a.events.some(([event, fields]) => event === 'approval' && String(fields.title).includes('earlier image'))
   ).toBe(true)
@@ -660,12 +678,22 @@ test('automatic environment sync preserves device rows, requires new-key review 
   expect(version.content).not.toContain('north-id')
   await b.trees.env.sync(b.room, right)
   expect(await vault.readEnv(right, name)).toContain('first-value')
-  await expect(b.trees.env.localValue(b.room, name, 'SHARED', 'not-private', version.id)).rejects.toThrow(
-    'machine-only'
-  )
-  await expect(b.trees.env.localValue(b.room, name, 'ACCOUNT', 'one\nLEAK=two', version.id)).rejects.toThrow('single')
-  await b.trees.env.localValue(b.room, name, 'ACCOUNT', 'east-id', version.id)
+  await expect(b.trees.env.edit(b.room, name, 'ACCOUNT', 'one\nLEAK=two')).rejects.toThrow('single')
+  writeFileSync(join(right, '.env.local'), 'ONLY_HERE=1\n', { mode: 0o600 })
+  await b.trees.env.edit(b.room, name, 'ACCOUNT', 'east-id')
   expect(await vault.readEnv(right, name)).toContain('ACCOUNT=east-id')
+  // The editor lists every local file and its literal rows; a row that is
+  // private in the shared history shows this machine's value only here.
+  expect(b.events.findLast(([event]) => event === 'environment')![1]).toMatchObject({
+    file: name,
+    files: ['.env', '.env.local'],
+    exists: true,
+    rows: [
+      { key: 'SHARED', value: 'first-value' },
+      { key: 'ACCOUNT', value: 'east-id' },
+    ],
+    privateKeys: ['ACCOUNT'],
+  })
   const branch = await b.trees.create(b.room, 'env-test')
   expect(await vault.readEnv(b.room.path(branch.id), name)).toContain('ACCOUNT=east-id')
   writeFileSync(join(right, name), 'SHARED=second-value\nACCOUNT=east-id\n')
@@ -698,3 +726,149 @@ test('automatic environment sync preserves device rows, requires new-key review 
   expect(JSON.stringify(a.room.history(name))).not.toContain('east-id')
   expect([...a.errors, ...b.errors]).toEqual([])
 }, 12_000)
+
+test('a conversation continues on this device while the device holding its checkout is offline', async () => {
+  const { root, url } = hub()
+  const { left, right } = clones(root)
+  const used: string[] = []
+  const a = await session(root, url, 'Book', async (req) => req.emit({ kind: 'text', text: 'from Book' }))
+  const b = await session(root, url, 'Desk', async (req) => {
+    used.push(req.cwd)
+    req.emit({ kind: 'text', text: 'from Desk' })
+  })
+  a.room.setPath(left, '')
+  b.room.setPath(right, '')
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  const turn = { images: [], provider: 'omp' as const, model: 'default' }
+  const first = await a.agents.submit(a.room, thread, { ...turn, prompt: 'start on the laptop', device: a.hardware.id })
+  await until(() => a.room.messages.get(first)?.state === 'done', 'first turn')
+  expect(a.room.messages.get(first)?.checkoutDevice).toBe(a.hardware.id)
+  await a.mesh.close()
+  await b.room.pull()
+  b.room.select(thread.id)
+  await until(() => !b.mesh.devices.some((d) => d.id === a.hardware.id && d.online), 'the laptop going offline')
+  const second = await b.agents.submit(b.room, b.room.thread!, { ...turn, prompt: 'carry on', device: b.hardware.id })
+  await until(() => b.room.messages.get(second)?.state !== 'running', 'the continued turn')
+  const reply = b.room.messages.get(second)!
+  expect(reply.state).toBe('done')
+  expect(reply.parts[0]).toEqual({
+    kind: 'status',
+    text: 'Book is offline, so its uncommitted changes were not carried over.',
+  })
+  expect(text(reply)).toBe('from Desk')
+  expect(reply.checkoutDevice).toBe(b.hardware.id)
+  expect(used).toEqual([b.room.bound(thread.id)])
+  expect(git(used[0], 'rev-parse', 'HEAD')).toBe(git(right, 'rev-parse', 'HEAD'))
+  // Handing a turn to a device that is gone is still refused, and nothing is left running.
+  await expect(
+    b.agents.submit(b.room, b.room.thread!, { ...turn, prompt: 'send it back', device: a.hardware.id })
+  ).rejects.toThrow('offline')
+  expect(b.room.messages.get(b.room.thread!.head)?.state).toBe('done')
+  expect(b.errors).toEqual([])
+}, 15_000)
+
+test('a discarded conversation leaves the lists on every device and can never be continued', async () => {
+  const { root, url } = hub()
+  const { left } = clones(root)
+  const release = Promise.withResolvers<void>()
+  const a = await session(root, url, 'Laptop', async (req) => {
+    await release.promise
+    req.emit({ kind: 'text', text: 'Hello.' })
+  })
+  const b = await session(root, url, 'Desk')
+  cleanup.push(() => release.resolve())
+  a.room.setPath(left, '')
+  const kept = await a.room.create('Kept')
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  const turn = { images: [], provider: 'omp' as const, model: 'default', device: a.hardware.id }
+  const mid = await a.agents.submit(a.room, thread, { ...turn, prompt: '/chat hello' })
+  const discard = { op: 'discard' as const, project, thread: thread.id }
+  await expect(a.room.write({ ...discard, expected: mid })).rejects.toThrow('Stop the running turn first.')
+  release.resolve()
+  await until(() => a.room.messages.get(mid)?.state === 'done', 'the reply')
+  // A chat turn only reads: the conversation never needed a worktree.
+  expect(a.room.bound(thread.id)).toBe('')
+  await expect(a.room.write({ ...discard, expected: '' })).rejects.toThrow('Another device')
+  await a.room.write({ ...discard, expected: mid })
+  expect(a.room.sorted.map((t) => t.id)).toEqual([kept.id])
+  expect(a.room.thread).toBeUndefined()
+  expect(() => a.room.select(thread.id)).toThrow('no longer available')
+  await a.room.pull()
+  await b.room.pull()
+  for (const room of [a.room, b.room]) expect(room.sorted.map((t) => t.id)).toEqual([kept.id])
+  await expect(b.room.write({ ...discard, expected: mid })).rejects.toThrow('Conversation not found.')
+  await expect(b.room.create('Fork', mid, thread.id)).rejects.toThrow('Conversation not found.')
+  await expect(
+    b.room.write({ op: 'begin', project, thread: thread.id, expected: mid, prompt: 'again', ...turn })
+  ).rejects.toThrow('Conversation not found.')
+  await b.room.pull()
+  expect(b.room.sorted.map((t) => t.id)).toEqual([kept.id])
+  expect([...a.errors, ...b.errors]).toEqual([])
+}, 10_000)
+
+test('only an editing turn gets a worktree; its changes are committed, merged into the project folder and released', async () => {
+  const { root, url } = hub()
+  const { left } = clones(root)
+  const used: string[] = []
+  const a = await session(root, url, 'Laptop', async (req) => {
+    if (used.push(req.cwd) === 2) {
+      writeFileSync(join(req.cwd, 'feature.txt'), 'made by the agent\n')
+      writeFileSync(join(req.cwd, 'note'), 'changed\n')
+      writeFileSync(join(req.cwd, '.env.local'), 'TOKEN=device-only\n')
+    }
+    req.emit({ kind: 'text', text: 'Done.' })
+  })
+  a.room.setPath(left, '')
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  const turn = { images: [], provider: 'omp' as const, model: 'default', device: a.hardware.id }
+  const plan = await a.agents.submit(a.room, thread, { ...turn, prompt: '/plan Outline the feature' })
+  await until(() => a.room.messages.get(plan)?.state === 'done', 'the plan')
+  expect(used).toEqual([left])
+  expect(a.room.bound(thread.id)).toBe('')
+  expect(git(left, 'worktree', 'list', '--porcelain').match(/^worktree /gm)).toHaveLength(1)
+  const edit = await a.agents.submit(a.room, a.room.thread!, { ...turn, prompt: 'Add the feature\nand its notes' })
+  await until(() => a.room.messages.get(edit)?.state === 'done', 'the edit')
+  const own = a.room.bound(thread.id)
+  expect(used[1]).toBe(own)
+  expect(own.startsWith(join(root, 'Laptop', 'trees', project))).toBe(true)
+  expect(git(own, 'branch', '--show-current')).toMatch(/^torque\/plan-outline-the-feature-[0-9a-f]{6}$/)
+  expect(git(own, 'log', '-1', '--format=%s')).toBe('Add the feature')
+  expect(git(own, 'show', '--format=', '--name-only', 'HEAD').split('\n').sort()).toEqual(['feature.txt', 'note'])
+  expect(git(own, 'status', '--porcelain')).toBe('?? .env.local')
+  const head = git(own, 'rev-parse', 'HEAD')
+  expect(a.room.messages.get(edit)?.parts.at(-1)).toEqual({
+    kind: 'status',
+    text: `Committed ${head.slice(0, 7)} · 2 files`,
+  })
+  expect(git(left, 'status', '--porcelain')).toBe('')
+  expect(readFileSync(join(left, 'note'), 'utf8')).toBe('base\n')
+  const view = async () => {
+    await a.trees.refresh(a.room)
+    return a.events.findLast(([event]) => event === 'git')![1].state as GitView
+  }
+  expect(await view()).toMatchObject({ own: true, base: 'main', ahead: 1, behind: 0, pr: '', head })
+  expect((await view()).commits.map((c) => [c.subject, c.ahead])).toEqual([
+    ['Add the feature', true],
+    ['base', false],
+  ])
+  await a.trees.merge(a.room)
+  expect(git(left, 'branch', '--show-current')).toBe('main')
+  expect(git(left, 'rev-parse', 'HEAD')).toBe(head)
+  expect(readFileSync(join(left, 'feature.txt'), 'utf8')).toBe('made by the agent\n')
+  expect(existsSync(join(left, '.env.local'))).toBe(false)
+  expect(await view()).toMatchObject({ ahead: 0, behind: 0 })
+  // Deleting the conversation keeps a worktree Git will not remove cleanly, and always the branch.
+  await a.room.write({ op: 'discard', project, thread: thread.id, expected: edit })
+  await a.trees.release(a.room, thread.id)
+  expect(existsSync(own)).toBe(true)
+  expect(a.events.some(([event, f]) => event === 'notice' && String(f.message).includes(own))).toBe(true)
+  rmSync(join(own, '.env.local'))
+  await a.trees.release(a.room, thread.id)
+  expect(existsSync(own)).toBe(false)
+  expect(a.room.bound(thread.id)).toBe('')
+  expect(git(left, 'branch', '--list', 'torque/*')).toContain('torque/plan-outline-the-feature-')
+  expect(a.errors).toEqual([])
+}, 15_000)

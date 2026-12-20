@@ -1,6 +1,9 @@
 import { id, type Actor, type Document, type Message, type Request, type Thread, type Version } from '../protocol.ts'
 
-export type Mutation = Extract<Request, { op: 'thread' | 'rewind' | 'begin' | 'abort' | 'output' | 'action' | 'env' }>
+export type Mutation = Extract<
+  Request,
+  { op: 'thread' | 'rewind' | 'discard' | 'begin' | 'abort' | 'output' | 'action' | 'env' }
+>
 export type Snapshot = {
   get<T extends Document>(name: string): T | undefined
   history(head: string, until: string): void
@@ -21,7 +24,9 @@ export function mutate(
 } {
   const load = (key: string, expected?: string) => {
     const t = snapshot.get<Thread>(`thread:${key}`)
-    if (!t) throw Error('Conversation not found.')
+    // A discarded conversation stays in the log as a tombstone: nothing may
+    // continue, fork, rewind or discard it again.
+    if (!t || t.deleted) throw Error('Conversation not found.')
     if (expected !== undefined && t.head !== expected)
       throw Error('Another device changed this conversation. Review it and try again.')
     return t
@@ -60,6 +65,13 @@ export function mutate(
       const archive = { ...before, id: id(), title: `Before rewind · ${before.title}`, origin: before.id }
       const thread = { ...before, head: req.head, at: Date.now() }
       return { documents: [archive, thread], thread }
+    }
+    case 'discard': {
+      const t = load(req.thread, req.expected)
+      if (t.head && snapshot.get<Message>(`message:${t.head}`)?.state === 'running')
+        throw Error('Stop the running turn first.')
+      const thread = { ...t, deleted: true, at: Date.now() }
+      return { documents: [thread], thread }
     }
     case 'begin': {
       const t = load(req.thread, req.expected)

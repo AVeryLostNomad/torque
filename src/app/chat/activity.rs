@@ -63,6 +63,12 @@ fn status(part: &Part) -> Div {
             );
         }
         Some("Usage") => ("chart-no-axes-column", FAINT),
+        _ if text.starts_with("Committed ") => ("git-commit-horizontal", MINT),
+        _ if text.starts_with("Changes were not committed")
+            || text.ends_with("were not carried over.") =>
+        {
+            ("triangle-alert", AMBER)
+        }
         Some("Torque compact") => ("fold-vertical", MINT),
         _ if text.starts_with("Condensed ") || text.starts_with("Provider context limit") => {
             ("fold-vertical", ACCENT)

@@ -20,10 +20,10 @@ export type Document = {
   eol: string
 }
 
-const name = /^[\w.-]+$/
+export const keyName = /^[\w.-]+$/
 
 export function privateNames(list: string[]): Set<string> {
-  if (!Array.isArray(list) || list.some((key) => typeof key !== 'string' || !name.test(key))) {
+  if (!Array.isArray(list) || list.some((key) => typeof key !== 'string' || !keyName.test(key))) {
     throw new Error('Invalid private .env key.')
   }
   return new Set(list)

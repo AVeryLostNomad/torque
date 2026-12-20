@@ -11,6 +11,10 @@ export const text = (message: Message) =>
     .filter((p) => p.kind === 'text')
     .map((p) => p.text)
     .join('')
+// Conversations are saved by their first message. Earlier versions saved a
+// placeholder for every "New conversation" click: those are not listed.
+export const emptyDraft = (thread: Thread) =>
+  !thread.head && !thread.card && !thread.origin && thread.title === 'New conversation'
 export type Identity = { id: number; login: string }
 export type Actor = { user: Identity; deviceId: string }
 export type Project = {
@@ -30,6 +34,7 @@ export type Thread = {
   at: number
   origin?: string
   card?: string
+  deleted?: boolean
 }
 export type Message = {
   kind: 'message'
@@ -153,6 +158,7 @@ export const operation = z.discriminatedUnion('op', [
     card: short.optional(),
   }),
   z.object({ op: z.literal('rewind'), project, thread, head: parent, expected: identifier }),
+  z.object({ op: z.literal('discard'), project, thread, expected: parent }),
   z.object({
     op: z.literal('begin'),
     project,
