@@ -79,6 +79,7 @@ export function mutate(
       // Do not change ownership of the checkout until the new executor actually acquired it.
       const checkoutDevice =
         previous && previous.userId === actor.user.id ? (previous.checkoutDevice ?? previous.device) : actor.deviceId
+      const executor = snapshot.executor(req.device)
       const user: Message = {
         kind: 'message',
         id: id(),
@@ -87,11 +88,15 @@ export function mutate(
         author: actor.user.login,
         userId: actor.user.id,
         device: req.device,
-        deviceName: snapshot.executor(req.device),
+        deviceName: executor,
+        // An earlier client names no sender: it is known when it runs its own turn.
+        sender: actor.deviceId,
+        senderName: req.senderName || (req.device === actor.deviceId ? executor : ''),
         checkoutDevice,
         at: Date.now(),
         provider: req.provider,
         model: req.model,
+        effort: req.effort ?? '',
         state: 'done',
         parts: [
           { kind: 'text', text: req.prompt },
@@ -126,6 +131,7 @@ export function mutate(
         message.parts.push({ kind: 'status', text: req.reason })
       } else {
         if (req.acquired) message.checkoutDevice = actor.deviceId
+        if (req.tree) message.tree = req.tree
         message.state = req.state
         message.parts = req.parts
       }

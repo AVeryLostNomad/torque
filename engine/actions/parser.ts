@@ -2,16 +2,19 @@
  * so the caller can hand the unchanged source to a native interpreter. */
 
 export type Expr = { n: string } | { v: string } | { op: string; a: Expr; b?: Expr }
-/** `glob` is an unquoted wildcard (`*`, `?`, `[a-z]`); `sep` a path separator typed as `\`. */
+/** `glob` is an unquoted wildcard (`*`, `?`, `[a-z]`); `sep` a path separator typed as `\`;
+ * `root` is `%ROOT%`. A capture with `lines` is one `for` item per line of output. */
 export type Part =
   | string
   | { variable: string }
-  | { capture: Pipeline }
+  | { capture: Pipeline; lines?: true }
   | { math: Expr }
   | { glob: string }
   | { sep: true }
+  | { root: true }
 export type Word = Part[]
 export type Redirect = { file: Word; append: boolean }
+export type Arm = { test: Statement[]; body: Statement[] }
 export type Command = {
   op: string
   args: Word[]
@@ -22,14 +25,32 @@ export type Command = {
   err?: Redirect
   /** `2>&1` */
   merge?: boolean
+  /** `if`: one arm per `if`/`elif`. `while`: its only arm; `flags` is `u` for `until`. */
+  arms?: Arm[]
+  /** `if`: the `else` branch. `for` (`key` in `args`) and `count`: the loop body. */
+  body?: Statement[]
+  /** `count` is `for ((init; test; step))`, with init and step as NAME = value. */
+  count?: { init?: [string, Expr]; test?: Expr; step?: [string, Expr] }
+  /** `cond` is `[[ … ]]`: any group whose tests all hold. */
+  any?: Command[][]
 }
-/** Stages after the first are always programs. */
-export type Pipeline = { stages: Command[]; in?: Word; out?: Redirect }
+/** Stages after the first are always programs. `not` is a leading `!`. */
+export type Pipeline = { stages: Command[]; in?: Word; out?: Redirect; not?: boolean }
 /** `rest` is only present when the line uses `||`; plain `&&` lists are split into statements. */
 export type Statement = { first: Pipeline; rest: { or: boolean; pipeline: Pipeline }[] }
 
-type Piece = { text: string; quoted: boolean } | { variable: string } | { capture: Pipeline } | { math: Expr }
+type Piece =
+  | { text: string; quoted: boolean }
+  | { variable: string }
+  | { capture: Pipeline }
+  | { math: Expr }
+  | { root: true }
 type Mode = 'glob' | 'text' | 'strict'
+
+/** Commands that hold other commands. */
+export const compound = /^(?:if|while|for|count)$/
+/** Words that open, divide or close a compound command where a command may start. */
+const structure = /^(?:if|then|elif|else|fi|while|until|do|done|for)(?=[\s;&|()<>]|$)/
 
 /** min/max arguments, accepted single-letter flags, and whether arguments expand wildcards. */
 const builtins: Record<string, { min: number; max: number; flags?: string; glob?: boolean }> = {
@@ -59,23 +80,17 @@ const builtins: Record<string, { min: number; max: number; flags?: string; glob?
 export const textual = new Set(['echo', 'cat', 'pwd', 'ls', 'which', 'env'])
 
 const keywords: Record<string, string> = {
-  if: 'uses an if statement',
-  for: 'uses a for loop',
   foreach: 'uses a foreach loop',
-  while: 'uses a while loop',
-  until: 'uses an until loop',
   case: 'uses a case statement',
   switch: 'uses a switch statement',
   function: 'defines a function',
   select: 'uses a select loop',
-  '[[': 'uses a [[ ]] test',
   '{': 'uses a { } block',
   '}': 'uses a { } block',
-  '!': 'uses ! negation',
 }
 /** Words that only mean something to one shell: its syntax, or state inside that shell. */
 const native =
-  /^(?:then|else|elif|fi|do|done|esac|in|time|coproc|try|catch|finally|param|source|\.|eval|exec|command|builtin|hash|alias|unalias|shopt|read|mapfile|readarray|local|declare|typeset|readonly|trap|wait|pushd|popd|dirs|return|shift|break|continue|let|getopts|ulimit|umask|bg|fg|jobs|disown|history|set|goto|call|rem|setlocal|endlocal|pause|start)$/
+  /^(?:esac|in|time|coproc|try|catch|finally|param|source|\.|eval|exec|command|builtin|hash|alias|unalias|shopt|read|mapfile|readarray|local|declare|typeset|readonly|trap|wait|pushd|popd|dirs|return|shift|let|getopts|ulimit|umask|bg|fg|jobs|disown|history|set|goto|call|rem|setlocal|endlocal|pause|start)$/
 /** Approved PowerShell verbs: `Content-Type` and `User-Agent` are not cmdlets. */
 export const verbs =
   'Get|Set|New|Remove|Write|Read|Out|Select|Where|ForEach|Invoke|Start|Stop|Test|Copy|Move|Rename|Add|Clear|Import|Export|ConvertTo|ConvertFrom|Join|Split|Sort|Measure|Format|Resolve|Push|Pop|Enable|Disable|Install|Uninstall|Update|Wait|Compare|Group|Expand|Compress|Restart|Register|Unregister|Find|Show|Use|Enter|Exit|Send|Receive|Tee'
@@ -115,10 +130,11 @@ export function parse(source: string): Statement[] {
     }
   }
 
-  function math(): Expr {
-    const skip = () => {
-      while (/\s/.test(here())) pos++
-    }
+  function skip() {
+    while (/\s/.test(here())) pos++
+  }
+  /** An arithmetic expression, up to whatever ends it. */
+  function expression(): Expr {
     const binary = (next: () => Expr, ops: string[], refuse: string[] = []) => {
       let a = next()
       for (;;) {
@@ -185,7 +201,10 @@ export function parse(source: string): Statement[] {
     function equality() {
       return binary(relation, ['==', '!='])
     }
-    const result = equality()
+    return equality()
+  }
+  function math(): Expr {
+    const result = expression()
     skip()
     if (!ahead('))')) error(here() ? `unsupported arithmetic operator ${here()}` : 'expected )) after arithmetic')
     pos += 2
@@ -249,7 +268,10 @@ export function parse(source: string): Statement[] {
       } else if (c === '`') error('uses backtick command substitution', pos - 1)
       else if (!quoted && c === '(')
         error(here() === ')' ? 'defines a function' : 'unsupported operator (', pos - 1)
-      else add(c, quoted)
+      else if (c === '%' && ahead('ROOT%')) {
+        pos += 5
+        result.push({ root: true })
+      } else add(c, quoted)
     }
     if (quote >= 0) error('unterminated double quote', quote)
     return result.length ? result : [{ text: '', quoted: true }]
@@ -318,6 +340,14 @@ export function parse(source: string): Statement[] {
     return parts
   }
 
+  /** Backslashes in a piece of a path, as separators. */
+  function separated(piece: Piece | { sep: true }): (Piece | { sep: true })[] {
+    if (!('text' in piece) || !piece.text.includes('\\')) return [piece]
+    return piece.text
+      .split(/\\+/)
+      .flatMap((text, i) => [...(i ? [{ sep: true } as const] : []), ...(text ? [{ text, quoted: piece.quoted }] : [])])
+  }
+
   function finish(word: Piece[], mode: Mode, at: number): Word {
     const pieces: (Piece | { sep: true })[] = [...word]
     const head = pieces[0]
@@ -335,16 +365,11 @@ export function parse(source: string): Statement[] {
         !tail.text.includes(':') &&
         segments.every((segment, i) => (segment ? i === 0 || segment[0] !== '/' : home && i === 0))
       )
-        pieces.splice(
-          -1,
-          1,
-          ...segments.flatMap((text, i) => [
-            ...(i ? [{ sep: true } as const] : []),
-            ...(text ? [{ text, quoted: false }] : []),
-          ]),
-          ...(tail.text.endsWith('\\') ? [{ sep: true } as const] : [])
-        )
+        pieces.splice(-1, 1, ...separated(tail))
     }
+    // What follows %ROOT% in a word is a path, quoted or not.
+    const rooted = pieces.findIndex((piece) => 'root' in piece)
+    if (rooted >= 0) pieces.splice(rooted + 1, Infinity, ...pieces.slice(rooted + 1).flatMap(separated))
     const result: Word = []
     for (const piece of pieces) {
       const parts = 'text' in piece ? (piece.quoted ? [piece.text] : wild(piece.text, mode, at)) : [piece]
@@ -357,6 +382,169 @@ export function parse(source: string): Statement[] {
   }
 
   type Parsed = { command: Command; in?: Word; out?: Redirect }
+  /** How many loops enclose the command being parsed, for `break` and `continue`. */
+  let loops = 0
+  const keyword = () => structure.exec(source.slice(pos, pos + 6))?.[0]
+
+  /** The operands of `test`, `[ … ]` or one term of `[[ … ]]`. */
+  function test(args: Piece[][], at: number): Pick<Command, 'op' | 'args' | 'flags' | 'key'> {
+    const negated = bare(args[0]) === '!'
+    if (negated) args = args.slice(1)
+    const unary = args.length === 2 && /^-[efdsnz]$/.exec(bare(args[0]) ?? '')?.[0]
+    const compare = args.length === 3 && /^(?:==?|!=|-eq|-ne|-lt|-le|-gt|-ge)$/.exec(bare(args[1]) ?? '')?.[0]
+    if (!unary && !compare && args.length !== 1) error('unsupported test expression', at)
+    const operands = unary ? args.slice(1) : compare ? [args[0], args[2]] : args
+    return {
+      op: 'test',
+      flags: negated ? '!' : '',
+      key: unary || (compare ? compare.replace('==', '=') : '-n'),
+      args: operands.map((arg) => finish(arg, 'strict', at)),
+    }
+  }
+
+  /** `[[ a && b || c ]]`, after its opening brackets. `&&` binds tighter than `||` here. */
+  function double(depth: number, at: number): Command {
+    const any: Command[][] = [[]]
+    let term: Piece[][] = []
+    const close = () => {
+      if (!term.length) error('expected a test inside [[ ]]', at)
+      any.at(-1)!.push(test(term, at))
+      term = []
+    }
+    for (;;) {
+      space()
+      if (ahead(']]') && /^(?:[\s;&|)]|$)/.test(source[pos + 2] ?? '')) break
+      if (ahead('&&') || ahead('||')) {
+        close()
+        if (here() === '|') any.push([])
+        pos += 2
+      } else if (!here() || /[\n;&|<>()]/.test(here())) error('unsupported [[ ]] expression', at)
+      else term.push(raw(depth))
+    }
+    pos += 2
+    close()
+    return any.length === 1 && any[0].length === 1 ? any[0][0] : { op: 'cond', args: [], flags: '', key: '', any }
+  }
+
+  function block(until: RegExp, opener: string, condition = false): Statement[] {
+    const body = list(until, condition)
+    if (!body.length) error(`expected a command after ${opener}`)
+    return body
+  }
+  function expect(word: string) {
+    lines()
+    if (keyword() !== word) error(`expected ${word}`)
+    pos += word.length
+  }
+
+  /** `if`, `while`, `until` and `for`, from their first word to `fi` or `done`. */
+  function structured(word: string, depth: number, start: number): Parsed {
+    if (depth) error('unsupported compound command in a substitution', start)
+    pos += word.length
+    const made: Command = { op: word, args: [], flags: '', key: '' }
+    const loop = () => {
+      expect('do')
+      loops++
+      const body = block(/^done$/, 'do')
+      loops--
+      expect('done')
+      return body
+    }
+    if (word === 'if') {
+      made.arms = []
+      for (;;) {
+        const condition = block(/^then$/, made.arms.length ? 'elif' : 'if', true)
+        expect('then')
+        made.arms.push({ test: condition, body: block(/^(?:elif|else|fi)$/, 'then') })
+        if (keyword() !== 'elif') break
+        pos += 4
+      }
+      if (keyword() === 'else') {
+        pos += 4
+        made.body = block(/^fi$/, 'else')
+      }
+      expect('fi')
+    } else if (word === 'while' || word === 'until') {
+      made.op = 'while'
+      if (word === 'until') made.flags = 'u'
+      const condition = block(/^do$/, word, true)
+      made.arms = [{ test: condition, body: loop() }]
+    } else if (word === 'for') {
+      space()
+      const name = (key: string) => {
+        if (reserved.test(key)) error('invalid or reserved variable name', start)
+        return key
+      }
+      if (ahead('((')) {
+        pos += 2
+        // NAME = value, NAME += value, NAME++ and their relatives, all as NAME = value.
+        const assign = (): [string, Expr] | undefined => {
+          skip()
+          const match = /^(\+\+|--)?([a-zA-Z_][a-zA-Z_0-9]*)\s*(\+\+|--|[-+*/%]?=(?!=))?/.exec(source.slice(pos, pos + 300))
+          const op = match?.[1] ?? match?.[3]
+          if (!match || !op) {
+            if (here() === ';' || ahead('))')) return
+            error('unsupported for (( )) header', start)
+          }
+          pos += match[0].length
+          const variable = { v: name(match[2]) }
+          if (op === '++' || op === '--') return [variable.v, { op: op[0], a: variable, b: { n: '1' } }]
+          const value = expression()
+          return [variable.v, op === '=' ? value : { op: op[0], a: variable, b: value }]
+        }
+        const semicolon = () => {
+          skip()
+          if (here() !== ';') error('unsupported for (( )) header', start)
+          pos++
+          skip()
+        }
+        const init = assign()
+        semicolon()
+        const bound = here() === ';' ? undefined : expression()
+        semicolon()
+        const step = assign()
+        skip()
+        if (!ahead('))')) error('unsupported for (( )) header', start)
+        pos += 2
+        made.op = 'count'
+        made.count = { init, test: bound, step }
+      } else {
+        const key = identifier.exec(source.slice(pos, pos + 256))?.[0]
+        if (!key) error('unsupported for loop', start)
+        pos += key.length
+        made.key = name(key)
+        space()
+        if (!/^in(?:[\s;]|$)/.test(source.slice(pos, pos + 3))) error('for needs a list: for NAME in WORDS', start)
+        pos += 2
+        const words: Piece[][] = []
+        for (space(); here() && !/[\n;]/.test(here()); space()) {
+          if (/[&)|<>]/.test(here())) error('unsupported for list', start)
+          words.push(raw(depth))
+        }
+        made.args = words
+          .flatMap((item) => braces(item, start))
+          .map((item) => {
+            // An unquoted $(command) alone gives one item per line of its output.
+            const [only] = item
+            return item.length === 1 && 'capture' in only
+              ? [{ capture: only.capture, lines: true as const }]
+              : finish(item, 'glob', start)
+          })
+      }
+      space()
+      if (here() === ';') pos++
+      made.body = loop()
+    } else error(`unexpected ${word}`, start)
+    // Only the output of a whole compound command can be sent to a file.
+    space()
+    const redirect = /^(?:&>|\d*[<>])/.test(source.slice(pos, pos + 8)) && /^1?(>>?)(?![&|(>])/.exec(source.slice(pos, pos + 8))
+    if (redirect === null) error('unsupported redirection of a compound command')
+    if (!redirect) return { command: made }
+    pos += redirect[0].length
+    space()
+    if (!here() || /[\n&)|;<>]/.test(here())) error('expected a file name after the redirection')
+    return { command: made, out: { file: finish(raw(depth), 'text', start), append: redirect[1] === '>>' } }
+  }
 
   function command(depth: number): Parsed {
     space()
@@ -369,6 +557,8 @@ export function parse(source: string): Statement[] {
       if (/^__TORQUE_/i.test(key) || (!scoped && reserved.test(key))) invalid('invalid or reserved variable name')
     }
     if (here() === '(') invalid(ahead('((') ? 'uses (( )) arithmetic' : 'uses a subshell')
+    const opener = keyword()
+    if (opener) return structured(opener, depth, start)
     const result: Parsed = { command: { op: 'exec', args: [], flags: '', key: '' } }
     const made = result.command
 
@@ -388,6 +578,8 @@ export function parse(source: string): Statement[] {
     const foreign = (first?: string) => {
       if (first === undefined) return
       if (Object.hasOwn(keywords, first.toLowerCase())) invalid(keywords[first.toLowerCase()])
+      // Lower case is Torque Script; IF EXIST and ForEach belong to batch and PowerShell.
+      if (structure.test(first.toLowerCase())) invalid(`uses the ${first} keyword`)
       if (cmdlet.test(first)) invalid(`uses the PowerShell cmdlet ${first}`)
       if (/^[@:]./.test(first)) invalid('uses batch syntax')
     }
@@ -433,6 +625,7 @@ export function parse(source: string): Statement[] {
       if (!here() || /[\n&)|;]/.test(here())) break
       words.push(raw(depth))
       if (words.length === 1) foreign(bare(words[0]))
+      if (words.length === 1 && bare(words[0]) === '[[' && !redirected) return { command: double(depth, start) }
     }
     if (made.err && made.merge) invalid('unsupported redirection of stderr twice')
     if (!words.length) error('expected a command', start)
@@ -541,6 +734,10 @@ export function parse(source: string): Statement[] {
         if (bare(args.at(-1)) !== ']') invalid('expected ] to close [')
         args.pop()
         name = 'test'
+      } else if (first === 'break' || first === 'continue') {
+        if (args.length || pairs.length || redirected) invalid(`unsupported ${first} arguments`)
+        if (!loops || depth) invalid(`${first} outside a loop`)
+        return { command: { ...made, op: first } }
       } else if (native.test(alias)) invalid(`uses the shell builtin ${first}`)
       if (first === 'cd' && bare(args[0])?.toLowerCase() === '/d') args.shift()
     }
@@ -580,16 +777,8 @@ export function parse(source: string): Statement[] {
         args.shift()
       } else if (/^-[neE]+$/.test(flag)) invalid(`unsupported echo flag ${flag}`)
     } else if (name === 'test') {
-      if (bare(args[0]) === '!') {
-        made.flags = '!'
-        args.shift()
-      }
-      const unary = args.length === 2 && /^-[efdnz]$/.exec(bare(args[0]) ?? '')?.[0]
-      const compare = args.length === 3 && /^(?:==?|!=|-eq|-ne|-lt|-le|-gt|-ge)$/.exec(bare(args[1]) ?? '')?.[0]
-      if (unary) args.shift()
-      else if (compare) args.splice(1, 1)
-      else if (args.length !== 1) invalid('unsupported test expression')
-      made.key = unary || (compare ? compare.replace('==', '=') : '-n')
+      Object.assign(made, test(args, start))
+      return result
     }
 
     if (args.length < spec.min || args.length > spec.max)
@@ -614,6 +803,13 @@ export function parse(source: string): Statement[] {
   function pipeline(depth: number): Pipeline {
     space()
     const start = pos
+    let not = false
+    while (here() === '!' && /^(?:\s|$)/.test(source[pos + 1] ?? '')) {
+      if (depth) error('unsupported ! in a substitution')
+      not = !not
+      pos++
+      space()
+    }
     const parsed = [command(depth)]
     while (here() === '|' && source[pos + 1] !== '|') {
       pos++
@@ -622,6 +818,7 @@ export function parse(source: string): Statement[] {
       parsed.push(command(depth))
     }
     const result: Pipeline = { stages: [], in: parsed[0].in, out: parsed.at(-1)!.out }
+    if (not) result.not = true
     parsed.forEach(({ command: stage, in: input, out }, i) => {
       if (input && i) error('unsupported input redirection inside a pipeline', start)
       if (out && i < parsed.length - 1) error('unsupported output redirection inside a pipeline', start)
@@ -641,31 +838,56 @@ export function parse(source: string): Statement[] {
     return result
   }
 
-  const statements: Statement[] = []
-  lines()
-  while (here()) {
-    const first = pipeline(0)
-    const rest: Statement['rest'] = []
-    for (;;) {
-      space()
-      const op = ahead('&&') ? '&&' : ahead('||') ? '||' : ''
-      if (!op) break
-      pos += 2
-      lines()
-      if (!here()) error(`expected a command after ${op}`)
-      rest.push({ or: op === '||', pipeline: pipeline(0) })
+  /** `a && b` without `||`: a failure anywhere ends the script, exactly like
+   * separate lines. A question is not a failure, though: `[ -f x ] && command`
+   * and `! command && other` only guard what follows them, as `if` would. */
+  function sequence([first, ...rest]: Pipeline[]): Statement[] {
+    if (!first) return []
+    const asks = first.not || (first.stages.length === 1 && /^(?:test|cond|which)$/.test(first.stages[0].op))
+    if (!asks || !rest.length) return [{ first, rest: [] }, ...sequence(rest)]
+    const guard: Command = {
+      op: 'if',
+      args: [],
+      flags: '',
+      key: '',
+      arms: [{ test: [{ first, rest: [] }], body: sequence(rest) }],
     }
-    // Without `||` a failure anywhere ends the script, exactly like separate lines.
-    if (rest.some((link) => link.or)) statements.push({ first, rest })
-    else for (const each of [first, ...rest.map((link) => link.pipeline)]) statements.push({ first: each, rest: [] })
-    if (here() === ';') {
-      if (source[pos + 1] === ';') error('unsupported operator ;;')
-      pos++
-    } else if (here() === '&') error('runs a background job with &')
-    else if (here() === ')') error('unexpected )')
-    else if (here() && here() !== '\n') error('expected && or a newline')
-    lines()
+    return [{ first: { stages: [guard] }, rest: [] }]
   }
+
+  /** Statements up to the end of the script or a closing word such as `fi`.
+   * In a `condition` the status of `a && b` matters, so it stays one statement. */
+  function list(until?: RegExp, condition = false): Statement[] {
+    const statements: Statement[] = []
+    lines()
+    while (here() && here() !== ')') {
+      const word = keyword()
+      if (word && until?.test(word)) break
+      const first = pipeline(0)
+      const rest: Statement['rest'] = []
+      for (;;) {
+        space()
+        const op = ahead('&&') ? '&&' : ahead('||') ? '||' : ''
+        if (!op) break
+        pos += 2
+        lines()
+        if (!here()) error(`expected a command after ${op}`)
+        rest.push({ or: op === '||', pipeline: pipeline(0) })
+      }
+      if (condition || rest.some((link) => link.or)) statements.push({ first, rest })
+      else statements.push(...sequence([first, ...rest.map((link) => link.pipeline)]))
+      if (here() === ';') {
+        if (source[pos + 1] === ';') error('unsupported operator ;;')
+        pos++
+      } else if (here() === '&') error('runs a background job with &')
+      else if (here() && here() !== '\n' && here() !== ')') error('expected && or a newline')
+      lines()
+    }
+    return statements
+  }
+
+  const statements = list()
+  if (here()) error('unexpected )')
   if (!statements.length) error('empty script')
   return statements
 }

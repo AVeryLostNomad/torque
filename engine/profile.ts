@@ -21,6 +21,17 @@ export const dataDir = resolve(
 )
 export const localUser = { id: 0, login: userInfo().username }
 export const profileKey = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24)
+// One signed-in GitHub account with what belongs to it alone: its token, the
+// hub it is paired with and whether it lets other devices run turns here.
+export type Account = { identity: Identity; credential: string; hub: string; deviceKey?: string; accepting: boolean }
+/** Keep the stored copy of the active account in step with the settings the
+ * engine reads. A profile from before several accounts gets its first entry. */
+export function rememberAccount(settings: Settings) {
+  const { identity, credential, hub, deviceKey, accepting } = settings
+  if (!identity || !credential) return
+  const others = (settings.accounts ?? []).filter((account) => account.identity.id !== identity.id)
+  settings.accounts = [...others, { identity, credential, hub, deviceKey, accepting }]
+}
 export type Settings = {
   deviceId: string
   name: string
@@ -37,6 +48,9 @@ export type Settings = {
   harness?: HarnessSettings
   // 'auto' (the default) lets a reviewer model pass ordinary tool approvals.
   approvals?: 'auto' | 'ask'
+  // Every signed-in account, the active one included. `identity`, `credential`,
+  // `hub`, `deviceKey` and `accepting` above are the active account's.
+  accounts?: Account[]
 }
 
 // A Finder launch doesn't inherit the user's interactive shell PATH. Only add

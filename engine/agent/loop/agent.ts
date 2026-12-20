@@ -148,7 +148,7 @@ async function loop(
     if (guidanceUpdate) {
       const text = clean(`User guidance: ${guidanceUpdate}`)
       reminders.add(text)
-      req.emit({ kind: 'status', title: 'Guidance', text })
+      req.emit({ kind: 'status', title: 'Guidance', text, ...req.steering?.origin })
     }
     const interruption = req.steering?.signal
     const finish = step === maxSteps || calls >= maxCalls || usage.input + usage.output >= maxTokens || failures >= 5
@@ -358,6 +358,7 @@ export async function drive(request: DirectRequest, resolve: Resolve, loaders: L
     }
     const env = req.env || {}
     const selector = selectModel(req, turn)
+    if (req.effort) turn.effort = req.effort
     const reviewer = turn.advisor === undefined ? undefined : turn.advisor || env.MODEL_ADVISOR || selector
     if (!modelId(selector) || (reviewer && !modelId(reviewer)))
       throw Error('Use a configured model ID, not an endpoint URL.')

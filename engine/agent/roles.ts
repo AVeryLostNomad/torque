@@ -22,7 +22,9 @@ export function selectModel(req: DirectRequest, turn: Controls) {
     if (role) return role
   }
   if (req.delegated && env.MODEL_TASK) return env.MODEL_TASK
-  if (turn.effort === 'low' && env.MODEL_FAST) return env.MODEL_FAST
-  if (turn.effort === 'high' && env.MODEL_DEEP) return env.MODEL_DEEP
+  // Words in a prompt pick the fast or deep model. A level chosen in the
+  // picker is meant for the model chosen beside it.
+  if (!req.effort && turn.effort === 'low' && env.MODEL_FAST) return env.MODEL_FAST
+  if (!req.effort && turn.effort === 'high' && env.MODEL_DEEP) return env.MODEL_DEEP
   return env.MODEL_DEFAULT || 'default'
 }

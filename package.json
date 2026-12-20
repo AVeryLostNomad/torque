@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "cargo run --bin torque",
+    "dev": "bun --no-env-file tools/dev.ts",
     "build": "npm run typecheck && bun --no-env-file tools/build-cloud.ts && cargo build --locked --release --bin torque && bun --no-env-file tools/package.ts engine",
     "build:cloud": "bun --no-env-file tools/build-cloud.ts",
     "start": "bun --env-file=.env.local tools/start-cloud.ts",

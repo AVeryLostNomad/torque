@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
-import { compile, plan, run, type Shell } from './index.ts'
+import { compile, language, plan, run, skill, type Options, type Shell } from './index.ts'
+import { dialect } from './native.ts'
 
 const windows = process.platform === 'win32'
 let cwd: string
@@ -13,17 +14,18 @@ afterEach(async () => {
   await rm(cwd, { recursive: true, force: true })
 })
 
-async function execute(script: string, shell?: Shell, env?: Record<string, string>) {
+async function execute(script: string, shell?: Shell, env?: Record<string, string>, at = cwd, options?: Options) {
   let text = ''
   const status = await run(
     script,
-    cwd,
+    at,
     (chunk) => {
       text += chunk
     },
     new AbortController().signal,
     shell,
-    env
+    env,
+    options
   )
   return { status, text: text.replaceAll('\r\n', '\n') }
 }
@@ -35,6 +37,29 @@ const upper = `bun -e 'process.stdout.write((await Bun.stdin.text()).toUpperCase
 const sort = `bun -e 'console.log((await Bun.stdin.text()).trim().split("\\n").sort().join("\\n"))'`
 const both = `bun -e 'console.log("out"); console.error("err")'`
 const argv = `bun -e 'console.log(JSON.stringify(process.argv.slice(-4)))'`
+const hay = `bun -e 'process.exit((await Bun.stdin.text()).includes("hay") ? 0 : 1)'`
+
+/** A checkout in a folder with a space, a worktree beside it, and a deep folder in each. */
+async function checkout() {
+  const base = await realpath(cwd)
+  const repo = join(base, 'check out')
+  const tree = join(base, 'work tree')
+  await mkdir(join(repo, 'src', 'deep'), { recursive: true })
+  await writeFile(join(repo, 'src', 'a.txt'), 'A\n')
+  const git = (...args: string[]) => {
+    const done = Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], {
+      cwd: repo,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    })
+    if (done.exitCode) throw new Error(done.stderr.toString())
+  }
+  git('init', '-q')
+  git('add', '.')
+  git('commit', '-q', '-m', 'first')
+  git('worktree', 'add', '-q', '--detach', tree)
+  return { repo, tree, deep: join(repo, 'src', 'deep') }
+}
+const gitted = test.skipIf(!Bun.which('git'))
 
 test('syntax errors identify location before any command runs', async () => {
   for (const bad of [
@@ -49,7 +74,17 @@ test('syntax errors identify location before any command runs', async () => {
     'export VAR=x -p',
     'echo `pwd`',
     'cd )',
-    'for i in 1 2; do echo $i; done',
+    'case x in x) echo;; esac',
+    'greet() { echo hi; }',
+    'for f in a; do echo $f; done | sort',
+    'while read line; do echo $line; done',
+    'if true; then echo yes; done',
+    'for f in a b',
+    'break',
+    'for f in a; do break 2; done',
+    'if [[ $f == *.ts ]]; then echo ts; fi',
+    'echo $(if true; then echo yes; fi)',
+    'IF EXIST build echo yes',
     'cat <<EOF',
     '(cd sub && ls)',
     'echo $?',
@@ -72,7 +107,9 @@ test('syntax errors identify location before any command runs', async () => {
 for (const shell of ['bash', 'powershell', 'cmd'] as const) {
   const available =
     shell === 'bash' ? !!Bun.which('bash') : windows || (shell === 'powershell' && !!Bun.which('pwsh'))
-  const each = (name: string, body: () => Promise<void>) => test.skipIf(!available)(`${shell} ${name}`, body, 30000)
+  const each = (name: string, body: () => Promise<void>, skip = !available) =>
+    test.skipIf(skip)(`${shell} ${name}`, body, 30000)
+  each.git = (name: string, body: () => Promise<void>) => each(name, body, !available || !Bun.which('git'))
 
   each('preserves data and cwd across commands and substitutions', async () => {
     const result = await execute(
@@ -330,6 +367,147 @@ for (const shell of ['bash', 'powershell', 'cmd'] as const) {
     expect(result).toEqual({ status: 0, text: 'X\nY\none:\nx\ny\n\ntwo:\nx\ny\nneeds a directory\n' })
     expect((await readdir(cwd)).sort()).toEqual(['one', 'two'])
   })
+
+  each('branches with if, elif and else on any exit status', async () => {
+    const result = await execute(
+      `write data.txt content && touch empty.txt
+      if [ -f data.txt ]; then echo one-line; else echo no; fi
+      if [ -d data.txt ]; then
+        echo no
+      elif [ -s data.txt ] && [ ! -s empty.txt ] && [ ! -e missing ]; then
+        echo elif
+      else
+        echo no
+      fi
+      if false; then echo no; elif false; then echo no; else echo else; fi
+      if ! false; then echo negated; fi
+      if echo hay | ${hay}; then echo piped; fi
+      if echo straw | ${hay}; then echo no; fi
+      if [ "$(echo captured)" = captured ] && [ $((1 + 1)) -eq 2 ]; then echo computed; fi
+      if cd missing 2> /dev/null; then echo no; else echo "no dir"; fi
+      X=y
+      if [[ -f data.txt && $X == y || -d nope ]]; then echo double; fi
+      [[ -d nope || -z "" ]] && echo either
+      [[ -d nope && -z "" ]] || echo neither
+      if true; then if false; then echo no; else echo nested; fi; fi && echo after
+      if false; true; then echo "last decides"; fi
+      if true && false; then echo no; elif ! true || [ -f data.txt ] && true; then echo "and or"; fi
+      i=0; while [ $i -lt 5 ] && [ $i -ne 2 ]; do i=$((i + 1)); done; echo "i=$i"`,
+      shell
+    )
+    expect(result).toEqual({
+      status: 0,
+      text: 'one-line\nelif\nelse\nnegated\npiped\ncomputed\nno dir\ndouble\neither\nneither\nnested\nafter\nlast decides\nand or\ni=2\n',
+    })
+    // A test before && asks; a command before && must succeed.
+    const guards = await execute(
+      `[ -f missing ] && echo no
+      [[ -d . ]] && [ -f missing ] && echo no
+      ! true && echo no
+      which torque-no-such-program > /dev/null && echo no
+      for i in 1 2 3 4; do [ $i -eq 2 ] && continue; [ $i -gt 3 ] && break; echo "i$i"; done
+      [ -d . ] && echo asked && false && echo unreachable
+      echo unreachable`,
+      shell
+    )
+    expect(guards).toEqual({ status: 1, text: 'i1\ni3\nasked\n' })
+  })
+
+  each('loops with while, until and for, with break and continue', async () => {
+    const result = await execute(
+      `i=0; while [ $i -lt 3 ]; do echo "w$i"; i=$((i + 1)); done
+      until [ $i -le 1 ]; do i=$((i - 1)); done; echo "i=$i"
+      touch b.txt a.txt
+      V="two words"
+      write list.txt "l1\n\nl 2"
+      for x in one "$V" *.txt {1..2} $(cat list.txt) "$(cat list.txt)"; do echo "<$x>"; done
+      echo "x=$x"
+      for n in {1..6}; do
+        if [ $n -eq 2 ]; then continue; fi
+        [ $n -le 4 ] || break
+        echo "n$n"
+      done
+      for ((k = 0; k < 6; k += 2)); do [ $k -ne 2 ] || continue; echo "k$k"; done
+      for ((;;)); do break; done
+      n=0
+      while true; do n=$((n + 1)); if [ $n -ge 3 ]; then break; fi; done; echo "n=$n"
+      for a in x y; do
+        for b in 1 2; do
+          [ "$a$b" != y1 ] || continue
+          echo "$a$b" >> pairs.txt
+          echo hidden
+        done
+      done > /dev/null
+      cat pairs.txt | ${upper}
+      for f in a b; do echo $f; bun -e 'console.log("from a program")'; done > out.txt; echo c >> out.txt; cat out.txt
+      until [ -f flag ]; do touch flag; done
+      for nothing in; do echo no; done
+      for none in $(cat flag); do echo no; done`,
+      shell
+    )
+    expect(result).toEqual({
+      status: 0,
+      text: [
+        ...['w0', 'w1', 'w2', 'i=1'],
+        ...['<one>', '<two words>', '<a.txt>', '<b.txt>', '<list.txt>', '<1>', '<2>', '<l1>', '<l 2>', '<l1\n\nl 2>'],
+        ...['x=l1\n\nl 2', 'n1', 'n3', 'n4', 'k0', 'k4', 'n=3', 'X1', 'X2', 'Y2'],
+        ...['a', 'from a program', 'b', 'from a program', 'c', ''],
+      ].join('\n'),
+    })
+  })
+
+  each('ends the script on a failure in a body unless something handles it', async () => {
+    const result = await execute(
+      `if false; then echo no; fi; while false; do echo no; done; echo "conditions may fail"
+      for f in a b; do echo $f; false; echo unreachable; done || echo handled
+      if true; then false; echo unreachable; fi || echo caught
+      if ! for f in a; do false; echo unreachable; done; then echo "loop failed"; fi
+      for f in a b; do if [ $f = a ]; then false; fi || echo "inner $f"; done && echo "loop fine"
+      ! false
+      for f in a b c; do
+        if [ $f = b ]; then bun -e 'process.exit(5)'; fi
+        echo "ran $f"
+      done
+      echo unreachable`,
+      shell
+    )
+    expect(result).toEqual({
+      status: 5,
+      text: 'conditions may fail\na\nhandled\ncaught\nloop failed\ninner a\nloop fine\nran a\n',
+    })
+    expect(await execute('n=0\nwhile true; do n=$((n + 1)); [ $n -lt 3 ] || exit 7; done', shell)).toEqual({
+      status: 7,
+      text: '',
+    })
+    expect(await execute('! true\necho unreachable', shell)).toEqual({ status: 1, text: '' })
+    const counted = await execute('Z=0\nfor ((i = 0; i < 3 / Z; i++)); do echo no; done\necho unreachable', shell)
+    expect(counted.status).not.toBe(0)
+    expect(counted.text).toContain('division by zero')
+    expect(counted.text).not.toContain('unreachable')
+  })
+
+  each.git('expands %ROOT% to the checkout root in every position', async () => {
+    const { repo, deep } = await checkout()
+    const result = await execute(
+      `echo %ROOT% "%ROOT%" '%ROOT%' "in %ROOT%/src" %ROOT%\\src --out=%ROOT%\\out
+      cd %ROOT% && pwd
+      cd "%ROOT%\\src" && cat a.txt > %ROOT%/out.txt && cat < "%ROOT%/out.txt"
+      for f in %ROOT%/src/*.txt; do [ -f "$f" ] && [ "$f" = "%ROOT%/src/a.txt" ] && echo found; done
+      WHERE=%ROOT%/src
+      ${argv} "$WHERE" %ROOT% "$(echo %ROOT%)" '%ROOT%'`,
+      shell,
+      undefined,
+      deep
+    )
+    expect(result.status).toBe(0)
+    const [first, second, third, fourth, fifth] = result.text.split('\n')
+    expect(first).toBe(`${repo} ${repo} %ROOT% in ${repo}/src ${repo}${sep}src --out=${repo}${sep}out`)
+    expect([second, third, fourth]).toEqual([repo, 'A', 'found'])
+    expect(JSON.parse(fifth)).toEqual([`${repo}/src`, repo, repo, '%ROOT%'])
+    // An explicit root wins over git.
+    const pinned = await execute('cat %ROOT%/a.txt', shell, undefined, deep, { root: join(repo, 'src') })
+    expect(pinned).toEqual({ status: 0, text: 'A\n' })
+  })
 }
 
 const bash = test.skipIf(!Bun.which('bash'))
@@ -375,18 +553,20 @@ bash(
 )
 
 posix('syntax outside the portable subset runs unchanged in a native shell', async () => {
-  expect(await execute('for i in 1 2; do echo $i; done')).toEqual({
+  expect(await execute('case b in a) echo no;; b) echo matched;; esac')).toEqual({
     status: 0,
-    text: 'torque: running with bash (uses a for loop)\n1\n2\n',
+    text: 'torque: running with bash (uses a case statement)\nmatched\n',
   })
   expect(await execute('cat <<EOF\nhello $((1 + 1))\nEOF\nexit 7')).toEqual({
     status: 7,
     text: 'torque: running with bash (unsupported operator <<)\nhello 2\n',
   })
   // Explicit targets stay strict: the UI's Translate must not silently run something else.
-  await expect(execute('for i in 1 2; do echo $i; done', 'bash')).rejects.toThrow(/^Script 1:1: uses a for loop$/)
-  // Portable scripts are not announced.
-  expect(await execute('echo plain')).toEqual({ status: 0, text: 'plain\n' })
+  await expect(execute('case b in b) echo matched;; esac', 'bash')).rejects.toThrow(
+    /^Script 1:1: uses a case statement$/
+  )
+  // Portable scripts are not announced, loops included.
+  expect(await execute('for i in 1 2; do echo $i; done')).toEqual({ status: 0, text: '1\n2\n' })
 })
 
 test('a #! line chooses the interpreter and skips translation', async () => {
@@ -415,17 +595,23 @@ test('plan picks a native interpreter by dialect and never throws for syntax', (
     interpreter: windows ? 'cmd' : 'bash',
     reason: 'uses batch syntax',
   })
-  expect(plan('if [ "$X" -eq 3 ]; then echo three; fi')).toMatchObject({
+  expect(plan('greet() { echo "hi $1"; }\ngreet there')).toMatchObject({
     mode: 'native',
     interpreter: windows && !Bun.which('bash') ? fallback : 'bash',
-    reason: 'uses an if statement',
+    reason: 'defines a function',
   })
+  expect(plan('if [ "$X" -eq 3 ]; then echo three; fi').mode).toBe('portable')
   for (const [source, reason] of [
     ['ls -la', 'unsupported ls flag -la'],
     ['type git', 'uses the shell builtin type'],
     ['sleep 1 &', 'runs a background job with &'],
     ['echo "open', 'unterminated double quote'],
     ['mkdir a/{b,"c d"}', 'unsupported brace expansion'],
+    ['for f in *.ts; do echo $f; done | sort', 'cannot read the output of for'],
+    ['while read line; do echo $line; done < list.txt', 'uses the shell builtin read'],
+    ['if ($x -eq 1) { echo one }', 'uses a subshell'],
+    ['for %%f in (*.txt) do echo %%f', 'unsupported for loop'],
+    ['if exist build echo yes', 'expected then'],
   ])
     expect(plan(source)).toMatchObject({ mode: 'native', reason })
 })
@@ -445,11 +631,11 @@ posix('the CLI runs .trs files with arguments', async () => {
   await writeFile(join(cwd, 'native'), 'for a in "$@"; do echo "<$a>"; done\n')
   expect(await cli('run', '-f', 'native', 'x y', 'z')).toEqual({
     status: 0,
-    text: 'torque: running with bash (uses a for loop)\n<x y>\n<z>\n',
+    text: 'torque: running with bash (uses the shell variable $@)\n<x y>\n<z>\n',
   })
   expect(await cli('run', 'echo inline $((6 * 7))')).toEqual({ status: 0, text: 'inline 42\n' })
   expect((await cli('compile', '--shell', 'cmd', 'hello.trs')).text).toContain('@echo off')
-  expect((await cli('run', '--shell', 'bash', 'for i in 1; do :; done')).status).toBe(1)
+  expect((await cli('run', '--shell', 'bash', 'case x in x) :;; esac')).status).toBe(1)
 }, 20000)
 
 test('PowerShell 5 protects quotes, resolves .cmd applications and checks native status', () => {
@@ -464,7 +650,9 @@ test('PowerShell 5 protects quotes, resolves .cmd applications and checks native
   expect(compile(`touch $(git rev-parse HEAD)`, 'powershell').match(/TqRun @/g)).toHaveLength(1)
   // Nothing newer than Windows PowerShell 5.1 syntax may reach the script.
   const everything = compile(
-    `N=$((N ** 2 % 7)) && A=1 prog *.ts "$(cat f | sort)" < in > out 2>&1 || ls -a ~ | sort; test ! -d .\\a\\b`,
+    `N=$((N ** 2 % 7)) && A=1 prog *.ts "$(cat f | sort)" < in > out 2>&1 || ls -a ~ | sort; test ! -d .\\a\\b
+    for f in a $(ls) %ROOT%/*; do if ! [[ -s $f || $f != b ]] && true; then continue; fi; done > log
+    until false || [ $((N)) -gt 3 ]; do for ((i = 0; i < 3; i++)); do break; done; done`,
     'powershell'
   )
   expect(everything).not.toMatch(/\?\?|\?\.|&&|\|\||`/)
@@ -475,9 +663,131 @@ test('PowerShell translates pipes, redirections, wildcards and arithmetic to its
   expect(script).toContain(
     `TqRun @(@{ a = @('node'; 'build.js'; TqGlob @('src', $TqSep, @{ r = '.*'; t = '*' }, '.ts')); v = @{ 'FOO' = '1' }; e = 'err.log'; ea = $false }, @{ a = @('sort') }) $null $null ('out ' + ([string](TqMath '+' (TqNum 'N') 1)) + '.txt') $true $false`
   )
-  expect(script).toContain(`if ($TqS -ne 0) { $TqS = 0; try { TqOut ((@('failed') -join ' ') + $TqNL) } catch`)
+  expect(script).toContain(
+    `if ($TqS -ne 0) { try { TqOut ((@('failed') -join ' ') + $TqNL); $TqS = 0 } catch { $TqS = TqCatch $_ } }`
+  )
   expect(compile('echo a > /dev/null', 'powershell')).toContain(`$null '/dev/null' $false $false`)
   expect(compile('cat a b | sort', 'powershell')).toContain(`TqRun @(@{ a = @('sort') }) $null @('a', 'b') $null`)
+})
+
+test('PowerShell and batch translate control flow and %ROOT%', () => {
+  const script = compile(
+    `for f in a "$B" *.ts; do
+      if [ -f "$f" ] && ! [ -d %ROOT%\\x ]; then continue; fi
+      while [ $i -lt 3 ]; do break; done
+    done > log.txt
+    for ((i = 0; i < 2; i++)); do echo $i; done`,
+    'powershell',
+    { root: 'C:\\my root' }
+  )
+  expect(script).toContain(`$TqRoot = 'C:\\my root'\ntry {`)
+  expect(script).toContain(
+    [
+      `$TqO0 = $TqStdout; $TqStdout = TqOpen 'log.txt' 'w'`,
+      `try {`,
+      `  foreach ($TqI in @('a'; (Get-Item -LiteralPath 'Env:B').Value; TqGlob @(@{ r = '.*'; t = '*' }, '.ts'))) {`,
+      `    $env:f = $TqI`,
+      `    if ((TqTest '-f' (Get-Item -LiteralPath 'Env:f').Value) -and (!(TqTest '-d' ($TqRoot + $TqSep + 'x')))) {`,
+      `      continue`,
+      `    }`,
+      `    while (TqTest '-lt' (Get-Item -LiteralPath 'Env:i').Value '3') {`,
+      `      break`,
+      `    }`,
+      `  }`,
+      `} finally { $TqStdout.Dispose(); $TqStdout = $TqO0 }`,
+      `for ($env:i = [string]0; (TqMath '<' (TqNum 'i') 2) -ne 0; $env:i = [string](TqMath '+' (TqNum 'i') 1)) {`,
+    ].join('\n')
+  )
+  // Left to itself, a translated script asks the environment, then git, then uses its directory.
+  const found = compile('cd %ROOT%', 'powershell')
+  expect(found).toContain(`$TqRoot = $env:TORQUE_ROOT\nif (!$TqRoot) { try { $TqRoot = TqRun @(@{ a = @('git', 'rev-parse', '--show-toplevel')`)
+  expect(found).toContain('Set-Location -LiteralPath $TqRoot')
+  const [batch, helper] = compile('echo start\nfor f in a b; do echo %ROOT%; done', 'cmd').split(
+    '\r\n:__TORQUE_POWERSHELL\r\n'
+  )
+  expect(batch).toContain('echo(start\r\n')
+  expect(batch).not.toContain('ROOT')
+  expect(helper).toContain(`foreach ($TqI in @('a', 'b')) {\r\n  $env:f = $TqI\r\n  TqOut ((@($TqRoot) -join ' ') + $TqNL)\r\n}`)
+})
+
+gitted('%ROOT% is the worktree root in a worktree and the working directory outside git', async () => {
+  const { tree } = await checkout()
+  const inside = join(tree, 'src', 'deep')
+  await mkdir(inside)
+  expect(await execute('cd .. && echo "%ROOT%"', undefined, undefined, inside)).toEqual({ status: 0, text: `${tree}\n` })
+  const outside = join(cwd, 'plain folder')
+  await mkdir(outside)
+  expect(await execute('cd .. && echo %ROOT%', undefined, undefined, outside)).toEqual({
+    status: 0,
+    text: `${outside}\n`,
+  })
+  expect(await execute('echo %ROOT%/x', undefined, undefined, inside, { root: '/pinned root' })).toEqual({
+    status: 0,
+    text: '/pinned root/x\n',
+  })
+})
+
+test.skipIf(windows || !Bun.which('bash') || !Bun.which('git'))(
+  'a translated script finds %ROOT% by itself and native scripts receive it',
+  async () => {
+    const { repo, deep } = await checkout()
+    const standalone = async (shell: Shell, command: string[], env: Record<string, string | undefined>) => {
+      const script = join(cwd, shell === 'bash' ? 'alone.sh' : 'alone.ps1')
+      await writeFile(script, compile('cd %ROOT%/src && pwd', shell))
+      const child = Bun.spawnSync([...command, script], { cwd: deep, env: { ...process.env, ...env } })
+      return child.stdout.toString()
+    }
+    expect(await standalone('bash', ['bash'], { TORQUE_ROOT: undefined })).toBe(`${repo}/src\n`)
+    expect(await standalone('bash', ['bash'], { TORQUE_ROOT: join(repo, '..') })).toBe('')
+    if (Bun.which('pwsh'))
+      expect(await standalone('powershell', ['pwsh', '-NoProfile', '-File'], { TORQUE_ROOT: undefined })).toBe(
+        `${repo}/src\n`
+      )
+
+    // Here-documents are not portable, so this runs in bash itself.
+    const native = await execute(
+      `cat <<EOF\nin %ROOT% doc\nEOF\ncat <<'EOF'\nraw %ROOT%\nEOF\nprintf '<%s>' %ROOT% "q %ROOT%" '%ROOT%' # don't %ROOT%\ncd %ROOT%/src && pwd`,
+      undefined,
+      undefined,
+      deep
+    )
+    expect(native).toEqual({
+      status: 0,
+      text: `torque: running with bash (unsupported operator <<)\nin ${repo} doc\nraw %ROOT%\n<${repo}><q ${repo}><%ROOT%>${repo}/src\n`,
+    })
+    const other = await execute(
+      '#!/usr/bin/env bun\nconsole.log("%ROOT%" === process.env.TORQUE_ROOT, "%ROOT%/x")',
+      undefined,
+      undefined,
+      deep
+    )
+    expect(other.text).toBe(`torque: running with bun (named on its #! line)\ntrue ${repo}/x\n`)
+    if (Bun.which('pwsh'))
+      expect(
+        await execute(`Write-Output "in %ROOT%" '%ROOT%' %ROOT%/y\nSet-Location %ROOT%`, undefined, undefined, deep)
+      ).toEqual({
+        status: 0,
+        text: `torque: running with pwsh (uses the PowerShell cmdlet Write-Output)\nin ${repo}\n%ROOT%\n${repo}/y\n`,
+      })
+  }
+)
+
+test('%ROOT% is not mistaken for a batch variable', () => {
+  expect(dialect('echo %ROOT% &')).toBe('posix')
+  expect(dialect('echo %ROOT% %USERPROFILE%')).toBe('batch')
+  const batch = plan('#!cmd\ncd %ROOT%\\src', undefined, { root: 'C:\\my root' })
+  expect(batch).toMatchObject({ script: '\r\ncd %TORQUE_ROOT%\\src', env: { TORQUE_ROOT: 'C:\\my root' } })
+  expect(plan('echo no root here').env).toBeUndefined()
+})
+
+test('the documented examples and reserved words agree with the parser', () => {
+  for (const [, example] of skill.matchAll(/```torque-script\n([\s\S]*?)```/g))
+    expect({ example, mode: plan(example, undefined, { root: '/r' }).mode }).toEqual({
+      example,
+      mode: example.startsWith('#!') ? 'native' : 'portable',
+    })
+  // A reserved word is never taken for a program to run.
+  for (const word of language.keywords) expect(() => compile(word, 'bash')).toThrow(/^Script 1:\d+: /)
 })
 
 test('batch commands survive launcher .cmd returns and literal percent/exclamation marks', () => {

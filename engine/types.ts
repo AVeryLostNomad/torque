@@ -1,8 +1,12 @@
 export type Provider = 'codex' | 'claude' | 'agy' | 'omp'
 export type Role = 'owner' | 'editor' | 'viewer'
+// How hard a model should think, lowest first. Each model takes some of them.
+export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type HarnessId = Exclude<Provider, 'omp'>
 // What a model picker shows. `id` is the selector sent back to run a turn.
-export type ModelRow = { id: string; name: string; detail: string }
+// `efforts` are the reasoning levels the model accepts on its harness, lowest
+// first, and `effort` the one used when none is sent ('' when unknown).
+export type ModelRow = { id: string; name: string; detail: string; efforts: string[]; effort: string }
 export type Harness = {
   id: HarnessId
   installed: boolean
@@ -75,10 +79,15 @@ export type Activity = {
   title?: string
   image?: Picture
   id?: string
+  // Guidance sent into a running turn names the device it came from.
+  sender?: string
+  senderName?: string
 }
 export type HarnessRequest = {
   provider: Provider
   model: string
+  // A reasoning level the model lists, or '' for the harness default.
+  effort?: Effort | ''
   cwd: string
   prompt: string
   images: Picture[]

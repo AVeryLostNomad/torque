@@ -1,4 +1,4 @@
-import type { Picture } from '../../types.ts'
+import type { Effort, Picture } from '../../types.ts'
 import type { Chat, ModelRequest, Schema } from '../contracts.ts'
 import { array, json, object, type Endpoint } from './http.ts'
 
@@ -159,12 +159,42 @@ function googleMessages(req: ModelRequest, model: string) {
   return contents
 }
 
+const levels: Effort[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const three: Effort[] = ['low', 'medium', 'high']
+const adaptive = /^claude-(?:opus|sonnet)-4-[6-9]|^claude-\w+-[5-9]/
+/** The reasoning levels a model takes over this API, lowest first, and none
+ * when it has no such control. The one list a picker and a request agree on. */
+export function effortsFor(e: Pick<Endpoint, 'id' | 'api'>, model: string): Effort[] {
+  if (e.api === 'google') {
+    // 2.5 thinks within a token budget, so every level has one.
+    if (/^gemini-2\.5/.test(model)) return levels
+    return /^gemini-[34]/.test(model) ? three : []
+  }
+  if (e.api === 'anthropic') {
+    if (!adaptive.test(model)) return []
+    if (/^claude-opus-4-[7-9]/.test(model)) return [...three, 'xhigh', 'max']
+    return /^claude-opus-4-6/.test(model) ? [...three, 'max'] : three
+  }
+  // OpenRouter fits one scale to whatever each reasoning model takes.
+  if (e.id === 'openrouter') return ['minimal', ...three, 'xhigh']
+  if (/^gpt-5(?:-mini|-nano)?(?:-\d|$)/.test(model)) return ['minimal', ...three]
+  if (/^gpt-5\.[2-9]/.test(model)) return [...three, 'xhigh']
+  return /^(?:gpt-5|o[134])/.test(model) || e.api === 'responses' ? three : []
+}
+// A level written in a prompt can be one the model lacks: use the closest.
+function nearest(offered: Effort[], effort?: Effort) {
+  if (!effort || !offered.length) return
+  const distance = (item: Effort) => Math.abs(levels.indexOf(item) - levels.indexOf(effort))
+  return offered.reduce((best, item) => (distance(item) < distance(best) ? item : best))
+}
+
 // Limits for a short side call, such as a review, that is no agent turn.
 // `zdr` asks OpenRouter to route only to zero-data-retention endpoints.
 export type CallOptions = { maxOutput?: number; temperature?: number; zdr?: boolean }
 
 export function payload(e: Endpoint, model: string, req: ModelRequest, options: CallOptions = {}) {
-  const { system, effort } = req
+  const { system } = req
+  const effort = nearest(effortsFor(e, model), req.effort)
   const { maxOutput, temperature } = options
   const tools = req.tools.length ? req.tools : undefined
   if (e.api === 'google') {
@@ -175,8 +205,10 @@ export function payload(e: Endpoint, model: string, req: ModelRequest, options: 
     }))
     let thinkingConfig
     if (effort && /^gemini-2\.5/.test(model))
-      thinkingConfig = { thinkingBudget: { low: 1024, medium: 4096, high: 8192 }[effort] }
-    else if (effort && /^gemini-[34]/.test(model))
+      thinkingConfig = {
+        thinkingBudget: { minimal: 512, low: 1024, medium: 4096, high: 8192, xhigh: 16384, max: 24576 }[effort],
+      }
+    else if (effort)
       thinkingConfig = {
         thinkingLevel: effort === 'medium' && model.startsWith('gemini-3-pro') ? 'HIGH' : effort.toUpperCase(),
       }
@@ -186,16 +218,14 @@ export function payload(e: Endpoint, model: string, req: ModelRequest, options: 
         systemInstruction: system ? { parts: [{ text: system }] } : undefined,
         contents: googleMessages(req, model),
         tools: functionDeclarations && [{ functionDeclarations }],
-        generationConfig: (thinkingConfig || maxOutput || temperature !== undefined) && {
-          thinkingConfig,
-          maxOutputTokens: maxOutput,
-          temperature,
-        },
+        generationConfig:
+          thinkingConfig || maxOutput || temperature !== undefined
+            ? { thinkingConfig, maxOutputTokens: maxOutput, temperature }
+            : undefined,
       },
     }
   }
   if (e.api === 'anthropic') {
-    const adaptive = /^claude-(?:opus|sonnet)-4-[6-9]|^claude-\w+-[5-9]/.test(model)
     return {
       path: '/messages',
       body: {
@@ -206,8 +236,8 @@ export function payload(e: Endpoint, model: string, req: ModelRequest, options: 
         system: system || undefined,
         messages: anthropicMessages(req),
         tools: tools?.map(({ name, description, inputSchema }) => ({ name, description, input_schema: inputSchema })),
-        thinking: adaptive && effort ? { type: 'adaptive' } : undefined,
-        output_config: adaptive && effort ? { effort } : undefined,
+        thinking: effort ? { type: 'adaptive' } : undefined,
+        output_config: effort ? { effort } : undefined,
       },
     }
   }
@@ -238,7 +268,8 @@ export function payload(e: Endpoint, model: string, req: ModelRequest, options: 
       stream_options: e.id === 'mistral' ? undefined : { include_usage: true },
       messages: chatMessages(req),
       tools: functions?.map((tool) => ({ type: 'function', function: tool })),
-      reasoning_effort: reasoning ? effort : undefined,
+      reasoning_effort: e.id === 'openrouter' ? undefined : effort,
+      reasoning: e.id === 'openrouter' && effort ? { effort } : undefined,
       max_tokens: reasoning ? undefined : maxOutput,
       max_completion_tokens: reasoning ? maxOutput : undefined,
       temperature: reasoning ? undefined : temperature,

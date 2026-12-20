@@ -22,8 +22,13 @@ impl Bridge {
             Command::new(sidecar)
         } else if cfg!(debug_assertions) {
             let mut dev = Command::new("bun");
-            dev.arg("--no-env-file")
-                .arg("run")
+            dev.arg("--no-env-file");
+            // `npm run dev` asks for an engine that restarts when its source
+            // is saved. The pipes to this window survive the restart.
+            if env::var_os("TORQUE_DEV_WATCH").is_some() {
+                dev.arg("--watch").arg("--no-clear-screen");
+            }
+            dev.arg("run")
                 .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("engine/main.ts"));
             dev
         } else {

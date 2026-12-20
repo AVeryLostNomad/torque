@@ -1,6 +1,7 @@
 //! Things in a conversation that can be acted on in place: Torque Script an
 //! agent offered to run, and the questions and approvals a turn is waiting on.
 use super::*;
+use syntax::Code;
 
 /// A stretch of a message: prose, or a fenced Torque Script block.
 #[derive(Debug, PartialEq)]
@@ -83,6 +84,7 @@ impl Torque {
         cx: &mut Context<Self>,
     ) -> Div {
         let block = self.blocks.get(&key);
+        let roots = &self.workspace.roots;
         let device = block.map(|b| b.device.clone()).unwrap_or_default();
         let job = block
             .filter(|b| !b.job.is_empty())
@@ -180,7 +182,7 @@ impl Torque {
                 .text_size(px(12.5))
                 .line_height(px(19.))
                 .text_color(rgb(FG))
-                .child(SharedString::from(source.to_owned())),
+                .child(Code::shell(source, roots).element(format!("block-code-{key}"))),
         );
         let Some(job) = job else {
             return card;
@@ -232,7 +234,9 @@ impl Torque {
                                     .text_size(px(12.))
                                     .line_height(px(18.))
                                     .text_color(rgb(TEXT))
-                                    .child(SharedString::from(tail.to_owned())),
+                                    .child(
+                                        Code::log(tail, roots).element(format!("block-text-{key}")),
+                                    ),
                             ),
                     )
                 }),
@@ -370,14 +374,13 @@ impl Torque {
                         .max_h(px(240.))
                         .overflow_y_scroll()
                         .child(
-                            div()
-                                .w_full()
-                                .flex_shrink_0()
-                                .font_family(MONO)
-                                .text_size(px(12.))
-                                .line_height(px(18.))
-                                .text_color(rgb(TEXT))
-                                .child(SharedString::from(short(&request.detail, 18_000))),
+                            details::approval(
+                                &id,
+                                &request.title,
+                                &request.detail,
+                                &self.workspace.roots,
+                            )
+                            .flex_shrink_0(),
                         ),
                 )
                 .child(

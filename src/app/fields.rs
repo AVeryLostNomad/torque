@@ -65,6 +65,7 @@ impl Fields {
                 .markdown(false)
                 .rows(1, 8)
                 .font(MONO, px(12.5), px(20.))
+                .highlighter(syntax::prompt)
                 .name("Command")
                 .placeholder("Run anything: npm test, ls src, .\\build.cmd…")
         });
@@ -84,6 +85,9 @@ impl Fields {
                 if !std::mem::take(&mut this.console.recalled) {
                     this.console.recall = None;
                 }
+                // The prompt is the last line of the scrollback: typing brings it back
+                // into view.
+                this.console.scroll.scroll_to_bottom();
                 cx.notify()
             }
             EditorEvent::Submit => this.run_prompt(window, cx),

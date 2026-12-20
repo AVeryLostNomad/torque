@@ -167,7 +167,17 @@ test('model discovery follows Codex cursors and ACP groups, without starting a t
       result: {
         data: [
           { model: 'hidden', hidden: true },
-          { model: 'first', displayName: 'First', description: 'Most capable.', isDefault: true },
+          {
+            model: 'first',
+            displayName: 'First',
+            description: 'Most capable.',
+            isDefault: true,
+            defaultReasoningEffort: 'medium',
+            // As Codex lists them: out of order, with modes that are no reasoning level.
+            supportedReasoningEfforts: ['xhigh', 'low', 'ultra', 'medium', 'persistent', 'high'].map(
+              (reasoningEffort) => ({ reasoningEffort, description: '' })
+            ),
+          },
         ],
         nextCursor: 'cursor',
       },
@@ -175,21 +185,90 @@ test('model discovery follows Codex cursors and ACP groups, without starting a t
     send
   )
   expect(frames.at(-1)?.params.cursor).toBe('cursor')
-  expect(await server.receive({ id: 2, result: { data: [{ id: 'second' }] } }, send)).toEqual([
-    { id: 'default', name: 'Default', detail: 'First' },
-    { id: 'first', name: 'First', detail: 'Most capable.' },
-    { id: 'second', name: 'second', detail: '' },
+  const levels = { efforts: ['low', 'medium', 'high', 'xhigh'], effort: 'medium' }
+  const none = { efforts: [], effort: '' }
+  expect(
+    await server.receive({ id: 2, result: { data: [{ id: 'second', defaultReasoningEffort: 'high' }] } }, send)
+  ).toEqual([
+    { id: 'default', name: 'Default', detail: 'First', ...levels },
+    { id: 'first', name: 'First', detail: 'Most capable.', ...levels },
+    { id: 'second', name: 'second', detail: '', ...none },
   ])
   const catalog = acp(tmpdir())
   const nested = { value: 'nested', name: 'Nested', description: 'In a group.' }
-  const configOptions = [{ id: 'model', options: [{ group: 'g', options: [nested] }, { value: 'flat' }] }]
+  const thinking = {
+    id: 'thought_level',
+    currentValue: 'think-extra',
+    // Antigravity's own names; "None" is not a level a turn can be sent with.
+    options: ['None', 'Low', 'Medium', 'High', 'Extra', 'Max'].map((name) => ({
+      value: `think-${name.toLowerCase()}`,
+      name,
+    })),
+  }
+  const configOptions = [{ id: 'model', options: [{ group: 'g', options: [nested] }, { value: 'flat' }] }, thinking]
+  const offered = { efforts: ['low', 'medium', 'high', 'xhigh', 'max'], effort: 'xhigh' }
   expect(await catalog.receive({ id: 2, result: { sessionId: 's', configOptions } }, send)).toEqual([
-    { id: 'nested', name: 'Nested', detail: 'In a group.' },
-    { id: 'flat', name: 'flat', detail: '' },
+    { id: 'nested', name: 'Nested', detail: 'In a group.', ...offered },
+    { id: 'flat', name: 'flat', detail: '', ...offered },
   ])
   const legacy = { sessionId: 's', models: { availableModels: [{ modelId: 'm', name: 'M' }] } }
-  expect(await acp(tmpdir()).receive({ id: 2, result: legacy }, send)).toEqual([{ id: 'm', name: 'M', detail: '' }])
+  expect(await acp(tmpdir()).receive({ id: 2, result: legacy }, send)).toEqual([
+    { id: 'm', name: 'M', detail: '', ...none },
+  ])
   expect(frames.some((f) => ['turn/start', 'session/prompt'].includes(f.method))).toBe(false)
+})
+
+test('a chosen effort reaches Codex with the turn and Antigravity as its thinking level', async () => {
+  const { req, frames, send } = context('codex')
+  const turn = (effort: HarnessRequest['effort']) => {
+    const wire = codex({ ...req, effort })
+    return wire
+      .receive({ id: 1, result: {} }, send)
+      .then(() => wire.receive({ id: 2, result: { thread: { id: 't' } } }, send))
+      .then(() => frames.at(-1)!)
+  }
+  expect((await turn('xhigh')).params.effort).toBe('xhigh')
+  // Nothing is sent for the default, so Codex keeps its own.
+  expect('effort' in JSON.parse(JSON.stringify((await turn('')).params))).toBe(false)
+
+  const agy = context('agy')
+  const thinking = {
+    id: 'thought_level',
+    options: [
+      { value: 'think-low', name: 'Low' },
+      { value: 'think-extra', name: 'Extra' },
+    ],
+  }
+  const session = { sessionId: 's', configOptions: [{ id: 'model' }, thinking] }
+  const setup = async (effort: HarnessRequest['effort'], model: string, answers: Frame[]) => {
+    const wire = acp(agy.req.cwd, { ...agy.req, effort, model })
+    agy.frames.length = 0
+    await wire.receive(
+      { id: 1, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } } },
+      agy.send
+    )
+    await wire.receive({ id: 2, result: session }, agy.send)
+    for (const answer of answers) await wire.receive(answer, agy.send)
+    return agy.frames.slice(1).map((f) => [f.method, f.params.configId, f.params.value])
+  }
+  // The model first: it decides which levels there are.
+  expect(
+    await setup('xhigh', 'custom', [
+      { id: 3, result: {} },
+      { id: 6, result: {} },
+    ])
+  ).toEqual([
+    ['session/set_config_option', 'model', 'custom'],
+    ['session/set_config_option', 'thought_level', 'think-extra'],
+    ['session/prompt', undefined, undefined],
+  ])
+  expect(await setup('', 'default', [])).toEqual([['session/prompt', undefined, undefined]])
+  // A model that no longer offers the level stops the turn instead of thinking at another.
+  const fewer = {
+    id: 3,
+    result: { configOptions: [{ id: 'model' }, { ...thinking, options: thinking.options.slice(0, 1) }] },
+  }
+  await expect(setup('xhigh', 'small', [fewer])).rejects.toThrow('does not offer xhigh thinking')
 })
 
 test('Claude discovery names models and pins each alias to the version it resolves to', async () => {
@@ -200,9 +279,26 @@ test('Claude discovery names models and pins each alias to the version it resolv
       resolvedModel: 'claude-sonnet-5-5',
       displayName: 'Default (recommended)',
       description: 'Sonnet 5.5',
+      supportsEffort: true,
+      supportedEffortLevels: ['max', 'low', 'high'],
     },
-    { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', description: 'For complex work' },
-    { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', description: 'Efficient' },
+    {
+      value: 'opus',
+      resolvedModel: 'claude-opus-5-5',
+      displayName: 'Opus 5.5',
+      description: 'For complex work',
+      supportsEffort: true,
+      supportedEffortLevels: ['low', 'xhigh'],
+    },
+    // Levels are listed, but the model says it has no effort control.
+    {
+      value: 'sonnet',
+      resolvedModel: 'claude-sonnet-5-5',
+      displayName: 'Sonnet 5.5',
+      description: 'Efficient',
+      supportsEffort: false,
+      supportedEffortLevels: ['low'],
+    },
     { value: 'claude-opus-5-5', displayName: 'Opus 5.5 (pinned)', description: 'Listed twice' },
     { value: 'claude-haiku-4-5-20251001', displayName: 'Haiku 4.5', description: 'Fastest' },
     { value: 'bare' },
@@ -216,11 +312,11 @@ test('Claude discovery names models and pins each alias to the version it resolv
       send
     )
   ).toEqual([
-    { id: 'default', name: 'Default (recommended)', detail: 'Sonnet 5.5' },
-    { id: 'claude-opus-5-5', name: 'Opus 5.5', detail: 'For complex work' },
-    { id: 'claude-sonnet-5-5', name: 'Sonnet 5.5', detail: 'Efficient' },
-    { id: 'claude-haiku-4-5-20251001', name: 'Haiku 4.5', detail: 'Fastest' },
-    { id: 'bare', name: 'bare', detail: '' },
+    { id: 'default', name: 'Default (recommended)', detail: 'Sonnet 5.5', efforts: ['low', 'high', 'max'], effort: '' },
+    { id: 'claude-opus-5-5', name: 'Opus 5.5', detail: 'For complex work', efforts: ['low', 'xhigh'], effort: '' },
+    { id: 'claude-sonnet-5-5', name: 'Sonnet 5.5', detail: 'Efficient', efforts: [], effort: '' },
+    { id: 'claude-haiku-4-5-20251001', name: 'Haiku 4.5', detail: 'Fastest', efforts: [], effort: '' },
+    { id: 'bare', name: 'bare', detail: '', efforts: [], effort: '' },
   ])
   expect(account).toBe('dev@example.invalid')
 })

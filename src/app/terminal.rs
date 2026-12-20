@@ -3,9 +3,26 @@
 //! anything else is handed to that device's own shell.
 use super::*;
 use gpui::component::tooltip::Tooltip;
+use syntax::Code;
 
 /// Output kept on screen per command; the rest stays one copy away.
 const TAIL: usize = 12_000;
+/// Lines of a script echoed above its output; the rest is folded away.
+const ECHO: usize = 12;
+
+/// The `›` a command line opens with. It is set in the font, size and line
+/// box of the text beside it, so both stand on one baseline.
+fn chevron(tone: u32) -> Div {
+    div()
+        .w(px(8.))
+        .flex_shrink_0()
+        .font_family(MONO)
+        .font_weight(FontWeight::BOLD)
+        .text_size(px(12.5))
+        .line_height(px(20.))
+        .text_color(rgb(tone))
+        .child("›")
+}
 
 impl Torque {
     pub(super) fn toggle_dock(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -35,6 +52,8 @@ impl Torque {
         self.fields
             .script
             .update(cx, |field, cx| field.set_text("", w, cx));
+        // Enter always shows what it started, wherever the view was.
+        self.console.scroll.scroll_to_bottom();
         self.run_script(source, self.console.device.clone(), String::new(), cx);
     }
     /// Runs Torque Script on `device` (empty: here). `tag` ties the job to the
@@ -163,42 +182,50 @@ impl Torque {
     /// One command and what it printed.
     fn job_entry(&self, job: &Job, latest: bool, cx: &mut Context<Self>) -> Div {
         let id = job.id.clone();
-        let mut lines = job.source.lines();
-        let first = lines.next().unwrap_or_default().to_owned();
-        let more = lines.count();
+        let roots = &self.workspace.roots;
         let remote = !job.device.is_empty() && job.device != self.workspace.hardware.id;
         let key = SharedString::from(format!("job-{id}"));
+        let source = job.source.trim_end();
+        let folded = source.lines().count().saturating_sub(ECHO);
+        let echoed = match source.match_indices('\n').nth(ECHO - 1) {
+            Some((end, _)) if folded > 0 => &source[..end],
+            _ => source,
+        };
+        // The reference is filed under a title, not a command.
+        let echo = if id == "reference" {
+            Code::plain(echoed, roots)
+        } else {
+            Code::shell(echoed, roots)
+        };
         let mut head = row()
-            .group(key.clone())
             .w_full()
-            .gap(px(8.))
-            .h(px(24.))
+            .items_start()
+            .gap(px(9.))
+            .child(chevron(match job.exit {
+                None => ACCENT,
+                Some(0) => MINT,
+                _ => RED,
+            }))
             .child(
-                div()
-                    .font_family(MONO)
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(match job.exit {
-                        None => ACCENT,
-                        Some(0) => MINT,
-                        _ => RED,
-                    }))
-                    .child("›"),
-            )
-            .child(
-                div()
+                col()
+                    .min_w_0()
                     .font_family(MONO)
                     .text_size(px(12.5))
+                    .line_height(px(20.))
                     .text_color(rgb(FG))
-                    .truncate()
-                    .min_w_0()
-                    .child(first),
+                    .child(echo.element(format!("job-echo-{id}")))
+                    .when(folded > 0, |el| {
+                        el.child(
+                            div()
+                                .text_color(rgb(FAINT))
+                                .child(format!("+{folded} more lines")),
+                        )
+                    }),
             )
-            .when(more > 0, |el| {
-                el.child(dim(format!("+{more} lines")).text_color(rgb(FAINT)))
-            })
             .when(remote, |el| {
                 el.child(
                     row()
+                        .h(px(20.))
                         .gap(px(4.))
                         .flex_shrink_0()
                         .text_color(rgb(CYAN))
@@ -209,73 +236,67 @@ impl Torque {
                                 .text_color(rgb(CYAN)),
                         ),
                 )
-            })
-            .child(space());
-        let copy = job.text.clone();
-        let again = job.source.clone();
-        head = head.child(
-            row()
-                .gap(px(1.))
-                .flex_shrink_0()
-                .opacity(0.)
-                .group_hover(key, |s| s.opacity(1.))
-                .child(
-                    icon_button(format!("job-copy-{id}"), "Copy output", "copy")
-                        .size(px(22.))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                        }),
-                )
-                .child(
-                    icon_button(
-                        format!("job-again-{id}"),
-                        "Put back in the prompt",
-                        "corner-down-left",
-                    )
-                    .size(px(22.))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.fields.script.update(cx, |field, cx| {
-                            field.set_text(again.clone(), w, cx);
-                            field.focus(w, cx)
-                        })
-                    })),
-                ),
-        );
+            });
         head = match job.exit {
-            None => {
-                let stop = id.clone();
-                head.child(pulse(
-                    SharedString::from(format!("job-live-{id}")),
-                    row().child(dot(ACCENT)),
-                ))
-                .child(
-                    button(format!("job-stop-{id}"), "Stop", "square")
-                        .h(px(22.))
-                        .px(px(9.))
-                        .text_size(px(11.5))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.issue(json!({"op":"stopJob","id":stop}), cx)
-                        })),
-                )
-            }
+            None => head.child(row().h(px(20.)).flex_shrink_0().child(pulse(
+                SharedString::from(format!("job-live-{id}")),
+                row().child(dot(ACCENT)),
+            ))),
             Some(0) => head,
             Some(code) => head.child(
                 div()
+                    .flex_shrink_0()
                     .font_family(MONO)
                     .text_size(px(11.))
+                    .line_height(px(20.))
                     .text_color(rgb(RED))
                     .child(format!("exit {code}")),
             ),
         };
+        let (copy, again, stop) = (job.text.clone(), job.source.clone(), id.clone());
+        let actions = hover_actions(key.clone())
+            .top(px(-1.))
+            .right(px(0.))
+            .child(
+                icon_button(format!("job-copy-{id}"), "Copy output", "copy")
+                    .size(px(22.))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                    }),
+            )
+            .child(
+                icon_button(
+                    format!("job-again-{id}"),
+                    "Put back in the prompt",
+                    "corner-down-left",
+                )
+                .size(px(22.))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.fields.script.update(cx, |field, cx| {
+                        field.set_text(again.clone(), w, cx);
+                        field.focus(w, cx)
+                    })
+                })),
+            )
+            .when(job.exit.is_none(), |el| {
+                el.child(
+                    icon_button(format!("job-stop-{id}"), "Stop", "square")
+                        .size(px(22.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.issue(json!({"op":"stopJob","id":stop}), cx)
+                        })),
+                )
+            });
         let text = job.text.trim_end();
         let cut = text
             .len()
             .saturating_sub(if latest { TAIL * 2 } else { TAIL });
         let shown = &text[text.ceil_char_boundary(cut)..];
         col()
+            .group(key)
+            .relative()
             .w_full()
             .flex_shrink_0()
-            .gap(px(2.))
             .child(head)
             .when(cut > 0, |el| {
                 el.child(
@@ -293,9 +314,10 @@ impl Torque {
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .text_color(rgb(TEXT))
-                        .child(SharedString::from(shown.to_owned())),
+                        .child(Code::log(shown, roots).element(format!("job-out-{id}"))),
                 )
             })
+            .child(actions)
     }
     /// Scripts saved for the project: click one to load it into the prompt.
     fn saved_scripts(&self, cx: &mut Context<Self>) -> Div {
@@ -401,6 +423,7 @@ impl Torque {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let pinned = self.prefs().dock_pinned;
         let jobs = self
             .console
             .jobs
@@ -466,6 +489,31 @@ impl Torque {
                     .size(px(28.))
                     .on_click(cx.listener(|this, _, _, cx| this.issue(json!({"op":"guide"}), cx))),
             )
+            .when(!jobs.is_empty(), |el| {
+                el.child(
+                    icon_button("copy-terminal", "Copy all", "clipboard-copy")
+                        .size(px(28.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let mut all = String::new();
+                            for job in this.console.jobs.iter().filter(|j| {
+                                j.project == this.workspace.project
+                                    && j.thread == this.workspace.thread
+                            }) {
+                                if !all.is_empty() {
+                                    all.push_str("\n\n");
+                                }
+                                all.push_str("$ ");
+                                all.push_str(job.source.trim_end());
+                                let text = job.text.trim_end();
+                                if !text.is_empty() {
+                                    all.push('\n');
+                                    all.push_str(text);
+                                }
+                            }
+                            cx.write_to_clipboard(ClipboardItem::new_string(all))
+                        })),
+                )
+            })
             .when(finished, |el| {
                 el.child(
                     icon_button("clear-terminal", "Clear finished commands", "eraser")
@@ -477,72 +525,105 @@ impl Torque {
                 )
             })
             .child(
+                icon_button(
+                    "pin-terminal",
+                    if pinned {
+                        "Unpin: the terminal slides over the conversation"
+                    } else {
+                        "Pin: keep the terminal open under the conversation"
+                    },
+                    if pinned { "pin-off" } else { "pin" },
+                )
+                .size(px(28.))
+                .when(pinned, |el| picked(el).text_color(rgb(ACCENT)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_prefs(|prefs| prefs.dock_pinned = !prefs.dock_pinned, cx)
+                })),
+            )
+            .child(
                 icon_button("close-terminal", "Hide terminal · Ctrl `", "x")
                     .size(px(28.))
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_dock(w, cx))),
             );
+        // The view follows new output while it rests at the bottom; scrolled
+        // up, it stays where the user left it.
+        let scroll = &self.console.scroll;
+        if scroll.offset().y <= -scroll.max_offset().y + px(0.5) {
+            scroll.scroll_to_bottom();
+        }
         let mut log = col()
             .id("terminal-log")
             .flex_1()
             .w_full()
             .overflow_y_scroll()
-            .track_scroll(&self.console.scroll)
+            .track_scroll(scroll)
             .px(px(14.))
-            .py(px(6.))
-            .gap(px(10.));
-        if jobs.is_empty() {
-            log = log.child(
-                dim("Type a command below. npm run test, ls src and .\\scripts\\build.cmd all run the same way on any device.")
-                    .text_color(rgb(FAINT))
-                    .py(px(4.)),
-            );
-        }
+            .pt(px(10.))
+            .pb(px(12.))
+            .gap(px(8.))
+            // As in any terminal, a click anywhere in it is a click on the prompt.
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.fields
+                    .script
+                    .update(cx, |field, cx| field.focus(w, cx))
+            }));
         let last = jobs.len().saturating_sub(1);
         for (index, job) in jobs.iter().enumerate() {
             log = log.child(self.job_entry(job, index == last, cx));
         }
-        let empty = self.fields.script.read(cx).text().trim().is_empty();
+        // The prompt is the last line of the scrollback, not a bar under it.
+        let running = jobs
+            .iter()
+            .rev()
+            .find(|j| j.exit.is_none())
+            .map(|j| j.id.clone());
+        let typed = !self.fields.script.read(cx).text().trim().is_empty();
         let prompt = row()
             .w_full()
             .flex_shrink_0()
             .items_start()
-            .pl(px(14.))
-            .pr(px(8.))
-            .py(px(5.))
-            .gap(px(8.))
-            .child(
-                div()
-                    .h(px(28.))
-                    .pt(px(6.))
-                    .font_family(MONO)
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(ACCENT))
-                    .child("›"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .py(px(4.))
-                    .child(self.fields.script.clone()),
-            )
-            .child(
-                send_button(
-                    "run-action",
-                    "Run · Enter",
-                    "play",
-                    if empty || self.readonly() {
-                        SendState::Off
-                    } else {
-                        SendState::Ready
-                    },
+            .gap(px(9.))
+            .child(if running.is_some() {
+                row()
+                    .w(px(8.))
+                    .h(px(20.))
+                    .flex_shrink_0()
+                    .child(pulse("prompt-live", row().child(dot(ACCENT))))
+                    .into_any_element()
+            } else {
+                chevron(ACCENT).into_any_element()
+            })
+            .child(div().flex_1().min_w_0().child(self.fields.script.clone()))
+            .when(typed && !self.readonly(), |el| {
+                el.child(
+                    icon_button("run-action", "Run · Enter", "corner-down-left")
+                        .size(px(20.))
+                        .text_color(rgb(ACCENT))
+                        .on_click(cx.listener(|this, _, w, cx| this.run_prompt(w, cx))),
                 )
-                .size(px(28.))
-                .when(!empty, |el| {
-                    el.on_click(cx.listener(|this, _, w, cx| this.run_prompt(w, cx)))
-                }),
-            );
-        let mut card = pane()
+            })
+            .when_some(running, |el, id| {
+                el.child(
+                    button("stop-running", "Stop", "square")
+                        .h(px(20.))
+                        .px(px(8.))
+                        .text_size(px(11.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.issue(json!({"op":"stopJob","id":id}), cx)
+                        })),
+                )
+            });
+        log = log.child(prompt);
+        // Nearly opaque: the dock may be laid over the conversation.
+        let mut card = col()
+            .bg(linear_gradient(
+                160.,
+                linear_color_stop(rgba(0x1f222bf5), 0.),
+                linear_color_stop(rgba(0x11141bf5), 0.42),
+            ))
+            .border_1()
+            .border_color(rgba(LINE))
+            .shadow(lift())
             .w_full()
             .h(px(height))
             .relative()
@@ -574,7 +655,7 @@ impl Torque {
                 col().child(self.saved_scripts(cx)).child(rule()),
             ));
         }
-        card = card.child(log).child(rule()).child(prompt);
+        card = card.child(log);
         if menu > 0.001 {
             card = card.child(
                 glass()

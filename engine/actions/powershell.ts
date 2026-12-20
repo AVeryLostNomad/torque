@@ -1,4 +1,4 @@
-import { textual, type Command, type Expr, type Pipeline, type Statement, type Word } from './parser.ts'
+import { compound, textual, type Arm, type Command, type Expr, type Pipeline, type Statement, type Word } from './parser.ts'
 
 // The runtime below must stay valid Windows PowerShell 5.1: no ternaries, no
 // `&&`, no null-coalescing. Failures are a thrown 'torque:status' carrying an
@@ -301,10 +301,50 @@ function TqMath([string]$op, [bigint]$a, [bigint]$b) {
   elseif ([bigint]::Compare($r, [bigint]::Negate($half)) -lt 0) { $r = [bigint]::Add($r, $TqWrap) }
   [long]::Parse($r.ToString())
 }`,
+  test: String.raw`function TqTest([string]$op, [string]$a, [string]$b) {
+  switch -CaseSensitive ($op) {
+    '-e' { return [IO.File]::Exists($a) -or [IO.Directory]::Exists($a) }
+    '-f' { return [IO.File]::Exists($a) }
+    '-d' { return [IO.Directory]::Exists($a) }
+    '-s' { return [IO.Directory]::Exists($a) -or ([IO.File]::Exists($a) -and (New-Object IO.FileInfo $a).Length -gt 0) }
+    '-n' { return $a.Length -gt 0 }
+    '-z' { return $a.Length -eq 0 }
+    '=' { return $a -ceq $b }
+    '!=' { return $a -cne $b }
+  }
+  $x = [long]$a
+  $y = [long]$b
+  switch -CaseSensitive ($op) {
+    '-eq' { return $x -eq $y }
+    '-ne' { return $x -ne $y }
+    '-lt' { return $x -lt $y }
+    '-le' { return $x -le $y }
+    '-gt' { return $x -gt $y }
+    '-ge' { return $x -ge $y }
+  }
+}`,
+  // One for item per line of a command's output; variables are never split into words.
+  lines: String.raw`function TqLines([string]$text) { foreach ($line in ($text -split '\r?\n')) { if ($line) { $line } } }`,
+  // %ROOT%: the worktree or checkout this script started in, else its directory.
+  root: String.raw`$TqRoot = $env:TORQUE_ROOT
+if (!$TqRoot) { try { $TqRoot = TqRun @(@{ a = @('git', 'rev-parse', '--show-toplevel'); e = 'NUL' }) $null $null $null $false $true } catch { $TqRoot = '' } }
+if (!$TqRoot) { $TqRoot = $PWD.ProviderPath }
+$TqRoot = ([string]$TqRoot).Replace('/', $TqSep)`,
 }
 type Chunk = keyof typeof chunks
 
 const globbed = (word: Word) => word.some((part) => typeof part === 'object' && 'glob' in part)
+function lined([only]: Word) {
+  return typeof only === 'object' && 'capture' in only && !!only.lines
+}
+const indent = (code: string) => code.replace(/^/gm, '  ')
+/** `head { code }`, on one line when the code is. */
+const braced = (head: string, code: string) =>
+  code.includes('\n') ? `${head} {\n${indent(code)}\n}` : `${head} { ${code} }`
+/** Run `code`; `ok` follows it, and `failed` sees what it threw. Both assign at
+ * the end, after anything nested has finished using the same variables. */
+const attempt = (code: string, ok: string, failed: string) =>
+  code.includes('\n') ? `try {\n${indent(code)}\n  ${ok}\n} catch { ${failed} }` : `try { ${code}; ${ok} } catch { ${failed} }`
 
 function quote(text: string) {
   // Smart apostrophes are also string delimiters in PowerShell, and a raw line
@@ -323,6 +363,13 @@ function pattern(glob: string) {
 
 export class PowerShell {
   private needs = new Set<Chunk>()
+  private sequence = 0
+  private root?: string
+
+  /** `root` pins %ROOT%; otherwise the script finds it when it starts. */
+  constructor(root?: string) {
+    this.root = root
+  }
 
   /** A string-valued expression that is also a valid command argument. */
   private word(parts: Word): string {
@@ -335,9 +382,10 @@ export class PowerShell {
       }
       if ('glob' in part) return quote(part.glob)
       if ('sep' in part) return '$TqSep'
-      if ('math' in part) {
-        this.needs.add('math')
-        return `([string]${this.math(part.math)})`
+      if ('math' in part) return `([string]${this.math(part.math)})`
+      if ('root' in part) {
+        this.needs.add('root')
+        return '$TqRoot'
       }
       return `$(${this.pipeline(part.capture, true)})`
     })
@@ -345,6 +393,7 @@ export class PowerShell {
   }
 
   private math(expr: Expr): string {
+    this.needs.add('math')
     if ('n' in expr) return expr.n
     if ('v' in expr) return `(TqNum '${expr.v}')`
     if (!expr.b) return `(TqMath '-' 0 ${this.math(expr.a)})`
@@ -353,10 +402,14 @@ export class PowerShell {
 
   /** An array of strings; unquoted wildcards expand in place. */
   private list(words: Word[]): string {
-    if (!words.some(globbed)) return `@(${words.map((word) => this.word(word)).join(', ')})`
-    this.needs.add('glob')
+    if (!words.some(globbed) && !words.some(lined)) return `@(${words.map((word) => this.word(word)).join(', ')})`
     const items = words.map((word) => {
+      if (lined(word)) {
+        this.needs.add('lines')
+        return `TqLines ${this.word(word)}`
+      }
       if (!globbed(word)) return this.word(word)
+      this.needs.add('glob')
       const parts = word.map((part) =>
         typeof part === 'object' && 'glob' in part
           ? `@{ r = ${quote(pattern(part.glob))}; t = ${quote(part.glob)} }`
@@ -387,6 +440,15 @@ export class PowerShell {
       default:
         throw new Error(`Unknown action ${op}`)
     }
+  }
+
+  /** `test`, `[ … ]` and `[[ … ]]` as a boolean expression. */
+  private check(command: Command): string {
+    if (command.op === 'cond')
+      return command.any!.map((group) => `(${group.map((term) => `(${this.check(term)})`).join(' -and ')})`).join(' -or ')
+    this.needs.add('test')
+    const call = `TqTest '${command.key}'${command.args.map((arg) => ` ${this.word(arg)}`).join('')}`
+    return command.flags ? `!(${call})` : call
   }
 
   /** A built-in that prints nothing, as statements. */
@@ -438,19 +500,12 @@ export class PowerShell {
         return each('[IO.Directory]::Delete($path)')
       case 'sleep':
         return `Start-Sleep -Milliseconds ([int]([double]::Parse(${a}, [Globalization.CultureInfo]::InvariantCulture) * 1000))`
-      case 'test': {
-        const checks: Record<string, string> = {
-          '-e': '([IO.File]::Exists($path) -or [IO.Directory]::Exists($path))',
-          '-f': '[IO.File]::Exists($path)',
-          '-d': '[IO.Directory]::Exists($path)',
-          '-n': '($path.Length -gt 0)',
-          '-z': '($path.Length -eq 0)',
-          '=': `($path -ceq [string]${b})`,
-          '!=': `($path -cne [string]${b})`,
-        }
-        const check = checks[key] ?? `([long]$path ${key} [long]${b})`
-        return `$path = [string]${a}; if (${flags ? '' : '!'}${check}) { TqFail 1 }`
-      }
+      case 'test':
+      case 'cond':
+        return `if (!(${this.check(command)})) { TqFail 1 }`
+      case 'break':
+      case 'continue':
+        return op
       case 'false':
         return 'TqFail 1'
       case 'true':
@@ -503,21 +558,122 @@ export class PowerShell {
     return `$TqE = ${target}; TqRun @() '' $null $TqE $${first.err.append} $false; try { ${code} } catch { TqErr $_ $TqE $true }`
   }
 
-  statement({ first, rest }: Statement): string {
-    if (!rest.length) return this.pipeline(first)
-    const attempt = (part: Pipeline) => `try { ${this.pipeline(part)} } catch { $TqS = TqCatch $_ }`
+  private body(statements: Statement[]): string {
+    return indent(statements.map((statement) => this.statement(statement)).join('\n'))
+  }
+
+  /** How to decide a condition: lines to run first, then a boolean expression.
+   * Only the last command of a condition decides, as in any shell. */
+  private condition(statements: Statement[]): { before: string[]; holds: string } {
+    // A test whose operands cannot fail needs no try around it.
+    const calm = (term: Command): boolean =>
+      term.op === 'cond'
+        ? term.any!.every((group) => group.every(calm))
+        : term.args.every((arg) => arg.every((part) => typeof part === 'string' || !('math' in part || 'capture' in part)))
+    const quick = ({ stages: [command], out, not }: Pipeline) => {
+      if (command.err || command.merge || out) return
+      if (command.op === 'true' || command.op === 'false') return `$${(command.op === 'true') !== !!not}`
+      if ((command.op !== 'test' && command.op !== 'cond') || !calm(command)) return
+      return not ? `!(${this.check(command)})` : this.check(command)
+    }
+    const [{ first, rest }] = statements
+    // && and || group from the left in a list.
+    const holds =
+      statements.length === 1 &&
+      rest.reduce(
+        (so, { or, pipeline }) => so && quick(pipeline) && `(${so}) ${or ? '-or' : '-and'} (${quick(pipeline)})`,
+        quick(first)
+      )
+    if (holds) return { before: [], holds }
+    const quiet = '[void](TqCatch $_)'
+    const before = statements.map((statement, i) =>
+      i < statements.length - 1
+        ? attempt(this.statement(statement), '[void]0', quiet)
+        : attempt(this.statement(statement), '$TqC = $true', `${quiet}; $TqC = $false`)
+    )
+    return { before, holds: '$TqC' }
+  }
+
+  private branch([arm, ...more]: Arm[], otherwise?: Statement[]): string[] {
+    const { before, holds } = this.condition(arm.test)
+    const lines = [...before, `if (${holds}) {`, this.body(arm.body)]
+    if (more.length) lines.push('} else {', indent(this.branch(more, otherwise).join('\n')), '}')
+    else if (otherwise) lines.push('} else {', this.body(otherwise), '}')
+    else lines.push('}')
+    return lines
+  }
+
+  /** `if`, `while`, `until` and `for`. A failure in a body is a throw, so it
+   * ends the script unless an enclosing `||`, `!` or condition catches it. */
+  private block({ stages: [command], out }: Pipeline): string {
+    let lines: string[]
+    switch (command.op) {
+      case 'if':
+        lines = this.branch(command.arms!, command.body)
+        break
+      case 'while': {
+        const [arm] = command.arms!
+        const until = command.flags === 'u'
+        const { before, holds } = this.condition(arm.test)
+        lines = before.length
+          ? ['while ($true) {', ...before.map(indent), `  if (${until ? '' : '!'}$TqC) { break }`, this.body(arm.body), '}']
+          : [`while (${until ? `!(${holds})` : holds}) {`, this.body(arm.body), '}']
+        break
+      }
+      case 'for':
+        lines = [
+          `foreach ($TqI in ${this.list(command.args)}) {`,
+          `  $env:${command.key} = $TqI`,
+          this.body(command.body!),
+          '}',
+        ]
+        break
+      case 'count': {
+        const { init, test, step } = command.count!
+        const assign = (pair?: [string, Expr]) => (pair ? `$env:${pair[0]} = [string]${this.math(pair[1])}` : '')
+        const bound = test ? `${this.math(test)} -ne 0` : ''
+        lines = [`for (${assign(init)}; ${bound}; ${assign(step)}) {`, this.body(command.body!), '}']
+        break
+      }
+      default:
+        throw new Error(`Unknown action ${command.op}`)
+    }
+    if (!out) return lines.join('\n')
+    // Everything the body prints goes through $TqStdout, programs included.
+    this.needs.add('run')
+    const saved = `$TqO${this.sequence++}`
     return [
-      `$TqS = 0; ${attempt(first)}`,
-      ...rest.map(({ or, pipeline }) =>
-        or ? `if ($TqS -ne 0) { $TqS = 0; ${attempt(pipeline)} }` : `if ($TqS -eq 0) { ${attempt(pipeline)} }`
-      ),
+      `${saved} = $TqStdout; $TqStdout = TqOpen ${this.word(out.file)} '${out.append ? 'a' : 'w'}'`,
+      'try {',
+      indent(lines.join('\n')),
+      `} finally { $TqStdout.Dispose(); $TqStdout = ${saved} }`,
+    ].join('\n')
+  }
+
+  /** One pipeline, with its `!` if it has one. */
+  private unit(part: Pipeline): string {
+    const code = compound.test(part.stages[0].op) ? this.block(part) : this.pipeline(part)
+    if (!part.not) return code
+    return `${attempt(code, '$TqN = 0', '$TqN = TqCatch $_')}\nif ($TqN -eq 0) { TqFail 1 }`
+  }
+
+  statement({ first, rest }: Statement): string {
+    if (!rest.length) return this.unit(first)
+    const run = (part: Pipeline) => attempt(this.unit(part), '$TqS = 0', '$TqS = TqCatch $_')
+    return [
+      run(first),
+      ...rest.map(({ or, pipeline }) => braced(`if ($TqS ${or ? '-ne' : '-eq'} 0)`, run(pipeline))),
       'if ($TqS -ne 0) { TqFail $TqS }',
     ].join('\n')
   }
 
   script(body: string): string {
-    const order: Chunk[] = ['run', 'which', 'glob', 'ls', 'env', 'math']
-    const runtime = order.filter((name) => this.needs.has(name)).map((name) => chunks[name])
+    const pinned = this.needs.has('root') && this.root !== undefined
+    if (this.needs.has('root') && !pinned) this.needs.add('run')
+    const order: Chunk[] = ['run', 'which', 'glob', 'ls', 'env', 'math', 'test', 'lines', 'root']
+    const runtime = order
+      .filter((name) => this.needs.has(name))
+      .map((name) => (name === 'root' && pinned ? `$TqRoot = ${quote(this.root!)}` : chunks[name]))
     return `${[core, ...runtime].join('\n')}\ntry {\n${body}\n} catch { exit (TqCatch $_) }\nexit 0\n`
   }
 }

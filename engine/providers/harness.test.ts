@@ -3,7 +3,8 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { harnessChoice, harnesses, probe, profiles, signIn } from './harness.ts'
-import { models } from './index.ts'
+import type { HarnessRequest } from '../types.ts'
+import { models, run } from './index.ts'
 import { command, configureHarnesses } from './process.ts'
 
 const cleanup: Array<() => void> = []
@@ -30,7 +31,12 @@ case "$1" in
     printf '{"loggedIn":true,"email":"%s@example.invalid"}\\n' "\${CLAUDE_CONFIG_DIR##*/}"; exit 0 ;;
 esac
 read -r request
-printf '{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","description":"%s"}]}}}\\n' "$CLAUDE_CONFIG_DIR"
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","description":"%s","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh"]}]}}}\\n' "$CLAUDE_CONFIG_DIR"
+# A turn goes on: it answers with the arguments it was started with.
+read -r servers || exit 0
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"servers","response":{}}}\\n'
+read -r prompt
+printf '{"type":"result","subtype":"success","result":"%s"}\\n' "$*"
 `
   )
   chmodSync(file, 0o755)
@@ -92,8 +98,14 @@ posix('the chosen binary runs with the chosen profile for discovery, version and
   configureHarnesses(settings)
   expect(command('claude')).toEqual([binary])
   expect(await models('claude')).toEqual([
-    { id: 'default', name: 'Default', detail: '' },
-    { id: 'claude-opus-5-5', name: 'Opus 5.5', detail: work },
+    { id: 'default', name: 'Default', detail: '', efforts: [], effort: '' },
+    {
+      id: 'claude-opus-5-5',
+      name: 'Opus 5.5',
+      detail: work,
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+      effort: '',
+    },
   ])
   await probe('claude')
   expect(harnesses(settings).find((h) => h.id === 'claude')).toMatchObject({
@@ -111,6 +123,30 @@ posix('the chosen binary runs with the chosen profile for discovery, version and
   // A binary that was removed gives way to the one on PATH.
   configureHarnesses({ claude: { binary: join(root, 'gone') } })
   expect(command('claude')).not.toEqual([join(root, 'gone')])
+})
+
+posix('a chosen effort is passed to Claude as its own flag, and nothing when it is left alone', async () => {
+  const root = folder()
+  configureHarnesses({ claude: { binary: fakeClaude(root) } })
+  const started = async (effort: HarnessRequest['effort']) => {
+    let argv = ''
+    await run({
+      provider: 'claude',
+      model: 'claude-opus-5-5',
+      effort,
+      cwd: root,
+      prompt: 'hello',
+      images: [],
+      system: '',
+      signal: new AbortController().signal,
+      emit: (event) => (argv += event.text),
+      approve: async () => false,
+      mcp: { command: 'true', args: [], env: {} },
+    })
+    return argv
+  }
+  expect(await started('xhigh')).toContain('--model=claude-opus-5-5 --effort xhigh')
+  expect(await started('')).not.toContain('--effort')
 })
 
 posix('signing in opens an address the CLI only printed, for the chosen profile', async () => {

@@ -31,7 +31,7 @@ pub const LINE: u32 = 0xffffff17;
 pub const LINE_STRONG: u32 = 0xffffff33;
 pub const TINT: u32 = 0xffffff0d;
 pub const TINT_STRONG: u32 = 0xffffff1a;
-pub const HOVER: u32 = 0xffffff10;
+pub const HOVER: u32 = 0xffffff1a;
 pub const WELL: u32 = 0x0000004d;
 pub const SELECT: u32 = 0xffe60024;
 pub const CANVAS: u32 = 0x07080c;
@@ -172,7 +172,7 @@ pub fn typing(id: &str, color: u32) -> Div {
     dots
 }
 
-fn shade(x: f32, y: f32, blur: f32, spread: f32, color: u32, inset: bool) -> BoxShadow {
+pub fn shade(x: f32, y: f32, blur: f32, spread: f32, color: u32, inset: bool) -> BoxShadow {
     BoxShadow {
         color: rgba(color).into(),
         offset: point(px(x), px(y)),
@@ -361,6 +361,15 @@ impl Ease {
 struct Touch {
     hover: Cell<Ease>,
     press: Cell<Ease>,
+    /// When the pointer last arrived: the icon wiggles once from then.
+    arrived: Cell<Option<Instant>>,
+}
+/// How long an icon wiggles after the pointer arrives, in seconds.
+const WIGGLE: f32 = 0.62;
+/// The icon's tilt in radians `t` seconds into a wiggle: two quick swings,
+/// each smaller than the last.
+fn wiggle(t: f32) -> f32 {
+    0.21 * (t * 20.5).sin() * (1. - t / WIGGLE).powi(2)
 }
 impl Default for Touch {
     fn default() -> Self {
@@ -374,6 +383,7 @@ impl Default for Touch {
         Self {
             hover: Cell::new(rest),
             press: Cell::new(rest),
+            arrived: Cell::new(None),
         }
     }
 }
@@ -420,9 +430,10 @@ pub struct Control {
     feel: Feel,
     /// Text brightens to full white while hovered.
     lift: bool,
-    /// Scale handed to the icons made by `Control::icon`.
-    pop: Rc<Cell<f32>>,
+    /// Scale and tilt handed to the icons made by `Control::icon`.
+    pop: Rc<Cell<(f32, f32)>>,
     shown: (f32, f32),
+    tilt: f32,
 }
 impl Control {
     fn new(inner: Plain, feel: Feel, lift: bool) -> Self {
@@ -430,14 +441,15 @@ impl Control {
             inner,
             feel,
             lift,
-            pop: Rc::new(Cell::new(1.)),
+            pop: Rc::new(Cell::new((1., 0.))),
             shown: (0., 0.),
+            tilt: 0.,
         }
     }
-    /// An icon that swells on hover and dips on press with this control.
+    /// An icon that wiggles and swells on hover and dips on press with this control.
     pub fn icon(self, icon: Icon) -> Self {
-        let scale = self.pop.clone();
-        self.child(Pop { icon, scale })
+        let pose = self.pop.clone();
+        self.child(Pop { icon, pose })
     }
     /// Turns the feedback off, for a control that is shown but unavailable.
     pub fn still(mut self) -> Self {
@@ -492,7 +504,8 @@ impl Element for Control {
             let interactivity = self.inner.interactivity();
             interactivity.on_hover(move |hovered, window, _| {
                 if *hovered {
-                    aim(&over.hover, 1., 140., false)
+                    aim(&over.hover, 1., 140., false);
+                    over.arrived.set(Some(Instant::now()))
                 } else {
                     aim(&over.hover, 0., 240., false);
                     aim(&over.press, 0., 200., false)
@@ -514,13 +527,22 @@ impl Element for Control {
             let now = Instant::now();
             let (hover, hovering) = touch.hover.get().at(now);
             let (press, pressing) = touch.press.get().at(now);
-            if hovering || pressing {
+            let since = touch
+                .arrived
+                .get()
+                .map(|at| now.duration_since(at).as_secs_f32())
+                .filter(|t| *t < WIGGLE);
+            if since.is_none() {
+                touch.arrived.set(None)
+            }
+            if hovering || pressing || since.is_some() {
                 window.request_animation_frame()
             }
             self.shown = (hover, press);
+            self.tilt = since.map_or(0., wiggle);
         }
         let (hover, press) = self.shown;
-        self.pop.set(1. + 0.09 * hover - 0.2 * press);
+        self.pop.set((1. + 0.14 * hover - 0.22 * press, self.tilt));
         if let Feel::Fill { rest, lit } = self.feel {
             let color = mix(rgb(rest).into(), rgb(lit).into(), hover - 0.6 * press);
             self.inner.style().background = Some(color.into());
@@ -598,11 +620,11 @@ impl Element for Control {
         Element::a11y_synthetic_children(&mut self.inner, prepaint, builder)
     }
 }
-/// An icon whose size follows its control's hover and press. Only the drawing
-/// scales: nothing around it moves.
+/// An icon whose size and tilt follow its control's hover and press. Only the
+/// drawing moves: nothing around it does.
 struct Pop {
     icon: Icon,
-    scale: Rc<Cell<f32>>,
+    pose: Rc<Cell<(f32, f32)>>,
 }
 impl Element for Pop {
     type RequestLayoutState = AnyElement;
@@ -620,12 +642,9 @@ impl Element for Pop {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, AnyElement) {
-        let scale = self.scale.get();
-        let mut icon = self
-            .icon
-            .clone()
-            .transform(Transformation::scale(size(scale, scale)))
-            .into_any_element();
+        let (scale, tilt) = self.pose.get();
+        let pose = Transformation::scale(size(scale, scale)).with_rotation(radians(tilt));
+        let mut icon = self.icon.clone().transform(pose).into_any_element();
         (icon.request_layout(window, cx), icon)
     }
     fn prepaint(
@@ -871,6 +890,7 @@ pub fn provider_label(name: &str) -> &'static str {
         _ => "Torque",
     }
 }
+/// The stock glyph for a harness that has no mark of its own.
 pub fn provider_icon(name: &str) -> &'static str {
     match name {
         "codex" => "hexagon",
@@ -879,14 +899,101 @@ pub fn provider_icon(name: &str) -> &'static str {
         _ => "zap",
     }
 }
-/// Each harness keeps one light so a running agent is recognisable at a glance.
+/// Each harness keeps one light so a running agent is recognisable at a
+/// glance. A third party's light is its own brand colour, which is also what
+/// its mark is drawn in; marks that are black or white by design take `FG`.
 pub fn provider_tone(name: &str) -> u32 {
     match name {
-        "codex" => 0x5fe3a1,
-        "claude" => 0xff9f43,
-        "agy" => CYAN,
+        "claude" | "anthropic" => 0xd97757,
+        "codex" | "openai" | "xai" | "ollama" | "ollama-cloud" | "github" | "moonshot" | "zai"
+        | "vercel" => FG,
+        "agy" => 0x4f8cff,
+        "google" | "gemini" | "vertex" => 0x4e8cff,
+        "openrouter" => 0x7b7dfa,
+        "groq" => 0xf55036,
+        "mistral" => 0xfa520f,
+        "deepseek" => 0x4d6bfe,
+        "lmstudio" => 0x8f7bff,
+        "firecrawl" => 0xfa5d19,
+        "bedrock" => 0xff9900,
+        "azure" => 0x2b93e8,
+        "cerebras" => 0xf15a29,
+        "fireworks" => 0x8a5cff,
+        "together" => 0x3b8bff,
+        "huggingface" => 0xffd21e,
+        "nvidia" => 0x76b900,
+        "minimax" => 0xf23f5d,
         _ => ACCENT,
     }
+}
+/// A third party's own mark, as the single-colour mask its owner publishes.
+/// The files are from `@lobehub/icons-static-svg` with each mark centred in
+/// its box; `assets/logos/NOTICE` says where each one came from.
+fn provider_mark(name: &str) -> Option<Icon> {
+    macro_rules! marks {
+        ($($id:pat => $file:literal,)*) => {
+            match name {
+                $($id => ($file, include_bytes!(concat!("../assets/logos/", $file, ".svg")).as_slice()),)*
+                _ => return None,
+            }
+        };
+    }
+    let (file, bytes): (&'static str, &'static [u8]) = marks! {
+        "claude" | "anthropic" => "claude",
+        "codex" => "codex",
+        "openai" => "openai",
+        "agy" => "antigravity",
+        "google" | "gemini" => "gemini",
+        "vertex" => "vertexai",
+        "openrouter" => "openrouter",
+        "groq" => "groq",
+        "mistral" => "mistral",
+        "xai" => "xai",
+        "deepseek" => "deepseek",
+        "ollama" | "ollama-cloud" => "ollama",
+        "lmstudio" => "lmstudio",
+        "github" => "github",
+        "firecrawl" => "firecrawl",
+        "bedrock" => "bedrock",
+        "azure" => "azure",
+        "cerebras" => "cerebras",
+        "fireworks" => "fireworks",
+        "together" => "together",
+        "huggingface" => "huggingface",
+        "nvidia" => "nvidia",
+        "moonshot" => "moonshot",
+        "minimax" => "minimax",
+        "zai" => "zai",
+        "vercel" => "vercel",
+    };
+    // An icon keeps its bytes in shared storage: build each mark once and
+    // hand out clones, instead of copying the file on every frame.
+    thread_local! {
+        static MARKS: std::cell::RefCell<std::collections::HashMap<&'static str, Icon>> =
+            Default::default();
+    }
+    Some(MARKS.with_borrow_mut(|marks| {
+        marks
+            .entry(file)
+            .or_insert_with(|| Icon::default().data(bytes))
+            .clone()
+    }))
+}
+/// The real logo of a known harness or API provider, in its brand colour.
+/// `None` for the rest, which keep whatever stock glyph the caller shows.
+pub fn provider_logo(name: &str, size: f32) -> Option<Icon> {
+    Some(
+        provider_mark(name)?
+            .size(px(size))
+            .text_color(rgb(provider_tone(name))),
+    )
+}
+/// What stands for a harness everywhere: its logo when it has one, else its
+/// stock glyph, already in the harness's colour. A later `.text_color`
+/// replaces the tint, for a selected or disabled state.
+pub fn provider_glyph(name: &str, size: f32) -> Icon {
+    provider_logo(name, size)
+        .unwrap_or_else(|| glyph(provider_icon(name), size).text_color(rgb(provider_tone(name))))
 }
 pub fn short(s: &str, max: usize) -> String {
     if let Some((i, _)) = s.char_indices().nth(max) {

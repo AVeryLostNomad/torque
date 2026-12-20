@@ -15,6 +15,9 @@ function failure(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
 async function bridge() {
+  // Under `npm run dev` the engine restarts in place when its source changes;
+  // this tells the window that whatever it was waiting for is gone.
+  send('boot', {})
   const desktop = new Desktop(await profile(), send)
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let closing = false
@@ -86,7 +89,7 @@ try {
     }
   } else {
     console.log(
-      `Torque\n  torque-engine acp   Start the editor Agent Client Protocol on stdio\n  torque-engine run script.trs [args...]   Run a Torque Script file; -f runs a file of any name\n  torque-engine run 'script'   Run Torque Script source; omit it to read from stdin\n  torque-engine compile script.trs   Print the translation for this system\n  torque-engine skill   Print the Torque Script reference\n  run and compile accept --shell bash|powershell|cmd first to pick the target; run then requires portable syntax.\n\n${guide}`
+      `Torque\n  torque-engine acp   Start the editor Agent Client Protocol on stdio\n  torque-engine run script.trs [args...]   Run a Torque Script file; -f runs a file of any name\n  torque-engine run 'script'   Run Torque Script source; omit it to read from stdin\n  torque-engine compile script.trs   Print the translation for this system\n  torque-engine skill   Print the Torque Script reference\n  run and compile accept --shell bash|powershell|cmd first to pick the target; run then requires portable syntax.\n  Scripts may use if, while, until and for on every system, and %ROOT% for the worktree or checkout root.\n\n${guide}`
     )
     if (mode && !['--help', 'help', '-h'].includes(mode)) process.exitCode = 2
   }

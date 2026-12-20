@@ -303,7 +303,7 @@ impl Torque {
                     .child(name.chars().take(2).collect::<String>().to_uppercase()),
             )
         } else {
-            tile(36., tone).child(glyph(provider_icon(provider), 18.))
+            tile(36., tone).child(provider_glyph(provider, 18.))
         };
         let enter = appear(SharedString::from(format!("enter-{key}")), 300, w, cx);
         rise(row(), enter, 8.)
@@ -363,13 +363,36 @@ impl Torque {
                         .child(short(&msg.model, 30)),
                 )
             }
+            // Only a turn that asked for a level other than the default says so.
+            if width > 620. && !msg.effort.is_empty() {
+                meta = meta.child(
+                    row()
+                        .flex_shrink_0()
+                        .gap(px(4.))
+                        .text_color(rgb(FAINT))
+                        .child(glyph("gauge", 12.))
+                        .child(
+                            dim(composer::effort_label(&msg.effort).to_owned())
+                                .text_size(px(11.))
+                                .text_color(rgb(FAINT)),
+                        ),
+                )
+            }
+        }
+        // An answer names the machine that ran it, a prompt the one it was typed on.
+        let machine = if user {
+            &msg.sender_name
+        } else {
+            &msg.device_name
+        };
+        if width > 370. && !machine.is_empty() {
             meta = meta.child(
                 row()
                     .gap(px(5.))
                     .text_color(rgb(FAINT))
                     .child(glyph("monitor", 12.))
                     .child(
-                        dim(short(&msg.device_name, 18))
+                        dim(short(machine, 18))
                             .text_size(px(11.))
                             .text_color(rgb(FAINT))
                             .min_w_0()

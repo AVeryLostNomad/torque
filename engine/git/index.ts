@@ -46,6 +46,23 @@ export function current(cwd: string) {
   return text(cwd, ['symbolic-ref', '--short', '-q', 'HEAD'], { allow: [1] })
 }
 
+/** The commit a checkout is on, '' before its first, and whether anything a
+ * handoff would carry is uncommitted. */
+export async function tip(cwd: string) {
+  const top = await root(cwd)
+  const [head, status] = await Promise.all([
+    text(top, ['rev-parse', '--verify', '-q', 'HEAD'], { allow: [1] }),
+    changes(top),
+  ])
+  return { head, dirty: status.some((change) => !change.protected) }
+}
+
+/** Whether this repository has a commit. Only a full object name reaches Git. */
+export async function hasCommit(cwd: string, commit: string) {
+  if (!/^[0-9a-f]{40,64}$/.test(commit)) return false
+  return !!(await text(cwd, ['rev-parse', '--verify', '-q', `${commit}^{commit}`], { allow: [1, 128] }))
+}
+
 export async function state(cwd: string): Promise<GitState> {
   const top = await root(cwd)
   const [branch, head, remote, worktrees, status] = await Promise.all([

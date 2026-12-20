@@ -1,4 +1,5 @@
 import { basename } from 'node:path'
+import { realpathSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { z } from 'zod'
 import { Agents, mention } from './agents.ts'
@@ -6,7 +7,7 @@ import { Boards } from './boards.ts'
 import { Mesh, type Broadcast } from './mesh.ts'
 import { Worktrees } from './worktrees.ts'
 import { Outputs } from './output.ts'
-import { gpuName, type Profile, type Settings } from './profile.ts'
+import { gpuName, rememberAccount, type Account, type Profile, type Settings } from './profile.ts'
 import { endpoint, globalHub, pairDevice } from './hub/client.ts'
 import { localRuntimes } from './agent/models.ts'
 import {
@@ -20,7 +21,7 @@ import {
 } from './integrations.ts'
 import { Updater, version } from './updater.ts'
 import { Guard } from './guard.ts'
-import { emptyDraft, id, picture, provider, type Edit, type Project } from './protocol.ts'
+import { effort, efforts, emptyDraft, id, picture, provider, type Edit, type Project } from './protocol.ts'
 import type { Room } from './room.ts'
 import type { Harness, Integration, Interaction, ModelRow, Picture, PreviewTarget, Provider, Repo } from './types.ts'
 import * as git from './git/index.ts'
@@ -34,10 +35,21 @@ import * as preview from './preview/index.ts'
 const imageList = z.array(picture).max(12)
 const harnessId = z.enum(harnessIds)
 const modelId = z.string().min(1).max(640)
-// Devices running an earlier version answer with bare model IDs.
+// Devices running an earlier version answer with bare model IDs, or with
+// rows that name no reasoning levels.
 const modelList = z.union([
   z.array(modelId).max(20_000),
-  z.array(z.object({ id: modelId, name: z.string().max(640), detail: z.string().max(2000) })).max(20_000),
+  z
+    .array(
+      z.object({
+        id: modelId,
+        name: z.string().max(640),
+        detail: z.string().max(2000),
+        efforts: z.array(z.enum(efforts)).max(efforts.length).default([]),
+        effort: effort.default(''),
+      })
+    )
+    .max(20_000),
 ])
 const mimeTypes: Record<string, string> = {
   png: 'image/png',
@@ -56,6 +68,42 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
 // Repositories an account can reach are only sources. The sidebar holds local
 // folders and the repositories a user added to it.
 const inSidebar = (p: Project) => p.local === true || p.hidden === false
+const signedOut = { identity: undefined, credential: undefined, hub: '', deviceKey: undefined, accepting: false }
+// Every field of an account is named, so none is left over from the one before.
+const active = ({ identity, credential, hub, deviceKey, accepting }: Account) => ({
+  identity,
+  credential,
+  hub,
+  deviceKey,
+  accepting,
+})
+
+/** Every way a folder's absolute path can be written in output on this
+ * device, longest first and without a trailing separator. */
+export function rootSpellings(path: string) {
+  const found = new Set<string>()
+  const add = (spelling: string) => found.add(spelling.length > 1 ? spelling.replace(/[\\/]+$/, '') : spelling)
+  if (!path) return []
+  add(path)
+  try {
+    add(realpathSync.native(path))
+  } catch {
+    // A folder that is gone is still named the way it was stored.
+  }
+  for (const spelling of [...found]) {
+    // macOS reaches /tmp, /var and /etc through /private as well.
+    if (process.platform === 'darwin') {
+      if (/^\/private\/(?:tmp|var|etc)(?:\/|$)/.test(spelling)) add(spelling.slice('/private'.length))
+      else if (/^\/(?:tmp|var|etc)(?:\/|$)/.test(spelling)) add('/private' + spelling)
+    }
+    // Windows tools print either separator.
+    if (process.platform === 'win32') {
+      add(spelling.replaceAll('\\', '/'))
+      add(spelling.replaceAll('/', '\\'))
+    }
+  }
+  return [...found].sort((a, b) => b.length - a.length)
+}
 
 export class Desktop {
   private mesh!: Mesh
@@ -90,6 +138,10 @@ export class Desktop {
   private guard: Guard
   private guardModel = ''
   private guardTurn = 0
+  // The spellings of the open conversation's root, kept while it is the same folder.
+  private rooted = { path: '', roots: [] as string[] }
+  // The model rows last listed per device and harness, to check a chosen effort against.
+  private listed = new Map<string, ModelRow[]>()
   constructor(
     private profile: Profile,
     private send: Broadcast,
@@ -99,6 +151,8 @@ export class Desktop {
     this.harnesses = harnesses(profile.settings.harness)
     this.updater = new Updater({ directory: profile.directory, send: (event) => send('update', event) })
     this.guard = services.guard ?? new Guard(() => this.profile.settings.apiKeys)
+    // A profile from before several accounts gets its one account listed.
+    if (profile.settings.identity && !profile.settings.accounts) this.save()
     void this.chooseGuard()
     if (services.offline) return
     this.updater.start()
@@ -110,6 +164,7 @@ export class Desktop {
 
   private save() {
     this.catalogue = undefined
+    rememberAccount(this.profile.settings)
     this.profile.store.put('desktop', 'settings', this.profile.settings)
   }
   // Which model reviews approvals depends on the saved providers and roles.
@@ -149,17 +204,25 @@ export class Desktop {
       this.catalog = projects
       this.send('projects', { projects: mesh.catalog })
     }
+    const cwd = room?.path() || ''
+    if (cwd !== this.rooted.path) this.rooted = { path: cwd, roots: rootSpellings(cwd) }
     this.send('state', {
       project: room?.project.id || '',
       thread: room?.selected || '',
       actions: room ? [...room.actions.values()].filter((a) => !a.deleted) : [],
-      cwd: room?.path() || '',
+      cwd,
       root: room?.root || '',
+      roots: this.rooted.roots,
       devices: mesh.devices,
       hardware,
       hub: settings.hub,
       connected: mesh.connected,
       identity: settings.identity,
+      accounts: (settings.accounts ?? []).map(({ identity }) => ({
+        id: String(identity.id),
+        login: identity.login,
+        active: identity.id === settings.identity?.id,
+      })),
       keys: Object.keys(settings.apiKeys),
       endpoint: settings.apiKeys.OPENAI_BASE_URL ?? '',
       defaultModel: settings.apiKeys.OPENAI_MODEL ?? '',
@@ -408,16 +471,20 @@ export class Desktop {
       throw Error('Stop active turns and commands before switching accounts.')
     this.switching = true
     const previous = this.profile.settings
+    const { hardware } = this.profile
     try {
       const settings = { ...previous, ...next }
       const repos = settings.credential && !settings.hub ? await github.repos(settings.credential) : undefined
       await this.disconnect()
       this.profile.settings = settings
+      // Letting other devices run turns here is each account's own choice.
+      hardware.accepting = settings.accepting
       try {
         await this.start(repos)
       } catch (err) {
         await this.disconnect()
         this.profile.settings = previous
+        hardware.accepting = previous.accepting
         await this.start()
         throw err
       }
@@ -444,18 +511,47 @@ export class Desktop {
             : await github.ghToken(controller.signal)
       const identity = await github.identity(token, controller.signal)
       controller.signal.throwIfAborted()
-      const same = this.profile.settings.identity?.id === identity.id
-      if (!same) this.profile.hardware.accepting = false
+      // An account signed in before keeps its hub pairing; the account that
+      // was active stays stored beside it.
+      const known = this.profile.settings.accounts?.find((account) => account.identity.id === identity.id)
       await this.account({
         identity,
         credential: token,
-        hub: same ? this.profile.settings.hub : '',
-        deviceKey: same ? this.profile.settings.deviceKey : undefined,
+        hub: known?.hub ?? '',
+        deviceKey: known?.deviceKey,
         clientId,
-        accepting: same && this.profile.hardware.accepting,
+        accepting: known?.accepting ?? false,
       })
     } finally {
       if (controller === this.auth) this.send('loginCode', {})
+    }
+  }
+  private stored(id: string) {
+    const account = this.profile.settings.accounts?.find((item) => String(item.identity.id) === id)
+    if (!account) throw Error('That account is not signed in on this device.')
+    return account
+  }
+  // Sign one account out and forget it. Removing the active one falls to
+  // another stored account, else to the local workspace.
+  private async removeAccount(id: string) {
+    const { settings } = this.profile
+    const accounts = (settings.accounts ?? []).filter((account) => String(account.identity.id) !== id)
+    if (String(settings.identity?.id) !== id) {
+      this.stored(id)
+      settings.accounts = accounts
+      this.save()
+      this.state()
+      return
+    }
+    this.auth?.abort()
+    const next = accounts.at(-1)
+    if (!next) return this.account({ ...signedOut, accounts })
+    try {
+      await this.account({ ...active(next), accounts })
+    } catch (err) {
+      // Signing out never depends on another account being reachable.
+      await this.account({ ...signedOut, accounts })
+      this.send('notice', { message: `Signed out. ${next.identity.login} could not be opened: ${errorText(err)}` })
     }
   }
   private async pair() {
@@ -526,6 +622,9 @@ export class Desktop {
       const context = this.boards.references(room, prompt, thread.card)
       const engine = provider.parse(q.provider)
       const model = str(q.model).trim() || 'default'
+      const level = effort.parse(str(q.effort))
+      const row = this.listed.get(`${chosen}:${engine}`)?.find((item) => item.id === model)
+      if (level && row && !row.efforts.includes(level)) throw Error(`${row.name} does not accept ${level} effort.`)
       this.profile.settings.provider = engine
       this.profile.settings.model = model
       this.save()
@@ -535,6 +634,7 @@ export class Desktop {
         images,
         provider: engine,
         model,
+        effort: level,
         device: chosen,
         context,
         isolate,
@@ -558,16 +658,20 @@ export class Desktop {
         return
       case 'pair':
         return this.pair()
-      case 'logout':
+      case 'addAccount':
+        return this.login(q)
+      case 'switchAccount': {
+        const account = this.stored(key)
+        if (account.identity.id === settings.identity?.id) return this.state()
         this.auth?.abort()
-        hardware.accepting = false
-        return this.account({
-          identity: undefined,
-          credential: undefined,
-          hub: '',
-          deviceKey: undefined,
-          accepting: false,
-        })
+        return this.account(active(account))
+      }
+      case 'removeAccount':
+        return this.removeAccount(key)
+      case 'logout':
+        if (settings.identity) return this.removeAccount(String(settings.identity.id))
+        this.auth?.abort()
+        return this.account(signedOut)
       case 'hub': {
         if (!settings.credential) throw Error('Sign in to GitHub first.')
         this.auth?.abort()
@@ -686,15 +790,22 @@ export class Desktop {
         const device = str(q.device) || hardware.id
         const local = device === hardware.id
         if (!local && (!room || room.project.local)) throw Error('Choose a shared project to discover remote models.')
-        const discover = async (engine: Provider): Promise<ModelRow[]> => {
+        const list = async (engine: Provider): Promise<ModelRow[]> => {
           if (!local)
             return modelList
               .parse(await this.mesh.ask(room!, device, 'models', engine, 30_000))
-              .map((model) => (typeof model === 'string' ? { id: model, name: model, detail: '' } : model))
+              .map((model) =>
+                typeof model === 'string' ? { id: model, name: model, detail: '', efforts: [], effort: '' } : model
+              )
           const rows = await providers.models(engine, settings.apiKeys)
           // Discovery also learns the account, and whether a local runtime runs.
           if (engine === 'omp') void this.detectLocal()
           else this.rescan()
+          return rows
+        }
+        const discover = async (engine: Provider) => {
+          const rows = await list(engine)
+          this.listed.set(`${device}:${engine}`, rows)
           return rows
         }
         if (q.provider != null) {
@@ -711,7 +822,7 @@ export class Desktop {
           [...listed]
             .sort((a, b) => Number(b === 'omp') - Number(a === 'omp'))
             .map(async (engine) => {
-              let models: ModelRow[] = [{ id: 'default', name: 'Default', detail: '' }]
+              let models: ModelRow[] = [{ id: 'default', name: 'Default', detail: '', efforts: [], effort: '' }]
               try {
                 models = await discover(engine)
               } catch (err) {

@@ -15,7 +15,7 @@ import { Outputs } from './output.ts'
 import type { Profile } from './profile.ts'
 import { id, text, type Hardware, type Identity } from './protocol.ts'
 import { Store } from './storage.ts'
-import type { GitView, HarnessRequest, ModelRow, Repo } from './types.ts'
+import type { Effort, GitView, HarnessRequest, ModelRow, Repo } from './types.ts'
 import { Worktrees } from './worktrees.ts'
 import * as vault from './vault/index.ts'
 
@@ -543,8 +543,14 @@ test('remote model discovery and live steering use the target computer and never
   a.room.select(t.id)
   await until(() => a.mesh.devices.length === 2, 'target machine')
   const models = await a.mesh.ask<ModelRow[]>(a.room, b.hardware.id, 'models', 'omp')
-  expect(models[0]).toEqual({ id: 'default', name: 'Default', detail: '' })
-  expect(models).toContainEqual({ id: 'openai/studio-model', name: 'openai/studio-model', detail: '' })
+  expect(models[0]).toEqual({ id: 'default', name: 'Default', detail: '', efforts: [], effort: '' })
+  expect(models).toContainEqual({
+    id: 'openai/studio-model',
+    name: 'openai/studio-model',
+    detail: '',
+    efforts: [],
+    effort: '',
+  })
   expect(JSON.stringify(models)).not.toContain(key)
   const mid = await a.agents.submit(a.room, t, {
     prompt: 'Check the UI.',
@@ -560,7 +566,12 @@ test('remote model discovery and live steering use the target computer and never
   const message = a.room.messages.get(mid)!
   expect(message.state).toBe('done')
   expect(text(message)).toBe('Parser checked.')
-  expect(message.parts.find((p) => p.title === 'Guidance')?.text).toContain('Check the parser instead.')
+  // Guidance names the device it was typed on, not the one running the turn.
+  expect(message.parts.find((p) => p.title === 'Guidance')).toMatchObject({
+    text: 'User guidance: Check the parser instead.',
+    sender: a.hardware.id,
+    senderName: 'Laptop',
+  })
   expect(JSON.stringify(message)).not.toContain(key)
   expect([...a.errors, ...b.errors]).toEqual([])
 }, 20_000)
@@ -1033,10 +1044,8 @@ test('a conversation continues on this device while the device holding its check
   await until(() => b.room.messages.get(second)?.state !== 'running', 'the continued turn')
   const reply = b.room.messages.get(second)!
   expect(reply.state).toBe('done')
-  expect(reply.parts[0]).toEqual({
-    kind: 'status',
-    text: 'Book is offline, so its uncommitted changes were not carried over.',
-  })
+  // The laptop left a clean tree on a commit this device has: nothing was lost.
+  expect(reply.parts).toEqual([{ kind: 'text', text: 'from Desk' }])
   expect(text(reply)).toBe('from Desk')
   expect(reply.checkoutDevice).toBe(b.hardware.id)
   expect(used).toEqual([b.room.bound(thread.id)])
@@ -1048,6 +1057,211 @@ test('a conversation continues on this device while the device holding its check
   expect(b.room.messages.get(b.room.thread!.head)?.state).toBe('done')
   expect(b.errors).toEqual([])
 }, 15_000)
+
+test('a commit made on a device that is now offline is named when this device does not have it', async () => {
+  const { root, url } = hub()
+  const { left, right } = clones(root)
+  const a = await session(root, url, 'Book', async (req) => {
+    writeFileSync(join(req.cwd, 'feature.txt'), 'done on the laptop\n')
+    req.emit({ kind: 'text', text: 'from Book' })
+  })
+  const b = await session(root, url, 'Desk', async (req) => req.emit({ kind: 'text', text: 'from Desk' }))
+  a.room.setPath(left, '')
+  b.room.setPath(right, '')
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  const turn = { images: [], provider: 'codex' as const, model: 'default' }
+  const first = await a.agents.submit(a.room, thread, { ...turn, prompt: 'add the feature', device: a.hardware.id })
+  await until(() => a.room.messages.get(first)?.state === 'done', 'first turn')
+  // Torque committed the turn, so the laptop's tree is clean, on a commit only it has.
+  const made = a.room.messages.get(first)!.tree!
+  expect(made.dirty).toBe(false)
+  expect(made.head).not.toBe(git(left, 'rev-parse', 'HEAD'))
+  await a.mesh.close()
+  await b.room.pull()
+  b.room.select(thread.id)
+  await until(() => !b.mesh.devices.some((d) => d.id === a.hardware.id && d.online), 'the laptop going offline')
+  const second = await b.agents.submit(b.room, b.room.thread!, { ...turn, prompt: 'carry on', device: b.hardware.id })
+  await until(() => b.room.messages.get(second)?.state !== 'running', 'the continued turn')
+  expect(b.room.messages.get(second)!.parts[0]).toEqual({
+    kind: 'status',
+    text: `Book (north) is offline, so the commit from its last turn (${made.head.slice(0, 7)}) is not on this device.`,
+  })
+  expect(b.errors).toEqual([])
+}, 15_000)
+
+test('uncommitted work follows the device that last ran a turn, and is only missed when it really is', async () => {
+  const { root, url } = hub()
+  const { left, right } = clones(root)
+  const ran: Array<{ device: string; cwd: string }> = []
+  // A turn asked to scratch leaves a file behind and fails, so nothing commits it.
+  const scratch = (req: HarnessRequest) => /scratch[^\n]*$/.test(req.prompt)
+  const work = (device: string) => async (req: HarnessRequest) => {
+    ran.push({ device, cwd: req.cwd })
+    if (scratch(req)) writeFileSync(join(req.cwd, `${device}.txt`), `${device} was here\n`)
+    req.emit({ kind: 'text', text: `from ${device}` })
+    if (scratch(req)) throw Error('Stopped halfway.')
+  }
+  const a = await session(root, url, 'Book', work('Book'))
+  const b = await session(root, url, 'Desk', work('Desk'))
+  a.room.setPath(left, '')
+  b.room.setPath(right, '')
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  await until(() => a.mesh.devices.length === 2, 'both devices')
+  const asked = spyOn(a.mesh, 'ask')
+  const fetched = () => asked.mock.calls.filter(([, , kind]) => kind === 'snapshot').length
+  const turn = async (device: Hardware, prompt: string) => {
+    const mid = await a.agents.submit(a.room, a.room.thread!, {
+      prompt,
+      images: [],
+      provider: 'codex',
+      model: 'default',
+      device: device.id,
+    })
+    await until(() => a.room.messages.get(mid)?.state !== 'running', prompt)
+    return a.room.messages.get(mid)!
+  }
+  const notes = (message: { parts: { kind: string; text: string }[] }) =>
+    message.parts.filter((part) => part.kind === 'status').map((part) => part.text)
+
+  // Book starts the conversation. Desk then runs two turns: the first takes
+  // Book's state with it, the second already has everything.
+  await turn(a.hardware, 'start')
+  const second = await turn(b.hardware, 'scratch on the desk')
+  expect(second.checkoutDevice).toBe(b.hardware.id)
+  expect(second.tree).toMatchObject({ dirty: true })
+  const again = await turn(b.hardware, 'continue on the desk')
+  expect(again.state).toBe('done')
+  expect(fetched()).toBe(0)
+  expect(notes(again).filter((note) => note.includes('carried'))).toEqual([])
+  expect(ran.at(-1)?.cwd).toBe(ran.at(-2)?.cwd)
+
+  // Back on Book while Desk is online: its uncommitted file comes along.
+  const back = await turn(a.hardware, 'continue on the laptop')
+  expect(back.state).toBe('done')
+  expect(fetched()).toBe(1)
+  expect(readFileSync(join(ran.at(-1)!.cwd, 'Desk.txt'), 'utf8')).toBe('Desk was here\n')
+  expect(notes(back).filter((note) => note.includes('offline'))).toEqual([])
+
+  // Desk leaves more uncommitted work and goes away. Book says so once, naming the device.
+  await turn(b.hardware, 'scratch on the desk again')
+  await b.mesh.close()
+  await until(() => !a.mesh.devices.some((d) => d.id === b.hardware.id && d.online), 'the desk going offline')
+  const alone = await turn(a.hardware, 'carry on without it')
+  expect(notes(alone)).toContain(
+    'Desk (north) is offline, so the uncommitted changes from its last turn were not carried over.'
+  )
+  const after = await turn(a.hardware, 'and again')
+  expect(notes(after).filter((note) => note.includes('offline'))).toEqual([])
+  expect(a.errors).toEqual([])
+}, 30_000)
+
+test('a turn that never got a checkout does not make the next one warn again', async () => {
+  const { root, url } = hub()
+  const { left, right } = clones(root)
+  const idle = async (req: HarnessRequest) => {
+    const scratch = /scratch[^\n]*$/.test(req.prompt)
+    if (scratch) writeFileSync(join(req.cwd, 'scratch.txt'), 'unsaved\n')
+    req.emit({ kind: 'text', text: 'ok' })
+    if (scratch) throw Error('Stopped halfway.')
+  }
+  const a = await session(root, url, 'Book', idle)
+  const b = await session(root, url, 'Desk', idle)
+  a.room.setPath(left, '')
+  b.room.setPath(right, '')
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  await until(() => a.mesh.devices.length === 2, 'both devices')
+  const turn = async (device: Hardware, prompt: string) => {
+    const mid = await a.agents.submit(a.room, a.room.thread!, {
+      prompt,
+      images: [],
+      provider: 'codex',
+      model: 'default',
+      device: device.id,
+    })
+    await until(() => a.room.messages.get(mid)?.state !== 'running', prompt)
+    return a.room.messages.get(mid)!
+  }
+  const warned = (message: { parts: { kind: string; text: string }[] }) =>
+    message.parts.filter((part) => part.kind === 'status' && part.text.includes('offline')).length
+  const dirty = await turn(b.hardware, 'scratch on the desk')
+  await b.mesh.close()
+  await until(() => !a.mesh.devices.some((d) => d.id === b.hardware.id && d.online), 'the desk going offline')
+  // A conversation from before turns recorded what they left behind.
+  delete a.room.messages.get(dirty.id)!.tree
+  // Book's folder is unreachable, so its turn fails before it has a checkout:
+  // Desk still holds the newest state, and the transcript said so already.
+  a.room.setPath(join(root, 'unplugged'), '')
+  const failed = await turn(a.hardware, 'try here')
+  expect(failed.state).toBe('failed')
+  expect(failed.checkoutDevice).toBe(b.hardware.id)
+  a.room.setPath(left, '')
+  const retried = await turn(a.hardware, 'try again')
+  expect(retried.state).toBe('done')
+  expect([warned(failed), warned(retried)]).toEqual([1, 0])
+}, 30_000)
+
+test('a turn records the level it was asked to think at and the device it was sent from', async () => {
+  const { root, url } = hub()
+  const { left, right } = clones(root)
+  const seen: Array<{ on: string; effort: unknown }> = []
+  const a = await session(root, url, 'Laptop', async (req) => {
+    seen.push({ on: 'Laptop', effort: req.effort })
+    req.emit({ kind: 'text', text: 'ok' })
+  })
+  const b = await session(root, url, 'Studio', async (req) => {
+    seen.push({ on: 'Studio', effort: req.effort })
+    req.emit({ kind: 'text', text: 'ok' })
+  })
+  a.room.setPath(left, '')
+  b.room.setPath(right, '')
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  await until(() => a.mesh.devices.length === 2, 'target machine')
+  const turn = async (device: Hardware, effort?: Effort) => {
+    const mid = await a.agents.submit(a.room, a.room.thread!, {
+      prompt: 'Think about it.',
+      images: [],
+      provider: 'codex',
+      model: 'default',
+      effort,
+      device: device.id,
+    })
+    await until(() => a.room.messages.get(mid)?.state !== 'running', 'reply')
+    const reply = a.room.messages.get(mid)!
+    return [a.room.messages.get(reply.parent)!, reply]
+  }
+  const here = { sender: a.hardware.id, senderName: 'Laptop' }
+  const [asked, answered] = await turn(a.hardware, 'high')
+  expect(asked).toMatchObject({ role: 'user', effort: 'high', device: a.hardware.id, deviceName: 'Laptop', ...here })
+  expect(answered).toMatchObject({ role: 'assistant', effort: 'high', device: a.hardware.id, ...here })
+  // Sent from the laptop, run on the studio: each message says both.
+  const [relayed, remote] = await turn(b.hardware, 'xhigh')
+  expect(relayed).toMatchObject({ effort: 'xhigh', device: b.hardware.id, deviceName: 'Studio', ...here })
+  expect(remote).toMatchObject({ effort: 'xhigh', device: b.hardware.id, deviceName: 'Studio', ...here })
+  const [plain] = await turn(b.hardware)
+  expect(plain.effort).toBe('')
+  expect(seen).toEqual([
+    { on: 'Laptop', effort: 'high' },
+    { on: 'Studio', effort: 'xhigh' },
+    { on: 'Studio', effort: '' },
+  ])
+  // Only a level from the list is a level.
+  await expect(
+    a.agents.submit(a.room, a.room.thread!, {
+      prompt: 'Think harder.',
+      images: [],
+      provider: 'codex',
+      model: 'default',
+      effort: 'ultra' as Effort,
+      device: a.hardware.id,
+    })
+  ).rejects.toThrow()
+  expect(seen).toHaveLength(3)
+  expect([...a.errors, ...b.errors]).toEqual([])
+}, 20_000)
 
 test('a discarded conversation leaves the lists on every device and can never be continued', async () => {
   const { root, url } = hub()

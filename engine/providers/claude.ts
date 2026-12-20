@@ -8,7 +8,7 @@ export function claudeModels(listed: unknown): ModelRow[] {
   const rows = new Map<string, ModelRow>()
   for (const model of Array.isArray(listed) ? (listed as Frame[]) : []) {
     const id = model?.value === 'default' ? 'default' : model?.resolvedModel || model?.value
-    const row = modelRow(id, model.displayName, model.description)
+    const row = modelRow(id, model.displayName, model.description, model.supportsEffort && model.supportedEffortLevels)
     if (row && !rows.has(row.id)) rows.set(row.id, row)
   }
   return [...rows.values()]

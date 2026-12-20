@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { HarnessId, HarnessRequest, ModelRow, Provider } from '../types.ts'
 import type { DirectRequest } from '../agent/contracts.ts'
-import { listModels } from '../agent/models.ts'
+import { listModels, modelEfforts } from '../agent/models.ts'
 import { runAgent } from '../agent/run.ts'
 import { acp } from './acp.ts'
 import { claude } from './claude.ts'
@@ -20,6 +20,7 @@ async function invoke(provider: HarnessId, cmd: string[], req?: HarnessRequest) 
   const temp = !req ? await mkdtemp(join(tmpdir(), 'torque-agent-')) : undefined
   const cwd = req?.cwd ?? temp!
   const model = req?.model && req.model !== 'default' ? [`--model=${req.model}`] : []
+  const effort = req?.effort ? ['--effort', req.effort] : []
   // The chosen profile applies to turns and to discovery alike.
   const env = harnessEnv(provider)
   try {
@@ -46,6 +47,7 @@ async function invoke(provider: HarnessId, cmd: string[], req?: HarnessRequest) 
             '--permission-prompt-tool',
             'stdio',
             ...model,
+            ...effort,
           ],
           cwd,
           claude(req, (name) => sawAccount('claude', name)),
@@ -66,12 +68,14 @@ export async function models(provider: Provider, env: Record<string, string> = {
   // pass an explicit selector, with the native failure surfaced on run.
   const listed =
     provider === 'omp'
-      ? (await listModels(env)).map((id) => ({ id, name: id, detail: '' }))
+      ? (await listModels(env)).map((id) => ({ id, name: id, detail: '', efforts: modelEfforts(id), effort: '' }))
       : cmd
         ? await invoke(provider, cmd).catch(() => [])
         : []
   // `default` is always offered, first, under the name the harness gave it.
-  const rows = new Map<string, ModelRow>([['default', { id: 'default', name: 'Default', detail: '' }]])
+  const rows = new Map<string, ModelRow>([
+    ['default', { id: 'default', name: 'Default', detail: '', efforts: [], effort: '' }],
+  ])
   for (const row of listed) if (row.id === 'default' ? provider !== 'omp' : !rows.has(row.id)) rows.set(row.id, row)
   return [...rows.values()]
 }

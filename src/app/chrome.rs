@@ -13,6 +13,16 @@ const SORTS: [(&str, &str, &str); 4] = [
 /// Conversations listed under a project before "Show more".
 const RECENT: usize = 5;
 
+/// What a drawer slides on: opaque enough that the conversation it covers
+/// does not show through the panel's glass, and solid to the pointer.
+fn drawer() -> Div {
+    div()
+        .absolute()
+        .occlude()
+        .rounded(px(28.))
+        .bg(rgba(0x0c0e14f5))
+        .shadow(vec![shade(-18., 30., 80., -18., 0x000000cc, false)])
+}
 /// A menu that drops in from its anchor and fades out the same way.
 fn floating(menu: Div, progress: f32, top: f32) -> Div {
     menu.absolute()
@@ -386,10 +396,7 @@ impl Torque {
         let lead = if let Some(agent) = running {
             pulse(
                 SharedString::from(format!("live-{tid}")),
-                row().child(
-                    glyph(provider_icon(&agent.provider), 14.)
-                        .text_color(rgb(provider_tone(&agent.provider))),
-                ),
+                row().child(provider_glyph(&agent.provider, 14.)),
             )
             .into_any_element()
         } else {
@@ -489,9 +496,7 @@ impl Torque {
         for provider in &live {
             indicators = indicators.child(pulse(
                 SharedString::from(format!("live-{id}-{provider}")),
-                row().child(
-                    glyph(provider_icon(provider), 13.).text_color(rgb(provider_tone(provider))),
-                ),
+                row().child(provider_glyph(provider, 13.)),
             ));
         }
         let open = id.clone();
@@ -993,6 +998,7 @@ impl Torque {
             });
         let sorting = reveal("menu-sort", self.popup == Popup::Sort, 200, w, cx);
         let adding = reveal("menu-add", self.popup == Popup::Add, 220, w, cx);
+        let switching = reveal("menu-accounts", self.popup == Popup::Accounts, 200, w, cx);
         col()
             .w(px(RAIL))
             .flex_shrink_0()
@@ -1052,9 +1058,15 @@ impl Torque {
             .child(
                 col().px(px(8.)).pb(px(8.)).gap(px(6.)).child(rule()).child(
                     row()
+                        .id("account-zone")
                         .gap(px(4.))
+                        // Resting the pointer here is enough to see the accounts.
+                        .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                            this.over_account.0 = *over;
+                            this.hover_accounts(cx)
+                        }))
                         .child(
-                            control("account", "Account and devices")
+                            control("account", "Accounts")
                                 .flex_1()
                                 .min_w_0()
                                 .h(px(48.))
@@ -1098,9 +1110,9 @@ impl Torque {
                                                 ),
                                         ),
                                 )
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.account.tab = 1;
-                                    this.open_panel(Panel::Settings, w, cx)
+                                .when(self.popup == Popup::Accounts, picked)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_popup(Popup::Accounts, cx)
                                 })),
                         )
                         .child(icon_button("settings", "Settings", "settings").on_click(
@@ -1113,6 +1125,154 @@ impl Torque {
             )
             .when(sorting > 0.001, |el| el.child(self.sort_menu(sorting, cx)))
             .when(adding > 0.001, |el| el.child(self.add_menu(adding, cx)))
+            .when(switching > 0.001, |el| {
+                el.child(self.account_menu(switching, cx))
+            })
+    }
+    /// Opens the account menu when the pointer rests on the account row, and
+    /// puts it away shortly after the pointer has left both the row and the menu.
+    fn hover_accounts(&mut self, cx: &mut Context<Self>) {
+        if self.popup != Popup::Accounts {
+            // A menu that was closed by a click never reported the pointer leaving.
+            self.over_account.1 = false
+        }
+        let (row, menu) = self.over_account;
+        if row && self.popup == Popup::None {
+            self.set_popup(Popup::Accounts, cx)
+        } else if !row && !menu && self.popup == Popup::Accounts {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(260))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.over_account == (false, false) && this.popup == Popup::Accounts {
+                        this.set_popup(Popup::None, cx)
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+    /// The accounts signed in on this device: switch, add another, sign out.
+    fn account_menu(&self, progress: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut menu = glass()
+            .id("account-menu")
+            .absolute()
+            .occlude()
+            .left(px(8.))
+            .right(px(8.))
+            .bottom(px(70. - (1. - progress) * 8.))
+            .opacity(progress)
+            .p(px(6.))
+            .gap(px(2.))
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                this.over_account.1 = *over;
+                this.hover_accounts(cx)
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.popup == Popup::Accounts && !this.over_account.0 {
+                    this.set_popup(Popup::None, cx)
+                }
+            }))
+            .child(eyebrow("Accounts").px(px(9.)).py(px(6.)));
+        if self.workspace.accounts.is_empty() {
+            menu = menu.child(
+                row()
+                    .h(px(44.))
+                    .px(px(8.))
+                    .gap(px(10.))
+                    .child(tile(30., MUTED).child(glyph("monitor", 15.)))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(label("Local workspace").text_color(rgb(FG)))
+                            .child(dim("Not signed in to GitHub").text_size(px(11.))),
+                    ),
+            );
+        }
+        for account in &self.workspace.accounts {
+            let (id, leave) = (account.id.clone(), account.id.clone());
+            let (active, name) = (account.active, account.login.clone());
+            let group = SharedString::from(format!("account-row-{}", account.id));
+            menu = menu.child(
+                control(format!("switch-{}", account.id), account.login.clone())
+                    .group(group.clone())
+                    .relative()
+                    .w_full()
+                    .h(px(44.))
+                    .px(px(8.))
+                    .gap(px(10.))
+                    .rounded(px(13.))
+                    .when(active, picked)
+                    .child(
+                        tile(30., if active { ACCENT } else { MUTED }).child(glyph("github", 15.)),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                label(account.login.clone())
+                                    .truncate()
+                                    .text_color(rgb(FG))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                dim(if active {
+                                    "Signed in · active"
+                                } else {
+                                    "Signed in · click to switch"
+                                })
+                                .text_size(px(11.)),
+                            ),
+                    )
+                    .when(active, |el| {
+                        el.child(glyph("check", 14.).text_color(rgb(ACCENT)))
+                    })
+                    .child(
+                        hover_actions(group).right(px(if active { 30. } else { 6. })).child(
+                            icon_button(format!("leave-{}", account.id), "Sign out", "log-out")
+                                .size(px(28.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_popup(Popup::None, cx);
+                                    this.prompt(
+                                        format!("Sign out of {name}?"),
+                                        "This device forgets that account. Your local checkouts and encrypted history stay on disk.",
+                                        "Sign out",
+                                        json!({"op": "removeAccount", "id": leave}),
+                                        cx,
+                                    )
+                                })),
+                        ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_popup(Popup::None, cx);
+                        if !active {
+                            this.issue(json!({"op": "switchAccount", "id": id}), cx)
+                        }
+                    })),
+            );
+        }
+        menu.child(rule().my(px(4.)))
+            .child(
+                option("add-account", "Add account", "plus", false).on_click(cx.listener(
+                    |this, _, w, cx| {
+                        this.account.tab = 0;
+                        this.account.joining = this.workspace.identity.is_some();
+                        this.open_panel(Panel::Settings, w, cx)
+                    },
+                )),
+            )
+            .child(
+                option("manage-account", "Account and devices", "settings-2", false).on_click(
+                    cx.listener(|this, _, w, cx| {
+                        this.account.tab = 1;
+                        this.open_panel(Panel::Settings, w, cx)
+                    }),
+                ),
+            )
     }
     /// The sidebar folded down to its essentials: one tile per project, and
     /// the same add, settings and account controls underneath.
@@ -1179,8 +1339,7 @@ impl Torque {
             .items_center()
             .gap(px(4.))
             .pb(px(10.))
-            // Below the traffic lights, which span this whole card on macOS.
-            .pt(px(if cfg!(target_os = "macos") { 52. } else { 12. }))
+            .pt(px(12.))
             .child(
                 icon_button("show-rail", "Expand sidebar", "panel-left-open").on_click(
                     cx.listener(|this, _, _, cx| this.update_prefs(|prefs| prefs.slim = false, cx)),
@@ -1377,10 +1536,7 @@ impl Torque {
                     .child(match live {
                         Some(provider) => pulse(
                             SharedString::from(format!("switch-live-{index}")),
-                            row().child(
-                                glyph(provider_icon(provider), 14.)
-                                    .text_color(rgb(provider_tone(provider))),
-                            ),
+                            row().child(provider_glyph(provider, 14.)),
                         )
                         .into_any_element(),
                         None => glyph(icon, 14.)
@@ -1909,6 +2065,16 @@ impl Torque {
         self.set_popup(Popup::None, cx);
         self.update_prefs(|prefs| prefs.slim = !prefs.slim, cx)
     }
+    /// Whether a press landed on the conversation rather than on the header,
+    /// the sidebar or something floating: only that puts a drawer away. The
+    /// header's buttons open and close drawers themselves.
+    fn outside(&self, ev: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
+        ev.position.x.as_f32() > self.edge
+            && ev.position.y.as_f32() > TOP + GAP
+            && self.popup == Popup::None
+            && self.zoom.is_none()
+            && self.dialog(cx).is_none()
+    }
     fn escape(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.zoom.take().is_some() || self.confirm.take().is_some() {
             cx.notify();
@@ -1925,6 +2091,8 @@ impl Torque {
         }
         if self.panel != Panel::Closed {
             self.open_panel(Panel::Closed, w, cx)
+        } else if self.dock && !self.prefs().dock_pinned {
+            self.toggle_dock(w, cx)
         } else {
             self.notice = None;
             cx.notify()
@@ -1948,9 +2116,13 @@ impl Render for Torque {
         }
         let viewport = w.viewport_size();
         let width = viewport.width.as_f32();
-        // With an inspector open on a small window the sidebar folds to its rail.
-        let full = !self.prefs().slim && (self.panel == Panel::Closed || width > 1180.);
+        // A panel is a drawer over the conversation until it is pinned; then
+        // it takes room beside it, and so does a pinned terminal under it.
+        let (pinned, dock_pinned) = (self.prefs().pinned, self.prefs().dock_pinned);
+        // With a pinned panel open on a small window the sidebar folds to its rail.
+        let full = !self.prefs().slim && (self.panel == Panel::Closed || !pinned || width > 1180.);
         let side = if full { RAIL } else { SLIM };
+        self.edge = side + 2. * GAP;
         let total = width - side - 3. * GAP;
         if self.panel != Panel::Closed {
             self.panel_width = if self.panel.wide() || self.reading() {
@@ -1960,7 +2132,12 @@ impl Render for Torque {
             };
         }
         let open = self.panel != Panel::Closed;
-        let content = total - if open { self.panel_width + GAP } else { 0. };
+        let beside = if open && pinned {
+            self.panel_width + GAP
+        } else {
+            0.
+        };
+        let content = total - beside;
         if self.dock_height == 0. {
             self.dock_height = match self.prefs().terminal_height {
                 saved if saved >= 120. => saved,
@@ -1992,8 +2169,8 @@ impl Render for Torque {
             w,
             cx,
         );
-        let sliding = (side_track - side).abs() > 0.5
-            || (panel_track - if open { self.panel_width + GAP } else { 0. }).abs() > 0.5;
+        let sliding =
+            (side_track - side).abs() > 0.5 || pinned && (panel_track - beside).abs() > 0.5;
         let banner = self
             .release
             .as_ref()
@@ -2027,7 +2204,7 @@ impl Render for Torque {
             if !self.readonly() {
                 center = center.child(self.composer_view(content, w, cx));
             }
-            if dock_track > 0.5 {
+            if dock_track > 0.5 && dock_pinned {
                 center = center.child(
                     col()
                         .w_full()
@@ -2042,6 +2219,23 @@ impl Render for Torque {
                                 .flex_shrink_0()
                                 .child(self.terminal_dock(content, dock_height, w, cx)),
                         ),
+                );
+            } else if dock_track > 0.5 {
+                // A drawer: it rises over the conversation and the message
+                // box instead of squeezing them.
+                center = center.child(
+                    drawer()
+                        .left_0()
+                        .right_0()
+                        .h(px(dock_height))
+                        .bottom(px(dock_track - dock_height - GAP))
+                        .opacity((dock_track / dock_height).clamp(0., 1.))
+                        .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, w, cx| {
+                            if this.dock && this.outside(ev, cx) {
+                                this.toggle_dock(w, cx)
+                            }
+                        }))
+                        .child(self.terminal_dock(content, dock_height, w, cx)),
                 );
             }
         } else {
@@ -2068,10 +2262,9 @@ impl Render for Torque {
         // two layouts cross-fade inside it at their own fixed widths.
         let spread = ((side_track - SLIM) / (RAIL - SLIM)).clamp(0., 1.);
         let mut side_card = pane()
-            .w(px(side_track))
-            .mr(px(GAP))
-            .flex_shrink_0()
-            .h_full()
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .relative()
             .rounded(px(28.))
             .overflow_hidden();
@@ -2097,11 +2290,26 @@ impl Render for Torque {
                     .child(self.slim_rail(cx)),
             );
         }
+        // Folded, the card starts under the window buttons: three of them do
+        // not fit inside a card this narrow without crowding it.
+        let clear = if cfg!(target_os = "macos") {
+            (1. - spread) * (TOP + GAP)
+        } else {
+            0.
+        };
         let mut body = row()
             .size_full()
             .items_stretch()
             .p(px(GAP))
-            .child(side_card)
+            .child(
+                col()
+                    .w(px(side_track))
+                    .mr(px(GAP))
+                    .flex_shrink_0()
+                    .h_full()
+                    .pt(px(clear))
+                    .child(side_card),
+            )
             .child(if sliding {
                 div()
                     .flex_1()
@@ -2112,7 +2320,23 @@ impl Render for Torque {
             } else {
                 center
             });
-        if panel_track > 0.5 {
+        let mut slideover = None;
+        if panel_track > 0.5 && !pinned {
+            slideover = Some(
+                drawer()
+                    .top(px(TOP + 2. * GAP))
+                    .bottom(px(GAP))
+                    .w(px(self.panel_width))
+                    .right(px(panel_track - self.panel_width))
+                    .opacity((panel_track / self.panel_width.max(1.)).clamp(0., 1.))
+                    .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, w, cx| {
+                        if this.panel != Panel::Closed && this.outside(ev, cx) {
+                            this.open_panel(Panel::Closed, w, cx)
+                        }
+                    }))
+                    .child(self.inspector(self.panel_width, w, cx)),
+            );
+        } else if panel_track > 0.5 {
             body = body.child(
                 row()
                     .w(px(panel_track))
@@ -2211,6 +2435,7 @@ impl Render for Torque {
             .child(haze(0.66, 0.98, ACCENT, 0x24))
             .child(haze(0.04, 0.94, 0xb400ff, 0x42))
             .child(body)
+            .children(slideover)
             .children(self.overlay(w, cx))
             .children(self.caret_layer(w, cx))
     }

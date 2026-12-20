@@ -44,11 +44,22 @@ export type Message = {
   author: string
   userId: number
   at: number
+  // The device that runs the turn and its name at that time. Both messages
+  // of a turn carry it.
   device: string
   deviceName: string
+  // The device the prompt was sent from, named as it was then. Absent on
+  // messages written before this was recorded.
+  sender?: string
+  senderName?: string
   checkoutDevice?: string
   provider: Provider
   model: string
+  // The reasoning level asked for, '' for the harness's own default.
+  effort?: string
+  // The executing device's checkout when its turn ended: the commit it was on
+  // and whether anything was left uncommitted.
+  tree?: { head: string; dirty: boolean }
   state: 'running' | 'done' | 'failed' | 'cancelled'
   parts: Activity[]
 }
@@ -91,6 +102,9 @@ export const short = z.string().max(256)
 export const identifier = z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/)
 const parent = z.union([identifier, z.literal('')])
 export const provider = z.enum(['codex', 'claude', 'agy', 'omp'])
+// Every reasoning level a model picker can offer, lowest first.
+export const efforts = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export const effort = z.union([z.enum(efforts), z.literal('')])
 export function requiresExecution(kind: string) {
   return ['run', 'snapshot', 'delegate', 'interact', 'steer', 'models', 'script'].includes(kind)
 }
@@ -118,6 +132,8 @@ const activity = z.object({
   title: z.string().max(4096).optional(),
   image: picture.optional(),
   id: short.optional(),
+  sender: identifier.optional(),
+  senderName: short.optional(),
 })
 const cursor = z.int().nonnegative()
 const project = identifier
@@ -169,6 +185,9 @@ export const operation = z.discriminatedUnion('op', [
     provider,
     model: short,
     device: identifier,
+    effort: effort.optional(),
+    // What the sending device calls itself: the hub knows no other name for it.
+    senderName: z.string().trim().max(80).optional(),
   }),
   z.object({
     op: z.literal('output'),
@@ -177,6 +196,7 @@ export const operation = z.discriminatedUnion('op', [
     parts: z.array(activity).max(4096),
     state: z.enum(['running', 'done', 'failed', 'cancelled']),
     acquired: z.boolean(),
+    tree: z.object({ head: z.string().max(64), dirty: z.boolean() }).optional(),
   }),
   z.object({ op: z.literal('abort'), project, id: identifier, reason: short }),
   z.object({

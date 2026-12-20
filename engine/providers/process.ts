@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import type { HarnessId, HarnessRequest, ModelRow } from '../types.ts'
 import { publicSetting } from '../agent/roles.ts'
+import { efforts } from '../protocol.ts'
 
 // Only the native CLI wire formats cross this boundary. Never evaluate output or
 // interpret an agent's text as a protocol message.
@@ -16,9 +17,32 @@ export type Protocol = {
 }
 // CLI output is another program's data: keep only bounded strings.
 export const bounded = (value: unknown, limit = 200) => (typeof value === 'string' ? value.trim().slice(0, limit) : '')
-export function modelRow(id: unknown, name?: unknown, detail?: unknown): ModelRow | undefined {
+// Antigravity calls its fifth level Extra.
+const effortNames: Record<string, string> = { extra: 'xhigh' }
+/** A CLI's word for a reasoning level as one of ours, '' when it is none. */
+export function effortLevel(value: unknown) {
+  const word = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  const level = effortNames[word] ?? word
+  return (efforts as readonly string[]).includes(level) ? level : ''
+}
+export function modelRow(
+  id: unknown,
+  name?: unknown,
+  detail?: unknown,
+  levels?: unknown,
+  standard?: unknown
+): ModelRow | undefined {
   if (typeof id !== 'string' || !id || id.length > 640) return
-  return { id, name: bounded(name) || id, detail: bounded(detail, 400) }
+  const offered = new Set(Array.isArray(levels) ? levels.map(effortLevel) : [])
+  const listed = efforts.filter((level) => offered.has(level))
+  const effort = effortLevel(standard)
+  return {
+    id,
+    name: bounded(name) || id,
+    detail: bounded(detail, 400),
+    efforts: listed,
+    effort: offered.has(effort) ? effort : '',
+  }
 }
 
 const windows = process.platform === 'win32'

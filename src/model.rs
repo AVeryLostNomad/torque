@@ -97,10 +97,15 @@ pub struct Workspace {
     pub harnesses: Vec<Harness>,
     pub providers: Vec<Integration>,
     pub roles: Vec<RoleModel>,
+    /// Every GitHub account signed in on this device.
+    pub accounts: Vec<AccountRow>,
     /// `auto`: a small model clears routine commands; `ask`: every one waits for a person.
     pub approvals: String,
     /// The model auto mode asks; empty when none is available.
     pub guard_model: String,
+    /// Every spelling of the open conversation's working root, longest first.
+    /// Logs show `%ROOT%` in place of any of them.
+    pub roots: Vec<String>,
 }
 /// A native agent CLI on this device, with the binary and profile Torque uses for it.
 #[derive(Deserialize, Default, Clone)]
@@ -158,6 +163,10 @@ pub struct ModelRow {
     pub id: String,
     pub name: String,
     pub detail: String,
+    /// Effort levels the model accepts, lowest first; empty when it has none.
+    pub efforts: Vec<String>,
+    /// The level used when none is asked for.
+    pub effort: String,
 }
 /// A newer release, from the moment it is found until it is installed.
 #[derive(Deserialize, Default, Clone)]
@@ -186,6 +195,13 @@ pub struct Device {
 #[derive(Deserialize, Clone)]
 pub struct Identity {
     pub login: String,
+}
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct AccountRow {
+    pub id: String,
+    pub login: String,
+    pub active: bool,
 }
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
@@ -255,10 +271,16 @@ pub struct Message {
     pub author: String,
     pub at: i64,
     pub device_name: String,
+    /// The device the prompt was typed on; empty on messages older than this field.
+    #[serde(default)]
+    pub sender_name: String,
     pub provider: String,
     pub model: String,
     pub state: String,
     pub parts: Vec<Part>,
+    /// The effort level the turn asked for; empty when it used the model's default.
+    #[serde(default)]
+    pub effort: String,
 }
 #[derive(Deserialize)]
 pub struct Part {
@@ -430,6 +452,8 @@ pub enum Event {
     Notice {
         message: String,
     },
+    /// The engine has just started. A second one means it was restarted under us.
+    Boot,
     Complete {
         ticket: u64,
         op: String,

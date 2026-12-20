@@ -336,6 +336,22 @@ impl Torque {
                     .on_click(cx.listener(move |this, _, w, cx| this.reload(panel, w, cx))),
             );
         }
+        let pinned = self.prefs().pinned;
+        bar = bar.child(
+            icon_button(
+                "pin-panel",
+                if pinned {
+                    "Unpin: panels slide over the conversation"
+                } else {
+                    "Pin: keep panels open beside the conversation"
+                },
+                if pinned { "pin-off" } else { "pin" },
+            )
+            .when(pinned, |el| picked(el).text_color(rgb(ACCENT)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.update_prefs(|prefs| prefs.pinned = !prefs.pinned, cx)
+            })),
+        );
         bar = bar.child(
             icon_button("close-panel", "Close panel · Esc", "x")
                 .on_click(cx.listener(|this, _, w, cx| this.open_panel(Panel::Closed, w, cx))),

@@ -123,11 +123,22 @@ export function codex(req?: HarnessRequest): Protocol {
         if (id !== 2) return
         for (const item of result.data) {
           if (item.hidden) continue
-          const row = modelRow(item.model || item.id, item.displayName, item.description)
+          // Codex also lists modes of working (`ultra`, `persistent`) as efforts:
+          // only reasoning levels are offered.
+          const levels = Array.isArray(item.supportedReasoningEfforts)
+            ? item.supportedReasoningEfforts.map((level: Frame) => level?.reasoningEffort)
+            : []
+          const row = modelRow(
+            item.model || item.id,
+            item.displayName,
+            item.description,
+            levels,
+            item.defaultReasoningEffort
+          )
           if (!row) continue
           models.push(row)
           // `default` runs whichever model the account's plan marks as such.
-          if (item.isDefault) models.unshift({ id: 'default', name: 'Default', detail: row.name })
+          if (item.isDefault) models.unshift({ ...row, id: 'default', name: 'Default', detail: row.name })
         }
         if (!result.nextCursor) return models
         send({ id: 2, method: 'model/list', params: { cursor: result.nextCursor } })
@@ -139,7 +150,7 @@ export function codex(req?: HarnessRequest): Protocol {
           { type: 'text', text: req.prompt, text_elements: [] },
           ...req.images.map((image) => ({ type: 'image', url: `data:${image.mime};base64,${image.base64}` })),
         ]
-        send({ id: 3, method: 'turn/start', params: { threadId, input } })
+        send({ id: 3, method: 'turn/start', params: { threadId, input, effort: req.effort || undefined } })
         return
       }
       if (id === 3) turnId = result.turn.id

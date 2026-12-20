@@ -1,6 +1,14 @@
 import type { HarnessRequest } from '../types.ts'
 import { Activities, approve } from './activity.ts'
-import { modelRow, type Frame, type Protocol } from './process.ts'
+import { effortLevel, modelRow, type Frame, type Protocol } from './process.ts'
+
+// A session option, by its ACP category or the ID agents give it.
+const option = (options: Frame[] | undefined, kind: string) =>
+  options?.find((item) => item.category === kind || item.id === kind)
+const choices = (select: Frame | undefined): Frame[] =>
+  select?.options?.flatMap((group: Frame) => group.options || [group]) ?? []
+// A thinking level is named by its value, or only by its label.
+const levelOf = (choice: Frame) => effortLevel(choice.value) || effortLevel(choice.name)
 
 // Antigravity ACP v1 accepts stdio servers without changing the user's config.
 export function acp(cwd: string, req?: HarnessRequest): Protocol {
@@ -8,6 +16,9 @@ export function acp(cwd: string, req?: HarnessRequest): Protocol {
   const tools = new Map<string, Frame>()
   let sessionId: string | undefined
   let canClose = false
+  // What is still to be chosen before the prompt, and the options to choose from.
+  let options: Frame[] | undefined
+  const choosing = { model: !!req?.model && req.model !== 'default', effort: !!req?.effort }
   const jsonrpc = '2.0'
   return {
     start(send) {
@@ -77,31 +88,48 @@ export function acp(cwd: string, req?: HarnessRequest): Protocol {
       }
       if (id === 2) {
         sessionId = result.sessionId
-        const model = result.configOptions?.find(
-          (option: Frame) => option.category === 'model' || option.id === 'model'
-        )
+        options = result.configOptions
         if (!req) {
           if (canClose) send({ jsonrpc, id: 5, method: 'session/close', params: { sessionId } })
-          const listed: Frame[] = model
-            ? model.options.flatMap((group: Frame) => group.options || [group])
-            : result.models?.availableModels || []
-          return listed.flatMap((m) => modelRow(m.value ?? m.modelId, m.name, m.description) ?? [])
+          const model = option(options, 'model')
+          const listed: Frame[] = model ? choices(model) : result.models?.availableModels || []
+          // The thinking levels belong to the session's current model: every
+          // row shows them, and a turn checks again once its model is set.
+          const thinking = option(options, 'thought_level')
+          const levels = choices(thinking).map(levelOf)
+          const standard = choices(thinking).find((choice) => choice.value === thinking?.currentValue)
+          return listed.flatMap(
+            (m) => modelRow(m.value ?? m.modelId, m.name, m.description, levels, standard && levelOf(standard)) ?? []
+          )
         }
-        if (req.model && req.model !== 'default') {
+      }
+      // A changed model can change which thinking levels there are.
+      if (id === 3 && result?.configOptions) options = result.configOptions
+      if (id === 3) choosing.model = false
+      if (id === 6) choosing.effort = false
+      if ((id === 2 || id === 3 || id === 6) && req) {
+        const select = (configId: string, value: unknown) => ({
+          jsonrpc,
+          id: choosing.model ? 3 : 6,
+          method: 'session/set_config_option',
+          params: { sessionId, configId, value },
+        })
+        if (choosing.model) {
+          const model = option(options, 'model')
           send(
             model
-              ? {
-                  jsonrpc,
-                  id: 3,
-                  method: 'session/set_config_option',
-                  params: { sessionId, configId: model.id, value: req.model },
-                }
+              ? select(model.id, req.model)
               : { jsonrpc, id: 3, method: 'session/set_model', params: { sessionId, modelId: req.model } }
           )
           return
         }
-      }
-      if ((id === 2 || id === 3) && req) {
+        if (choosing.effort) {
+          const thinking = option(options, 'thought_level')
+          const level = choices(thinking).find((choice) => levelOf(choice) === req.effort)
+          if (!thinking || !level) throw new Error(`This model does not offer ${req.effort} thinking.`)
+          send(select(thinking.id, level.value))
+          return
+        }
         const text = `${req.system}\n\n${req.prompt}`
         const prompt = [
           { type: 'text', text },

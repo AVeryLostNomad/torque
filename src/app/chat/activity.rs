@@ -1,4 +1,5 @@
 use super::*;
+use syntax::{Code, unroot};
 
 // IDs are local to a call batch. Consume a match immediately so a later batch
 // can reuse an ID, and never guess a pairing for events without IDs.
@@ -101,25 +102,44 @@ fn status(part: &Part) -> Div {
         )
 }
 
-fn summary(input: Option<&Value>, fallback: &str) -> String {
+/// The one line a collapsed tool row says about its input, with the working
+/// root already replaced, and whether that line is a shell command.
+fn summary(name: &str, input: Option<&Value>, fallback: &str, roots: &[String]) -> (String, bool) {
+    let call = details::shell(name, input, fallback);
     let field = input.and_then(|args| {
         [
-            "command", "source", "question", "pattern", "query", "path", "file", "url", "device",
-            "action", "id", "code", "value",
+            "command",
+            "source",
+            "question",
+            "pattern",
+            "query",
+            "path",
+            "file",
+            "file_path",
+            "url",
+            "device",
+            "action",
+            "id",
+            "code",
+            "value",
         ]
         .into_iter()
         .find_map(|k| args.get(k)?.as_str())
     });
-    let line = field
+    let line = call
+        .as_ref()
+        .map(|call| call.command.as_str())
+        .or(field)
         .unwrap_or(fallback)
         .trim_start()
         .lines()
         .next()
         .unwrap_or_default();
     if matches!(line, "{}" | "{" | "[") {
-        String::new()
+        (String::new(), false)
     } else {
-        short(line, 110)
+        // Shortened after the root is, or a long path would use the line up.
+        (short(&unroot(line, roots).text, 110), call.is_some())
     }
 }
 
@@ -256,10 +276,17 @@ impl Torque {
                 _ => ("square-terminal", MUTED, ""),
             }
         };
-        let preview = if let Some(tasks) = &tasks {
-            tasks.summary()
+        let roots = &self.workspace.roots;
+        let (preview, command) = if let Some(tasks) = &tasks {
+            (tasks.summary(), false)
         } else {
-            summary(input.as_ref(), &part.text)
+            summary(name, input.as_ref(), &part.text, roots)
+        };
+        // `%ROOT%` is in the line by now, so no roots are needed to colour it.
+        let line = if command {
+            Code::shell(&preview, &[])
+        } else {
+            Code::plain(&preview, &[])
         };
         let click = key.clone();
         let header = control(key.clone(), format!("{title} {preview} {state}"))
@@ -277,13 +304,17 @@ impl Torque {
                     .max_w(relative(0.5)),
             )
             .child(
-                dim(preview)
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(19.))
+                    .text_color(rgb(MUTED))
                     .truncate()
                     .min_w_0()
                     .flex_1()
                     .when(tasks.is_none(), |el| {
                         el.font_family(MONO).text_size(px(11.))
-                    }),
+                    })
+                    .child(line.styled()),
             )
             .when(!state.is_empty() && state != title, |el| {
                 el.child(dim(state).text_color(rgb(color)).flex_shrink_0())
@@ -321,7 +352,7 @@ impl Torque {
                     msg,
                     index,
                     "Input",
-                    details::request(name, &key, input.as_ref(), &part.text),
+                    details::request(name, &key, input.as_ref(), &part.text, roots),
                     cx,
                 ));
             }
@@ -330,7 +361,7 @@ impl Torque {
                 let body = if let Some(tasks) = tasks {
                     tasks.rows().into_any_element()
                 } else {
-                    details::output(name, &key, text)
+                    details::output(name, &key, text, roots)
                 };
                 card = card.child(self.tool_section(
                     msg,
@@ -342,10 +373,13 @@ impl Torque {
             }
         } else if failed && let Some(p) = output {
             card = card.child(
-                dim(short(&p.text, 165))
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(19.))
                     .px(px(11.))
                     .pb(px(9.))
-                    .text_color(rgb(RED)),
+                    .text_color(rgb(RED))
+                    .child(Code::plain(&short(&unroot(&p.text, roots).text, 165), &[]).styled()),
             );
         }
         card

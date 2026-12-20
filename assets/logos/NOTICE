@@ -1,0 +1,14 @@
+Third-party logos, shown only to identify each company's own product.
+
+Source: @lobehub/icons-static-svg 1.107.0 (MIT licence, (c) LobeHub),
+https://unpkg.com/@lobehub/icons-static-svg@1.107.0/icons/<name>.svg
+The single-colour ("mono") file of each mark was taken. Path data is
+unchanged; the wrapper's width/height/style and <title> were removed and the
+viewBox was shifted so the drawn mark is centred in its 24 x 24 box.
+
+The marks themselves are trademarks of their owners and are not covered by
+the MIT licence of the icon collection: Anthropic (claude), OpenAI (codex,
+openai), Google (antigravity, gemini, vertexai), OpenRouter, Groq, Mistral AI,
+xAI, DeepSeek, Ollama, LM Studio, GitHub, Firecrawl, Amazon (bedrock),
+Microsoft (azure), Cerebras, Fireworks AI, Together AI, Hugging Face, NVIDIA,
+Moonshot AI, MiniMax, Z.ai, Vercel.

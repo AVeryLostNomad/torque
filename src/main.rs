@@ -25,7 +25,9 @@ actions!(
         SearchProjects,
         ToggleRail,
         Preferences,
-        Terminal
+        Terminal,
+        ModelPicker,
+        CycleEffort
     ]
 );
 
@@ -56,6 +58,11 @@ fn main() {
             KeyBinding::new(shortcut!("b"), ToggleRail, None),
             KeyBinding::new(shortcut!(","), Preferences, None),
             KeyBinding::new("ctrl-`", Terminal, None),
+            KeyBinding::new(shortcut!("p"), ModelPicker, None),
+            // Bound after the toolkit's own keys and without a context, so it
+            // wins over a text box's Shift+Tab. The handler passes the key on
+            // when there is no effort to cycle.
+            KeyBinding::new("shift-tab", CycleEffort, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus([

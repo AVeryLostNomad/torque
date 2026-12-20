@@ -9,6 +9,7 @@ mod fuzzy;
 mod inspector;
 mod preview;
 mod settings;
+mod syntax;
 mod terminal;
 
 use crate::{
@@ -94,6 +95,10 @@ enum Popup {
     Chats,
     // Where an Executable Block or the terminal runs. `Torque::menu` names the block.
     Runner,
+    // The signed-in accounts, over the sidebar's account row.
+    Accounts,
+    // The composer's effort slider.
+    Effort,
 }
 impl Popup {
     fn composer(self) -> bool {
@@ -115,6 +120,16 @@ struct Prefs {
     /// Closing the window quits instead of leaving Torque in the tray.
     quit_on_close: bool,
     terminal_height: f32,
+    /// Tool panels stay open beside the conversation instead of sliding over it.
+    pinned: bool,
+    /// The same for the terminal under the conversation.
+    dock_pinned: bool,
+    /// Models a turn was sent with on this device, newest first, as `provider:model`.
+    recent_models: Vec<String>,
+    /// Provider sections folded shut in the model menu, by section key.
+    folded_models: Vec<String>,
+    /// The effort level chosen for a model, by `provider:model`. Absent: its default.
+    efforts: HashMap<String, String>,
 }
 /// A sent turn shown before the engine has stored it.
 struct Outgoing {
@@ -164,6 +179,8 @@ struct Account {
     harness: Option<String>,
     /// The model role being assigned.
     routing: Option<String>,
+    /// The sign-in options are shown to add a second account.
+    joining: bool,
 }
 #[derive(Default)]
 struct Console {
@@ -205,6 +222,14 @@ struct Composer {
     choice: usize,
     submitted: Option<(String, String)>,
     outgoing: Option<Outgoing>,
+    // Where the model, effort and device chips and the composer itself sit in
+    // the window: a press on a chip is not a press outside its menu, and the
+    // effort slider opens over its chip.
+    spots: Rc<Cell<[Bounds<Pixels>; 4]>>,
+    // Counts effort changes: each one replays the chip's pop.
+    effort_changes: u64,
+    // The effort slider's thumb is being dragged.
+    effort_drag: bool,
 }
 pub struct Torque {
     bridge: Option<Bridge>,
@@ -217,9 +242,13 @@ pub struct Torque {
     messages: Vec<Message>,
     ready: bool,
     prefs: Option<Prefs>,
-    // The terminal docked under the conversation.
+    // The terminal under the conversation.
     dock: bool,
     dock_height: f32,
+    // Where the conversation column starts, so a click in it can close a drawer.
+    edge: f32,
+    // The pointer is over the account row, or over the menu it opens.
+    over_account: (bool, bool),
     release: Option<Release>,
     // The release whose banner was dismissed.
     skipped: String,
@@ -327,6 +356,8 @@ impl Torque {
             prefs: None,
             dock: false,
             dock_height: 0.,
+            edge: 0.,
+            over_account: (false, false),
             release: None,
             skipped: String::new(),
             blocks: HashMap::new(),
@@ -474,6 +505,28 @@ impl Torque {
                 self.notify(message, true, cx)
             }
             Event::Notice { message } => self.notify(message, false, cx),
+            Event::Boot => {
+                if self.ready {
+                    // Nothing asked of the old engine will be answered now.
+                    self.pending.clear();
+                    self.approvals.clear();
+                    self.composer.submitted = None;
+                    self.composer.outgoing = None;
+                    for job in &mut self.console.jobs {
+                        job.exit.get_or_insert(130);
+                    }
+                    // Said once the new engine has sent its state, which
+                    // clears whatever notice is showing as it arrives.
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1200))
+                            .await;
+                        let _ =
+                            this.update(cx, |this, cx| this.notify("Engine reloaded.", false, cx));
+                    })
+                    .detach();
+                }
+            }
             Event::Complete { ticket, op } => {
                 self.pending.remove(&ticket);
                 if op == "send" || op == "steer" {
@@ -746,7 +799,6 @@ impl Torque {
                         job.text
                             .drain(..job.text.ceil_char_boundary(job.text.len() - 200_000));
                     }
-                    self.console.scroll.scroll_to_bottom()
                 }
             }
             Event::JobExit { id, code } => {

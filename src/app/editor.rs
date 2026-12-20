@@ -10,11 +10,11 @@ use gpui::{
     App, AvailableSpace, Bounds, BoxShadow, ClipboardItem, ContentMask, Context, Corners,
     CursorStyle, DispatchPhase, Edges, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, Role, ScrollEvent, ShapedLine, SharedString, Size,
-    StatefulInteractiveElement, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign,
-    TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, Role, ScrollEvent, ShapedLine,
+    SharedString, Size, StatefulInteractiveElement, StrikethroughStyle, Style, Styled,
+    Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
     base::{
         TestSupportExt as _,
         actions::{SelectDown, SelectLeft, SelectRight, SelectUp},
@@ -126,6 +126,8 @@ pub struct Document {
 type Intercept = Rc<dyn Fn(&str, &mut Window, &mut App) -> bool>;
 type PasteHook = Rc<dyn Fn(&ClipboardItem, &mut Window, &mut App) -> bool>;
 type AtomClick = Rc<dyn Fn(&Atom, &mut Window, &mut App)>;
+/// Colours for stretches of the whole text, in order and without overlap.
+type Highlighter = Rc<dyn Fn(&str) -> Vec<(Range<usize>, HighlightStyle)>>;
 
 // ---------------------------------------------------------------------------------------------
 // Markdown: what a line is, and how its characters are dressed
@@ -1468,6 +1470,8 @@ impl Line {
 struct LineMeta {
     range: Range<usize>,
     atoms: Range<usize>,
+    /// The highlights that touch the line, as indices into the layout's list.
+    tints: Range<usize>,
     class: LineClass,
     pictures: bool,
     key: u64,
@@ -1486,6 +1490,8 @@ struct Layout {
     dirty: bool,
     /// Kept between passes so a relayout does not allocate it again.
     metas: Vec<LineMeta>,
+    /// What the highlighter made of the text this layout is for.
+    tints: Vec<(Range<usize>, HighlightStyle)>,
 }
 
 /// Where the caret stands for an offset.
@@ -1588,6 +1594,7 @@ pub struct RichEditor {
     intercept: Option<Intercept>,
     paste_hook: Option<PasteHook>,
     atom_click: Option<AtomClick>,
+    highlighter: Option<Highlighter>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -1665,6 +1672,7 @@ impl RichEditor {
             intercept: None,
             paste_hook: None,
             atom_click: None,
+            highlighter: None,
             _subscriptions: subscriptions,
         }
     }
@@ -1704,6 +1712,19 @@ impl RichEditor {
         self.family = family.into();
         self.font_size = f32::from(size);
         self.line_height = f32::from(line_height);
+        self.restyle();
+        self
+    }
+
+    /// Colours plain text (`markdown(false)`) as it is typed. `f` gets the whole text and
+    /// returns the stretches to colour, in order and without overlap; only a stretch's
+    /// `color` and `background_color` are used, so the text keeps its metrics. A line is
+    /// shaped again only when its own text or its own colours change.
+    pub fn highlighter(
+        mut self,
+        f: impl Fn(&str) -> Vec<(Range<usize>, HighlightStyle)> + 'static,
+    ) -> Self {
+        self.highlighter = Some(Rc::new(f));
         self.restyle();
         self
     }
@@ -2200,6 +2221,12 @@ impl RichEditor {
         let mut lines = mem::take(&mut self.layout.lines);
         let mut metas = mem::take(&mut self.layout.metas);
         metas.clear();
+        self.layout.tints = match &self.highlighter {
+            Some(highlight) if !self.markdown => highlight(&self.buffer.text),
+            _ => Vec::new(),
+        };
+        let tints = &self.layout.tints;
+        let mut tint = 0;
         let atoms = &self.buffer.atoms;
         let (mut start, mut atom, mut in_code) = (0, 0, false);
         for line in self.buffer.text.split('\n') {
@@ -2208,6 +2235,15 @@ impl RichEditor {
             while atom < atoms.len() && atoms[atom].range.start < end {
                 atom += 1;
             }
+            // A highlight may run over several lines, so it stays for the next one.
+            while tint < tints.len() && tints[tint].0.end <= start {
+                tint += 1;
+            }
+            let line_tints = tint..tint
+                + tints[tint..]
+                    .iter()
+                    .take_while(|(range, _)| range.start < end)
+                    .count();
             let line_atoms = &atoms[first_atom..atom];
             let pictures = !line.is_empty()
                 && line_atoms.iter().all(is_image)
@@ -2226,9 +2262,17 @@ impl RichEditor {
             };
             let fence = class.block == Block::Fence;
             metas.push(LineMeta {
-                key: self.line_key(line, &class, pictures, line_atoms, start),
+                key: self.line_key(
+                    line,
+                    &class,
+                    pictures,
+                    line_atoms,
+                    &tints[line_tints.clone()],
+                    start,
+                ),
                 range: start..end,
                 atoms: first_atom..atom,
+                tints: line_tints,
                 pictures,
                 opens: fence && !was_in_code,
                 closes: fence && was_in_code,
@@ -2281,10 +2325,16 @@ impl RichEditor {
         class: &LineClass,
         pictures: bool,
         atoms: &[Atom],
+        tints: &[(Range<usize>, HighlightStyle)],
         start: usize,
     ) -> u64 {
         let mut hasher = DefaultHasher::new();
         line.hash(&mut hasher);
+        // Relative to the line, so text typed above it does not reshape it.
+        for (range, style) in tints {
+            (range.start.saturating_sub(start), range.end - start).hash(&mut hasher);
+            style.hash(&mut hasher);
+        }
         class.hash(&mut hasher);
         pictures.hash(&mut hasher);
         self.layout.width.to_bits().hash(&mut hasher);
@@ -2317,7 +2367,8 @@ impl RichEditor {
         let (body, height) = if meta.pictures {
             self.shape_pictures(atoms, meta.range.start, window)
         } else {
-            self.shape_text(line, &meta.class, atoms, meta.range.start, window)
+            let tints = &self.layout.tints[meta.tints.clone()];
+            self.shape_text(line, &meta.class, atoms, tints, meta.range.start, window)
         };
         Line {
             key: meta.key,
@@ -2336,6 +2387,7 @@ impl RichEditor {
         line: &str,
         class: &LineClass,
         atoms: &[Atom],
+        tints: &[(Range<usize>, HighlightStyle)],
         start: usize,
         window: &Window,
     ) -> (Body, f32) {
@@ -2363,6 +2415,8 @@ impl RichEditor {
             mono: code,
             bold: matches!(class.block, Block::Heading(_)),
             color: if class.quote > 0 { QUOTE_TEXT } else { BODY },
+            tints,
+            start,
         };
 
         let mut flags = vec![0u8; line.len()];
@@ -2402,12 +2456,7 @@ impl RichEditor {
         let mut at = 0;
         for atom in atoms {
             let source = atom.range.start - start..(atom.range.end - start).min(line.len());
-            self.push_runs(
-                &line[at..source.start],
-                &flags[at..source.start],
-                &context,
-                &mut runs,
-            );
+            self.push_runs(at..source.start, &flags, &context, &mut runs);
             shaped.push_str(&line[at..source.start]);
             let from = shaped.len();
             // No-break spaces pad the pill and keep the label on one row.
@@ -2430,7 +2479,7 @@ impl RichEditor {
             });
             at = source.end;
         }
-        self.push_runs(&line[at..], &flags[at..], &context, &mut runs);
+        self.push_runs(at..line.len(), &flags, &context, &mut runs);
         shaped.push_str(&line[at..]);
 
         let len = shaped.len();
@@ -2484,17 +2533,44 @@ impl RichEditor {
         (Body::Text(body), height)
     }
 
-    /// Appends one run per stretch of equally dressed bytes.
-    fn push_runs(&self, text: &str, flags: &[u8], context: &RunContext, runs: &mut Vec<TextRun>) {
-        let mut at = 0;
-        while at < text.len() {
+    /// Appends one run per stretch of equally dressed bytes of the line's `range`.
+    fn push_runs(
+        &self,
+        range: Range<usize>,
+        flags: &[u8],
+        context: &RunContext,
+        runs: &mut Vec<TextRun>,
+    ) {
+        let mut tints = context.tints.iter().peekable();
+        let mut at = range.start;
+        while at < range.end {
             let style = flags[at];
-            let len = flags[at..]
-                .iter()
-                .take_while(|flag| **flag == style)
-                .count();
-            runs.push(self.run(len, style, context));
-            at += len;
+            let mut end = at
+                + flags[at..range.end]
+                    .iter()
+                    .take_while(|flag| **flag == style)
+                    .count();
+            // A highlight ends the run where it starts and where it stops.
+            let offset = context.start + at;
+            while tints.next_if(|(tint, _)| tint.end <= offset).is_some() {}
+            let tint = tints.peek().and_then(|(tint, tone)| {
+                let covers = tint.start <= offset;
+                let edge = if covers { tint.end } else { tint.start };
+                end = end.min(edge - context.start);
+                covers.then_some(tone)
+            });
+            let mut run = self.run(end - at, style, context);
+            if let Some(tone) = tint {
+                if let Some(ink) = tone.color {
+                    run.color = ink;
+                    if let Some(line) = &mut run.underline {
+                        line.color = Some(ink);
+                    }
+                }
+                run.background_color = tone.background_color.or(run.background_color);
+            }
+            runs.push(run);
+            at = end;
         }
     }
 
@@ -3238,10 +3314,13 @@ impl RichEditor {
     }
 }
 
-struct RunContext {
+struct RunContext<'a> {
     mono: bool,
     bold: bool,
     color: u32,
+    /// The highlights that touch the line, and where the line starts in the text they index.
+    tints: &'a [(Range<usize>, HighlightStyle)],
+    start: usize,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3518,7 +3597,11 @@ impl Render for RichEditor {
             .on_action(erase!(DeleteToEndOfLine, Motion::RowEnd))
             .on_action(cx.listener(|editor, _: &SelectAll, _, cx| editor.select_all(cx)))
             .on_action(cx.listener(|editor, _: &Copy, _, cx| {
-                editor.copy(cx);
+                // With nothing selected here, the copy is for text selected elsewhere in
+                // the window, such as terminal output above the prompt.
+                if !editor.copy(cx) {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|editor, _: &Cut, _, cx| editor.cut(cx)))
             .on_action(cx.listener(|editor, _: &Undo, _, cx| editor.undo(cx)))

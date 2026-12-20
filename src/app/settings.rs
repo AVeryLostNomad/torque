@@ -1,5 +1,5 @@
 use super::{inspector::panel_scroll, *};
-use gpui::component::tooltip::Tooltip;
+use gpui::component::{Icon, tooltip::Tooltip};
 
 /// The borrowed inputs an integration's fields are typed into, in order.
 const SLOTS: [&str; 6] = ["f0", "f1", "f2", "f3", "f4", "f5"];
@@ -162,7 +162,18 @@ impl Torque {
         panel = panel.child(tabs);
         match self.account.tab {
             0 => {
-                if let Some(user) = &self.workspace.identity {
+                // Signing in again while signed in adds a second account.
+                let op = if self.workspace.identity.is_some() {
+                    "addAccount"
+                } else {
+                    "login"
+                };
+                if let Some(user) = self
+                    .workspace
+                    .identity
+                    .as_ref()
+                    .filter(|_| !self.account.joining)
+                {
                     panel=panel.child(row().gap(px(10.)).child(glyph("github",20.)).child(heading(user.login.clone())).child(space())
                         .child(button("sign-out","Sign out","").on_click(cx.listener(|this,_,_,cx|this.prompt("Sign out of GitHub?","This device will leave the hub. Your local checkouts and encrypted history stay on disk.","Sign out",json!({"op":"logout"}),cx)))))
                         .child(dim(format!("{} accessible projects",self.projects.len())))
@@ -211,17 +222,30 @@ impl Torque {
                         );
                     }
                 } else {
-                    panel=panel.child(section("GitHub")).child(dim("Connect an account to browse repositories, open project boards and pair your computers."))
-                        .child(primary("login-cli",if self.busy("login"){"Signing in…"}else{"Use GitHub CLI"},"github").justify_center().when(!self.busy("login"),|el|el.on_click(cx.listener(|this,_,_,cx|this.issue(json!({"op":"login","method":"gh"}),cx)))))
+                    if self.account.joining {
+                        panel = panel.child(
+                            row()
+                                .gap(px(8.))
+                                .child(heading("Add another account").flex_1())
+                                .child(button("cancel-join", "Cancel", "x").on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.account.joining = false;
+                                        cx.notify()
+                                    },
+                                ))),
+                        );
+                    }
+                    panel=panel.child(section("GitHub")).child(dim(if self.account.joining {"Sign in to a second GitHub account. The one you use now stays signed in; switch between them from the account row in the sidebar."} else {"Connect an account to browse repositories, open project boards and pair your computers."}))
+                        .child(primary("login-cli",if self.busy(op){"Signing in…"}else{"Use GitHub CLI"},"github").justify_center().when(!self.busy(op),|el|el.on_click(cx.listener(move |this,_,_,cx|this.issue(json!({"op":op,"method":"gh"}),cx)))))
                         .child(dim("Uses the active account from gh auth login."));
                     if let Some((code, url)) = &self.account.login_code {
                         panel = panel.child(self.code_panel(code, url, cx));
                     } else {
                         panel=panel.child(rule()).child(heading("Device sign-in")).child(dim("Use a GitHub OAuth app with device flow enabled."))
-                            .child(self.fields.input("client")).child(button("login-device","Continue in browser","external-link").on_click(cx.listener(|this,_,_,cx|this.issue(json!({"op":"login","method":"device","clientId":this.fields.get("client",cx)}),cx))))
+                            .child(self.fields.input("client")).child(button("login-device","Continue in browser","external-link").on_click(cx.listener(move |this,_,_,cx|this.issue(json!({"op":op,"method":"device","clientId":this.fields.get("client",cx)}),cx))))
                             .child(section("Personal access token")).child(dim("Use repo, read:org and project access for all features. Credentials are encrypted on this device."))
-                            .child(self.fields.input("pat")).child(button("login-token","Sign in with token","key-round").on_click(cx.listener(|this,_,w,cx|{
-                                this.issue(json!({"op":"login","method":"token","token":this.fields.get("pat",cx)}),cx);this.fields.set("pat","",w,cx)
+                            .child(self.fields.input("pat")).child(button("login-token","Sign in with token","key-round").on_click(cx.listener(move |this,_,w,cx|{
+                                this.issue(json!({"op":op,"method":"token","token":this.fields.get("pat",cx)}),cx);this.fields.set("pat","",w,cx)
                             })));
                     }
                 }
@@ -441,17 +465,15 @@ fn harness_help(id: &str) -> (&'static str, &'static str) {
         _ => ("agy", "https://antigravity.google/docs/cli/overview"),
     }
 }
-fn integration_icon(id: &str) -> &'static str {
-    match id {
-        "openrouter" => "route",
-        "anthropic" => "asterisk",
-        "openai" => "hexagon",
-        "gemini" | "google" | "vertex" => "sparkles",
-        "ollama" | "lmstudio" => "cpu",
-        "github" => "github",
-        "firecrawl" => "flame",
-        "bedrock" | "azure" => "cloud",
-        _ => "plug",
+/// An integration's own logo, or a plug for one whose logo is not bundled.
+fn integration_glyph(id: &str, size: f32) -> Icon {
+    provider_logo(id, size).unwrap_or_else(|| glyph("plug", size).text_color(rgb(MUTED)))
+}
+/// The same in a tile: lit in the brand's colour, or in `tone` without a logo.
+fn integration_tile(id: &str, size: f32, tone: u32) -> Div {
+    match provider_logo(id, 16.) {
+        Some(logo) => tile(size, provider_tone(id)).child(logo),
+        None => tile(size, tone).child(glyph("plug", 16.)),
     }
 }
 
@@ -481,7 +503,7 @@ impl Torque {
         let (binary, saved) = (harness.custom_binary.clone(), harness.profile.clone());
         let head = row()
             .gap(px(11.))
-            .child(tile(36., tone).child(glyph(provider_icon(&harness.id), 18.)))
+            .child(tile(36., tone).child(provider_glyph(&harness.id, 18.)))
             .child(
                 col()
                     .flex_1()
@@ -644,7 +666,7 @@ impl Torque {
         let mut card = inset().border_color(rgba((ACCENT << 8) | 0x47)).child(
             row()
                 .gap(px(10.))
-                .child(tile(32., CYAN).child(glyph(integration_icon(&integration.id), 16.)))
+                .child(integration_tile(&integration.id, 32., CYAN))
                 .child(
                     col()
                         .flex_1()
@@ -802,23 +824,25 @@ impl Torque {
                 .overflow_y_scroll();
             for integration in &available {
                 let id = integration.id.clone();
+                // `option` with a logo where its stock glyph would be.
                 choices = choices.child(
-                    option(
-                        format!("integration-{id}"),
-                        integration.title.clone(),
-                        integration_icon(&integration.id),
-                        false,
-                    )
-                    .h(px(38.))
-                    .child(
-                        dim(integration.description.clone())
-                            .max_w(relative(0.6))
-                            .truncate()
-                            .text_color(rgb(FAINT)),
-                    )
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| this.open_setup(id.clone(), w, cx)),
-                    ),
+                    control(format!("integration-{id}"), integration.title.clone())
+                        .w_full()
+                        .h(px(38.))
+                        .px(px(9.))
+                        .gap(px(9.))
+                        .rounded(px(12.))
+                        .icon(integration_glyph(&integration.id, 15.))
+                        .child(div().flex_1().truncate().child(integration.title.clone()))
+                        .child(
+                            dim(integration.description.clone())
+                                .max_w(relative(0.6))
+                                .truncate()
+                                .text_color(rgb(FAINT)),
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, w, cx| this.open_setup(id.clone(), w, cx)),
+                        ),
                 );
             }
             if available.is_empty() {
@@ -908,7 +932,7 @@ impl Torque {
                     .bg(rgba(TINT))
                     .border_1()
                     .border_color(rgba(LINE))
-                    .child(tile(30., MINT).child(glyph(integration_icon(&integration.id), 15.)))
+                    .child(integration_tile(&integration.id, 30., MINT))
                     .child(
                         col()
                             .flex_1()

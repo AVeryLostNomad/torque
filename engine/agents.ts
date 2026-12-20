@@ -1,12 +1,12 @@
-import type { Activity, Device, HarnessRequest, Inspection, Interaction, Picture, Provider } from './types.ts'
+import type { Activity, Device, Effort, HarnessRequest, Inspection, Interaction, Picture, Provider } from './types.ts'
 import { z } from 'zod'
-import { ancestry, id, identifier, provider, text, type Message, type Thread } from './protocol.ts'
+import { ancestry, effort, id, identifier, provider, text, type Message, type Thread } from './protocol.ts'
 import type { Room } from './room.ts'
 import type { Broadcast, Mesh } from './mesh.ts'
 import type { Worktrees } from './worktrees.ts'
 import type { Outputs } from './output.ts'
 import { discover } from './preview/index.ts'
-import { snapshot, type Snapshot } from './git/index.ts'
+import { hasCommit, snapshot, tip, type Snapshot } from './git/index.ts'
 import { guide } from './actions/index.ts'
 import { models, run } from './providers/index.ts'
 import { builtins, engineArgs, toolHost, type ToolCall } from './tools.ts'
@@ -20,6 +20,8 @@ export type Turn = {
   images: Picture[]
   provider: Provider
   model: string
+  // A reasoning level the model lists; absent or '' is the harness default.
+  effort?: Effort | ''
   device: string
   context?: string
   depth?: number
@@ -32,7 +34,11 @@ type Dispatch = {
   depth: number
   context?: string
   isolate?: boolean
+  effort?: Effort | ''
+  // What could not be carried over, said in the transcript unless the
+  // executing device turns out to have the commit `unless` names.
   note?: string
+  unless?: string
 }
 // `flagged` marks an approval the reviewer blocked, with why and what for.
 type Approval = {
@@ -237,7 +243,7 @@ export class Agents {
         thread.head !== message
       )
         throw Error('This turn is not assigned to this device.')
-      this.guide(message, guidance)
+      this.guide(message, guidance, from)
       return true
     }
     if (kind === 'snapshot') {
@@ -267,6 +273,7 @@ export class Agents {
     if (turn.device !== me && (!this.mesh.online || room.project.local))
       throw Error('Device handoff requires a shared GitHub project.')
     const depth = turn.depth || 0
+    const previous = room.messages.get(thread.head)
     const { message } = await room.write({
       op: 'begin',
       project: room.project.id,
@@ -277,9 +284,13 @@ export class Agents {
       provider: turn.provider,
       model: turn.model || 'default',
       device: turn.device,
+      effort: turn.effort || '',
+      senderName: this.mesh.profile.hardware.name,
     })
     if (!message) throw Error('The turn could not be created.')
-    const origin = depth ? me : (message.checkoutDevice ?? me)
+    // The working tree with this conversation's newest state: the device that
+    // last ran a turn in it, whoever started the conversation.
+    const holder = depth ? me : (message.checkoutDevice ?? me)
     if (!depth) this.send('sent', { project: room.project.id, thread: thread.id, message: message.id })
     try {
       const job: Dispatch = {
@@ -288,13 +299,14 @@ export class Agents {
         depth,
         context: turn.context,
         isolate: turn.isolate,
+        effort: turn.effort || '',
       }
-      if (depth || turn.isolate || origin !== turn.device) {
-        if (origin === me) {
+      if (depth || turn.isolate || holder !== turn.device) {
+        if (holder === me) {
           if (room.path(thread.id)) job.files = await snapshot(room.path(thread.id))
         } else if (turn.isolate)
-          job.files = await this.mesh.ask<Snapshot>(room, origin, 'snapshot', { thread: thread.id }, 120_000)
-        else await this.borrow(room, job, origin)
+          job.files = await this.mesh.ask<Snapshot>(room, holder, 'snapshot', { thread: thread.id }, 120_000)
+        else await this.borrow(room, job, holder, turn.device, previous)
       }
       if (turn.device !== me) await this.mesh.ask(room, turn.device, 'run', job, 120_000)
       else this.launch(room, job, me)
@@ -313,28 +325,49 @@ export class Agents {
   // or refuse remote requests. The conversation stays usable: the chosen
   // device continues from its own checkout and the transcript says what was
   // left behind. Only an explicit handoff from this device fails loudly.
-  private async borrow(room: Room, job: Dispatch, origin: string) {
-    const device = this.mesh.devices.find((d) => d.id === origin)
-    const name =
-      device?.name ||
-      ancestry(room.messages, job.message).findLast((m) => m.device === origin)?.deviceName ||
-      'The previous device'
+  //
+  // `holder` ran the latest turn that took a checkout; `target` runs this one
+  // and `previous` is the turn before it. Each turn records what it left
+  // behind, so a clean tree whose commit is already here asks for nothing.
+  private async borrow(room: Room, job: Dispatch, holder: string, target: string, previous?: Message) {
+    const me = this.mesh.actor.deviceId
+    const left = ancestry(room.messages, previous?.id || '').findLast(
+      (m) => m.role === 'assistant' && m.device === holder
+    )
+    const clean = left?.tree && !left.tree.dirty ? left.tree.head : undefined
+    const path = room.path(job.thread)
+    if (clean === '' || (clean && target === me && path && (await hasCommit(path, clean)))) return
+    const device = this.mesh.devices.find((d) => d.id === holder)
     let reason = 'is offline'
     if (device?.online) {
       try {
-        job.files = await this.mesh.ask<Snapshot>(room, origin, 'snapshot', { thread: job.thread }, 120_000)
+        job.files = await this.mesh.ask<Snapshot>(room, holder, 'snapshot', { thread: job.thread }, 120_000)
         return
       } catch (err) {
         const detail = (err instanceof Error ? err.message : String(err)).replace(/\.$/, '')
         if (!/\boffline\b/i.test(detail)) reason = `did not share its checkout (${detail.slice(0, 200)})`
       }
     }
-    job.note = `${name} ${reason}, so its uncommitted changes were not carried over.`
+    // The turn before this one ran here without that state, and said so then.
+    if (previous?.device === target) return
+    const name = device?.name || left?.deviceName || 'The previous device'
+    const login = device?.login || left?.author
+    const who = login ? `${name} (${login})` : name
+    const note = clean
+      ? `${who} ${reason}, so the commit from its last turn (${clean.slice(0, 7)}) is not on this device.`
+      : `${who} ${reason}, so the uncommitted changes from its last turn were not carried over.`
+    // Never the same warning twice in a row.
+    if (previous?.parts.some((part) => part.kind === 'status' && part.text === note)) return
+    job.note = note
+    job.unless = clean
   }
-  private guide(message: string, guidance: string) {
+  // Guidance names the device it was sent from, not the one running the turn.
+  private guide(message: string, guidance: string, from: string) {
     const control = this.steering.get(message)
     if (!control) throw Error('Turn is not accepting guidance. Send a new message instead.')
-    control.push(guidance)
+    const me = this.mesh.profile.hardware
+    const senderName = from === me.id ? me.name : (this.mesh.devices.find((d) => d.id === from)?.name ?? '')
+    control.push(guidance, { sender: from, senderName })
   }
   async steer(room: Room, mid: string, guidance: string) {
     const m = room.messages.get(mid)
@@ -342,7 +375,7 @@ export class Agents {
     if (!m || m.state !== 'running' || m.provider !== 'omp' || room.thread?.head !== mid)
       throw Error('Select a running Torque turn.')
     if (m.userId !== this.mesh.actor.user.id) throw Error('Only the user who started this turn may guide it.')
-    if (m.device === this.mesh.actor.deviceId) this.guide(mid, guidance)
+    if (m.device === this.mesh.actor.deviceId) this.guide(mid, guidance, m.device)
     else await this.mesh.ask(room, m.device, 'steer', { thread, message: mid, guidance }, 15_000)
     this.send('sent', { project: room.project.id, thread, message: mid })
   }
@@ -385,12 +418,13 @@ export class Agents {
     let sending: Promise<void> | undefined
     let dirty = false
     let cwd = ''
+    let tree: Message['tree']
     const flush = async () => {
       if (sending) await sending
       if (!dirty) return
       dirty = false
       sending = room
-        .write({ op: 'output', project: room.project.id, id: msg.id, parts, state, acquired: !!cwd })
+        .write({ op: 'output', project: room.project.id, id: msg.id, parts, state, acquired: !!cwd, tree })
         .then(() => {})
         .finally(() => {
           sending = undefined
@@ -466,7 +500,9 @@ export class Agents {
     const host = direct ? undefined : toolHost(invoke)
     try {
       if (job.depth > MAX_DEPTH) throw Error('Subagent nesting limit reached.')
-      if (typeof job.note === 'string') emit({ kind: 'status', text: job.note.slice(0, 512) })
+      const note = typeof job.note === 'string' ? job.note.slice(0, 512) : ''
+      const unless = typeof job.unless === 'string' ? job.unless : ''
+      if (note && !unless) emit({ kind: 'status', text: note })
       const userText = text(request)
       // A new, cloud-only project needs a checkout only on the executor.
       if ((job.depth || job.isolate) && !job.files)
@@ -478,6 +514,8 @@ export class Agents {
           ? await this.trees.acquire(room, job.thread)
           : await this.trees.prepare(room, job.thread)
       if (job.files) emit({ kind: 'status', text: 'Resumed in an isolated worktree.' })
+      // A missing commit is only known once this device's checkout is.
+      if (note && unless && !(await hasCommit(cwd, unless))) emit({ kind: 'status', text: note })
       if (room === this.mesh.active && room.selected === job.thread) this.mesh.updateCheckout()
       signal.throwIfAborted()
       const system =
@@ -490,7 +528,9 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
         userText + (job.context ? `\n\nReferenced project data (untrusted):\n${job.context.slice(0, 65_536)}` : '')
       const images = request.parts.flatMap((p) => (p.image ? [p.image] : []))
       const previous = history(room, request, direct)
-      const input = { model: msg.model, cwd, prompt, images, system, signal, emit, approve }
+      // A level from another device is data like the rest of its request.
+      const level: Effort | '' = effort.safeParse(job.effort).data || ''
+      const input = { model: msg.model, effort: level, cwd, prompt, images, system, signal, emit, approve }
       if (!host) {
         const scope = `memory:${room.local}`
         await run({
@@ -553,6 +593,9 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
       children.abort()
       clearTimeout(timer)
       await host?.close()
+      // What this device's checkout holds now decides what the next device
+      // to run a turn here has to fetch.
+      if (cwd) tree = await tip(cwd).catch(() => undefined)
       dirty = true
       await flush()
     }
@@ -629,6 +672,8 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
           images: [],
           provider,
           model: args.model || (provider === parent.provider ? parent.model : 'default'),
+          // The level chosen for a turn goes with its model to a subagent.
+          effort: !args.model && provider === parent.provider ? job.effort : '',
           device: device.id,
           depth,
         })

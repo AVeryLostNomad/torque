@@ -3,13 +3,13 @@ import { PowerShell } from './powershell.ts'
 
 /** A .cmd file, not a line to paste into an interactive prompt. Keep expansion
  * off in the parent, including when a child batch file (npm.cmd etc.) runs.
- * Complex statements (pipes, redirections, wildcards, arithmetic, file
- * operations) use Windows' built-in PowerShell. Read those instructions from
- * the batch file itself, never from interpolated /c text. */
-export function cmd(statements: Statement[]): string {
+ * Complex statements (pipes, redirections, wildcards, arithmetic, control
+ * flow, %ROOT%, file operations) use Windows' built-in PowerShell. Read those
+ * instructions from the batch file itself, never from interpolated /c text. */
+export function cmd(statements: Statement[], root?: string): string {
   const lines = ['@echo off', 'setlocal EnableExtensions DisableDelayedExpansion', 'set "ERRORLEVEL="']
   const check = 'if not "%errorlevel%"=="0" exit /b %errorlevel%'
-  const ps = new PowerShell()
+  const ps = new PowerShell(root)
   const helper = `powershell.exe -NoLogo -NoProfile -NonInteractive -Command "$t=[IO.File]::ReadAllText($env:__TORQUE_SCRIPT); & ([ScriptBlock]::Create(($t -split '(?m)^:__TORQUE_POWERSHELL\\r?$',2)[1]))"`
   function literal(word: Word) {
     // A hidden process has no console to switch code pages on. Keep all
@@ -24,7 +24,8 @@ export function cmd(statements: Statement[]): string {
     const { first, rest } = statements[index]
     const [command] = first.stages
     // Batch only takes the plainest lines: one command, nothing redirected.
-    if (rest.length || first.stages.length > 1 || first.in || first.out || command.err || command.merge) break
+    if (rest.length || first.not || first.stages.length > 1 || first.in || first.out || command.err || command.merge)
+      break
     const { op, args, key } = command
     const words = args.map(literal)
     if (op === 'exit') {

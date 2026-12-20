@@ -1,6 +1,6 @@
 import type { Model } from './contracts.ts'
 import { complete } from './models/complete.ts'
-import type { CallOptions } from './models/messages.ts'
+import { effortsFor, type CallOptions } from './models/messages.ts'
 import { array, json, ModelError, object, request, type Endpoint } from './models/http.ts'
 
 type Env = Record<string, string>
@@ -235,7 +235,9 @@ async function discover(e: Endpoint): Promise<string[]> {
       const raw = row.id ?? row.name
       if (typeof raw !== 'string') continue
       const id = e.api === 'google' ? raw.replace(/^models\//, '') : raw
-      if (validModel(id, e.key) && usable(id, row, e)) ids.add(id)
+      if (!validModel(id, e.key) || !usable(id, row, e)) continue
+      ids.add(id)
+      if (e.id === 'openrouter' && array(row.supported_parameters).includes('reasoning')) reasoners.add(id)
     }
     if (e.api === 'google' && typeof result.nextPageToken === 'string' && result.nextPageToken)
       path = '/models?pageSize=1000&pageToken=' + encodeURIComponent(result.nextPageToken)
@@ -244,6 +246,17 @@ async function discover(e: Endpoint): Promise<string[]> {
     else break
   }
   return [...ids]
+}
+
+// OpenRouter says in its catalogue which models reason at all.
+const reasoners = new Set<string>()
+/** The reasoning levels a listed model accepts, lowest first. */
+export function modelEfforts(selector: string) {
+  const slash = selector.indexOf('/')
+  const p = providers.find((entry) => entry.id === selector.slice(0, Math.max(slash, 0)))
+  const id = selector.slice(slash + 1)
+  if (!p || (p.id === 'openrouter' && !reasoners.has(id))) return []
+  return effortsFor(p, id)
 }
 
 export type Priced = { id: string; price: number }

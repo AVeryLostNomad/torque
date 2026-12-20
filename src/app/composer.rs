@@ -1,4 +1,8 @@
 use super::*;
+use gpui::{
+    base::input::{IndentInline, MoveDown, MoveLeft, MoveRight, MoveUp},
+    component::{Icon, tooltip::Tooltip},
+};
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -163,18 +167,34 @@ enum Pick {
     Mention(Box<Suggestion>),
     Device(usize),
     Settings(usize),
-    // `model` is "default" for the harness's own choice. `starred` rows are
-    // the copies listed under Favorites.
+    // `model` is "default" for the harness's own choice. A starred or lately
+    // used model is listed again under Favorites or Recent.
     Model {
         provider: String,
         model: String,
-        starred: bool,
+        group: Group,
+    },
+    /// A provider's heading in the model menu. It is a row like any other:
+    /// the cursor stops on it, and it folds the provider's models away.
+    Section {
+        key: String,
+        title: String,
+        provider: String,
+        count: usize,
+        open: bool,
     },
     CustomModel,
 }
+/// Which part of the model menu a row belongs to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Group {
+    Favorites,
+    Recent,
+    Section,
+}
 /// One row of a menu: a caption above a section, or a choice by index.
 enum Line {
-    Caption(String, String),
+    Caption(String, Option<Icon>),
     Pick(usize),
 }
 
@@ -202,9 +222,245 @@ fn model_title(provider: &str, model: &str) -> String {
         _ => model.into(),
     }
 }
-fn favorite_key(provider: &str, model: &str) -> String {
+/// How a model is named in what is stored on this device: favorites, recent
+/// models and chosen effort levels.
+fn model_key(provider: &str, model: &str) -> String {
     format!("{provider}:{model}")
 }
+/// The name a folded section is remembered by. Unlike its caption it does
+/// not change when the wording does.
+fn section_key(provider: &str, model: &str) -> String {
+    match (provider, model.split_once('/')) {
+        ("omp", Some((api, _))) => format!("omp/{api}"),
+        _ => provider.into(),
+    }
+}
+
+// The menu lists this many recent models. A few more are remembered, so that
+// starring one of them (which moves it to Favorites) does not shorten the list.
+const RECENT_SHOWN: usize = 5;
+const RECENT_KEPT: usize = 12;
+
+/// Puts the model a turn was just sent with at the front of the recent ones.
+fn remember_recent(recent: &mut Vec<String>, key: String) {
+    recent.retain(|other| other != &key);
+    recent.insert(0, key);
+    recent.truncate(RECENT_KEPT);
+}
+
+/// The model menu from top to bottom: Favorites, Recent, then every provider
+/// under a heading that folds. `found` is every model on offer as
+/// `(provider, model)`, best first. While searching only matches are listed,
+/// under plain captions: a folded section must not hide one.
+fn arrange(
+    found: &[(&str, &str)],
+    favorites: &[String],
+    recent: &[String],
+    folded: &[String],
+    searching: bool,
+) -> Vec<Pick> {
+    let model = |&(provider, model): &(&str, &str), group| Pick::Model {
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        group,
+    };
+    // A key is `provider:model`, and only the model may hold another colon.
+    let offered = |key: &String| {
+        found
+            .iter()
+            .find(|&&entry| key.split_once(':') == Some(entry))
+    };
+    let mut picks = Vec::with_capacity(found.len() + 12);
+    if !searching {
+        // In the order they were starred.
+        picks.extend(
+            favorites
+                .iter()
+                .filter_map(offered)
+                .map(|entry| model(entry, Group::Favorites)),
+        );
+        picks.extend(
+            recent
+                .iter()
+                .filter(|key| !favorites.contains(key))
+                .filter_map(offered)
+                .take(RECENT_SHOWN)
+                .map(|entry| model(entry, Group::Recent)),
+        );
+    }
+    // A section stays together, placed where its best model ranks.
+    let keys = found
+        .iter()
+        .map(|(provider, id)| section_key(provider, id))
+        .collect::<Vec<_>>();
+    let mut sections = Vec::<&String>::new();
+    for key in &keys {
+        if !sections.contains(&key) {
+            sections.push(key)
+        }
+    }
+    for key in sections {
+        let members = found
+            .iter()
+            .zip(&keys)
+            .filter(|(_, other)| *other == key)
+            .map(|(entry, _)| entry);
+        let open = searching || !folded.contains(key);
+        if !searching && let Some((provider, id)) = members.clone().next() {
+            picks.push(Pick::Section {
+                key: key.clone(),
+                title: section(provider, id),
+                provider: (*provider).to_owned(),
+                count: members.clone().count(),
+                open,
+            })
+        }
+        if open {
+            picks.extend(members.map(|entry| model(entry, Group::Section)))
+        }
+    }
+    picks
+}
+/// Where the cursor starts in the model menu: on the model in use, at its
+/// first listing, or on the heading it is folded under.
+fn home(picks: &[Pick], provider: &str, model: &str) -> usize {
+    picks
+        .iter()
+        .position(
+            |pick| matches!(pick, Pick::Model { provider: p, model: m, .. } if p == provider && m == model),
+        )
+        .or_else(|| {
+            let folded = section_key(provider, model);
+            picks
+                .iter()
+                .position(|pick| matches!(pick, Pick::Section { key, .. } if *key == folded))
+        })
+        .unwrap_or(0)
+}
+/// A row of the model menu by what it is, not where it is. The rows change
+/// under an open menu, when a harness reports its models or a star adds a
+/// favorite, and the cursor has to stay on its row.
+enum Held {
+    Model(Group, String, String),
+    Section(String),
+}
+impl Held {
+    fn of(pick: &Pick) -> Option<Self> {
+        match pick {
+            Pick::Model {
+                provider,
+                model,
+                group,
+            } => Some(Self::Model(*group, provider.clone(), model.clone())),
+            Pick::Section { key, .. } => Some(Self::Section(key.clone())),
+            _ => None,
+        }
+    }
+    fn is(&self, pick: &Pick) -> bool {
+        match (self, pick) {
+            (
+                Self::Model(group, provider, model),
+                Pick::Model {
+                    provider: p,
+                    model: m,
+                    group: g,
+                },
+            ) => group == g && provider == p && model == m,
+            (Self::Section(key), Pick::Section { key: k, .. }) => key == k,
+            _ => false,
+        }
+    }
+}
+/// What the open menu showed on the last frame, to tell what changed since.
+struct Shown {
+    menu: Popup,
+    query: String,
+    choice: Option<usize>,
+    held: Option<Held>,
+    /// Nobody has moved the cursor since the menu opened.
+    resting: bool,
+    scroll: UniformListScrollHandle,
+}
+
+// Effort levels, lowest first, and what each is called.
+const EFFORTS: [(&str, &str); 6] = [
+    ("minimal", "Minimal"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("xhigh", "Extra High"),
+    ("max", "Max"),
+];
+/// A level's name; one this build has not heard of keeps its id.
+pub(super) fn effort_label(id: &str) -> &str {
+    EFFORTS
+        .iter()
+        .find(|(key, _)| *key == id)
+        .map_or(id, |(_, label)| label)
+}
+/// The level a model runs at: the one chosen for it if the model still has
+/// it, else the model's default, else its middle one. `None` when the model
+/// has no levels at all.
+fn effort_in_force<'a>(row: &'a ModelRow, chosen: Option<&String>) -> Option<&'a str> {
+    let levels = &row.efforts;
+    let offered = |want: &String| levels.iter().find(|level| *level == want);
+    chosen
+        .and_then(offered)
+        .or_else(|| offered(&row.effort))
+        .or_else(|| levels.get(levels.len() / 2))
+        .map(String::as_str)
+}
+/// The level `by` steps from `current`. Past either end it wraps round or
+/// stays put.
+fn effort_step<'a>(levels: &'a [String], current: &str, by: isize, wrap: bool) -> Option<&'a str> {
+    let count = levels.len() as isize;
+    let at = levels.iter().position(|level| level == current)? as isize + by;
+    let at = if wrap {
+        at.rem_euclid(count)
+    } else {
+        at.clamp(0, count - 1)
+    };
+    levels.get(at as usize).map(String::as_str)
+}
+
+// The effort slider: a pill-shaped track and a round thumb a little taller.
+const TRACK: f32 = 22.;
+const THUMB: f32 = 26.;
+/// Where stop `index` of `count` sits along a track `width` wide. The first
+/// and last keep half the track's height from its ends, so the thumb rests
+/// inside the rounded caps. `index` may be between stops while the thumb glides.
+fn stop_x(index: f32, count: usize, width: f32) -> f32 {
+    let along = if count > 1 {
+        index / (count - 1) as f32
+    } else {
+        0.
+    };
+    TRACK / 2. + along * (width - TRACK)
+}
+/// The stop nearest to `x` on that track.
+fn nearest_stop(x: f32, count: usize, width: f32) -> usize {
+    if count < 2 || width <= TRACK {
+        return 0;
+    }
+    let last = (count - 1) as f32;
+    ((x - TRACK / 2.) / (width - TRACK) * last)
+        .round()
+        .clamp(0., last) as usize
+}
+/// A colour part of the way from `a` to `b`.
+fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let part = |shift: u32| {
+        let (from, to) = ((a >> shift & 0xff) as f32, (b >> shift & 0xff) as f32);
+        ((from + (to - from) * t.clamp(0., 1.)).round() as u32) << shift
+    };
+    part(16) | part(8) | part(0)
+}
+
+// Slots of `Composer::spots`.
+const SPOT_MODEL: usize = 0;
+const SPOT_EFFORT: usize = 1;
+const SPOT_DEVICE: usize = 2;
+const SPOT_FRAME: usize = 3;
 
 struct Suggestion {
     value: String,
@@ -309,7 +565,37 @@ impl Composer {
             },
         )
         .detach();
+        // The app-wide shortcuts. They are handled here rather than on an
+        // element so they work wherever focus is, and so Shift+Tab can be
+        // passed on to whatever else wants it when there is no effort to cycle.
+        let (owner, cycler, handle) = (cx.weak_entity(), cx.weak_entity(), window.window_handle());
+        // `Context` has an `on_action` of its own, for one element's frame.
+        let app: &mut App = cx;
+        app.on_action(move |_: &crate::ModelPicker, cx| {
+            // The window is mid-dispatch here: open the menu once it is free.
+            let owner = owner.clone();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = owner.update(cx, |this, cx| {
+                        if this.composing() {
+                            this.popup(Popup::Model, window, cx)
+                        }
+                    });
+                });
+            })
+        });
+        app.on_action(move |_: &crate::CycleEffort, cx| {
+            let cycled = cycler.update(cx, |this, cx| {
+                this.composing() && this.step_effort(1, true, cx)
+            });
+            if !cycled.unwrap_or(false) {
+                cx.propagate()
+            }
+        });
         Self {
+            spots: Rc::default(),
+            effort_changes: 0,
+            effort_drag: false,
             field,
             drafts: HashMap::new(),
             pictures: HashMap::new(),
@@ -624,6 +910,7 @@ impl Torque {
                 self.composer.provider.clone_from(provider);
                 self.composer.model.clone_from(model);
             }
+            Pick::Section { key, .. } => return self.fold_section(key.clone(), cx),
             Pick::CustomModel => {
                 self.composer.model = self.fields.get("model", cx).trim().to_owned()
             }
@@ -631,6 +918,89 @@ impl Torque {
         self.popup = Popup::None;
         self.composer.field.update(cx, |s, cx| s.focus(w, cx));
         cx.notify();
+    }
+    /// The message box is on screen and nothing modal covers it.
+    fn composing(&self) -> bool {
+        self.project().is_some()
+            && !self.readonly()
+            && self.confirm.is_none()
+            && self.zoom.is_none()
+    }
+    fn fold_section(&mut self, key: String, cx: &mut Context<Self>) {
+        self.update_prefs(
+            |prefs| match prefs.folded_models.iter().position(|k| k == &key) {
+                Some(index) => {
+                    prefs.folded_models.remove(index);
+                }
+                None => prefs.folded_models.push(key),
+            },
+            cx,
+        )
+    }
+    /// The composer's model as its harness lists it, and the effort level it
+    /// runs at. `None` when the model has no effort levels.
+    fn effort(&self) -> Option<(&ModelRow, &str)> {
+        let (provider, model) = (&self.composer.provider, &self.composer.model);
+        let row = self.model_row(provider, model)?;
+        let chosen = self.prefs().efforts.get(&model_key(provider, model));
+        Some((row, effort_in_force(row, chosen)?))
+    }
+    /// Remembers `level` for a model. Its default is remembered by forgetting
+    /// the choice, so the model follows its harness if the default changes.
+    fn set_effort(&mut self, provider: &str, model: &str, level: &str, cx: &mut Context<Self>) {
+        let Some(row) = self.model_row(provider, model) else {
+            return;
+        };
+        let key = model_key(provider, model);
+        if effort_in_force(row, self.prefs().efforts.get(&key)) == Some(level) {
+            return;
+        }
+        let default = effort_in_force(row, None) == Some(level);
+        if *provider == self.composer.provider && *model == self.composer.model {
+            self.composer.effort_changes += 1;
+        }
+        let level = level.to_owned();
+        self.update_prefs(
+            |prefs| {
+                if default {
+                    prefs.efforts.remove(&key);
+                } else {
+                    prefs.efforts.insert(key, level);
+                }
+            },
+            cx,
+        )
+    }
+    /// Moves the composer's model `by` levels. False when it has none.
+    fn step_effort(&mut self, by: isize, wrap: bool, cx: &mut Context<Self>) -> bool {
+        let Some((row, level)) = self.effort() else {
+            return false;
+        };
+        if let Some(next) = effort_step(&row.efforts, level, by, wrap).map(str::to_owned) {
+            let (provider, model) = (self.composer.provider.clone(), self.composer.model.clone());
+            self.set_effort(&provider, &model, &next, cx);
+        }
+        true
+    }
+    /// Puts the composer's model on stop `index` of its levels; `None` for its default.
+    fn slide_effort(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let Some((row, _)) = self.effort() else {
+            return;
+        };
+        let level = match index {
+            Some(index) => row.efforts.get(index).map(String::as_str),
+            None => effort_in_force(row, None),
+        };
+        if let Some(level) = level.map(str::to_owned) {
+            let (provider, model) = (self.composer.provider.clone(), self.composer.model.clone());
+            self.set_effort(&provider, &model, &level, cx);
+        }
+    }
+    /// ← and → while the effort slider is open.
+    fn effort_key(&mut self, by: isize, cx: &mut Context<Self>) {
+        if self.popup == Popup::Effort && self.step_effort(by, false, cx) {
+            cx.stop_propagation()
+        }
     }
 
     pub(super) fn mention_key(
@@ -647,10 +1017,18 @@ impl Torque {
     }
 
     pub(super) fn picker_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.popup.composer() || !matches!(key, "up" | "down" | "tab" | "enter" | "escape") {
+        // The effort slider has no rows: Enter and Escape put it away.
+        let slider = self.popup == Popup::Effort && matches!(key, "enter" | "escape");
+        // In the model menu ← and → act on the row under the cursor.
+        let sideways = self.popup == Popup::Model && matches!(key, "left" | "right");
+        if !slider
+            && !sideways
+            && (!self.popup.composer()
+                || !matches!(key, "up" | "down" | "tab" | "enter" | "escape"))
+        {
             return false;
         }
-        if key == "escape" {
+        if slider || key == "escape" {
             self.popup = Popup::None;
             self.composer.field.update(cx, |s, cx| s.focus(w, cx));
         } else {
@@ -660,7 +1038,36 @@ impl Torque {
             }
             let count = picks.len();
             let mut index = self.composer.choice.min(count - 1);
-            if matches!(key, "up" | "down") {
+            if sideways {
+                let right = key == "right";
+                match &picks[index] {
+                    // ← folds a provider away, → brings it back.
+                    Pick::Section { key, open, .. } => {
+                        if *open != right {
+                            self.fold_section(key.clone(), cx)
+                        }
+                    }
+                    Pick::Model {
+                        provider, model, ..
+                    } => {
+                        let chosen = self.prefs().efforts.get(&model_key(provider, model));
+                        let Some((row, level)) = self
+                            .model_row(provider, model)
+                            .and_then(|row| Some((row, effort_in_force(row, chosen)?)))
+                        else {
+                            // Nothing to step: the arrows stay with the search box.
+                            return false;
+                        };
+                        let by = if right { 1 } else { -1 };
+                        if let Some(next) =
+                            effort_step(&row.efforts, level, by, false).map(str::to_owned)
+                        {
+                            self.set_effort(provider, model, &next, cx)
+                        }
+                    }
+                    _ => return false,
+                }
+            } else if matches!(key, "up" | "down") {
                 let step = if key == "up" { count - 1 } else { 1 };
                 loop {
                     index = (index + step) % count;
@@ -754,7 +1161,20 @@ impl Torque {
         } else {
             &self.composer.device
         };
-        self.issue(json!({"op":"send","prompt":prompt,"provider":self.composer.provider,"model":self.composer.model,"device":device,"images":images,"project":self.workspace.project}),cx);
+        let mut command = json!({"op":"send","prompt":prompt,"provider":self.composer.provider,"model":self.composer.model,"device":device,"images":images,"project":self.workspace.project});
+        let key = model_key(&self.composer.provider, &self.composer.model);
+        // Only a level somebody chose is sent. Without one the model runs at
+        // its own default, whatever that is by then.
+        if let Some((row, level)) = self.effort()
+            && self.prefs().efforts.contains_key(&key)
+            && level != row.effort
+        {
+            command["effort"] = json!(level)
+        }
+        self.issue(command, cx);
+        if self.prefs().recent_models.first() != Some(&key) {
+            self.update_prefs(|prefs| remember_recent(&mut prefs.recent_models, key), cx)
+        }
     }
     fn popup(&mut self, popup: Popup, w: &mut Window, cx: &mut Context<Self>) {
         self.popup = if self.popup == popup {
@@ -774,14 +1194,11 @@ impl Torque {
         if self.popup == Popup::Model {
             self.fields.set("model", "", w, cx);
             self.fields.focus("model", w, cx);
-            self.composer.choice = self
-                .picks(Popup::Model, cx)
-                .iter()
-                .position(|pick| {
-                    matches!(pick, Pick::Model { provider, model, .. }
-                        if *provider == self.composer.provider && *model == self.composer.model)
-                })
-                .unwrap_or(0);
+            self.composer.choice = home(
+                &self.picks(Popup::Model, cx),
+                &self.composer.provider,
+                &self.composer.model,
+            );
             // The cached catalog is shown immediately; this refreshes it underneath.
             self.issue(json!({"op":"models","device":self.executor().id}), cx);
         } else {
@@ -855,11 +1272,11 @@ impl Torque {
                 .map_or(&fallback[..], Vec::as_slice);
             for (index, row) in models.iter().enumerate() {
                 let model = &row.id;
-                let title = section(provider, model);
                 let key = if query.is_empty() {
                     (0, 0, 0)
                 } else {
                     // Search what is displayed: the section, the name, then the id.
+                    let title = section(provider, model);
                     let name = if model == "default" { "default" } else { model };
                     let Some(score) =
                         query.score(&format!("{title} {provider} {} {name}", row.name))
@@ -868,45 +1285,24 @@ impl Torque {
                     };
                     (query.tier(model), (score / 10.).round() as i32, model.len())
                 };
-                found.push((key, rank, index, title, provider, model));
+                found.push((key, rank, index, provider, model));
             }
         }
         // The harness in use leads an unfiltered menu.
         let current = |provider: &str| provider != self.composer.provider;
-        found.sort_by(|a, b| (a.0, current(a.4), a.1, a.2).cmp(&(b.0, current(b.4), b.1, b.2)));
-        // Keep a section together, placed where its best match ranks.
-        let mut sections = Vec::<&str>::new();
-        for entry in &found {
-            if !sections.contains(&entry.3.as_str()) {
-                sections.push(&entry.3)
-            }
-        }
-        let mut picks = Vec::with_capacity(found.len() + 2);
-        // Starred models lead the menu, in the order they were starred. While
-        // searching they stay in their sections, where the ranking put them.
-        if query.is_empty() {
-            for key in &self.prefs().favorites {
-                if let Some(entry) = found
-                    .iter()
-                    .find(|entry| &favorite_key(entry.4, entry.5) == key)
-                {
-                    picks.push(Pick::Model {
-                        provider: entry.4.to_owned(),
-                        model: entry.5.clone(),
-                        starred: true,
-                    })
-                }
-            }
-        }
-        for name in sections {
-            for entry in found.iter().filter(|entry| entry.3 == name) {
-                picks.push(Pick::Model {
-                    provider: entry.4.to_owned(),
-                    model: entry.5.clone(),
-                    starred: false,
-                })
-            }
-        }
+        found.sort_by(|a, b| (a.0, current(a.3), a.1, a.2).cmp(&(b.0, current(b.3), b.1, b.2)));
+        let listed = found
+            .iter()
+            .map(|entry| (entry.3, entry.4.as_str()))
+            .collect::<Vec<_>>();
+        let prefs = self.prefs();
+        let mut picks = arrange(
+            &listed,
+            &prefs.favorites,
+            &prefs.recent_models,
+            &prefs.folded_models,
+            !query.is_empty(),
+        );
         let typed = text.trim();
         if !typed.is_empty()
             && !typed.contains(char::is_whitespace)
@@ -950,33 +1346,99 @@ impl Torque {
             _ => vec![],
         }
     }
-    /// Menu rows: picks, with a caption wherever the model section changes.
+    /// Menu rows: picks, with a caption wherever the model section changes
+    /// and no heading of its own already says so.
     fn lines(&self, picks: &[Pick]) -> Vec<Line> {
         let mut lines = Vec::with_capacity(picks.len() + 8);
         let mut last = String::new();
+        let stock = |name: &'static str| glyph(name, 12.).text_color(rgb(FAINT));
         for (index, pick) in picks.iter().enumerate() {
-            if let Pick::Model {
-                provider,
-                model,
-                starred,
-            } = pick
-            {
-                let (name, icon) = if *starred {
-                    ("Favorites".to_owned(), String::new())
-                } else {
-                    (section(provider, model), provider.clone())
-                };
-                if name != last {
-                    lines.push(Line::Caption(name.clone(), icon));
-                    last = name;
+            match pick {
+                Pick::Section { title, .. } => last.clone_from(title),
+                Pick::Model {
+                    provider,
+                    model,
+                    group,
+                } => {
+                    let (name, icon) = match group {
+                        Group::Favorites => ("Favorites".to_owned(), stock("star")),
+                        Group::Recent => ("Recent".to_owned(), stock("clock")),
+                        Group::Section => (section(provider, model), provider_glyph(provider, 12.)),
+                    };
+                    if name != last {
+                        lines.push(Line::Caption(name.clone(), Some(icon)));
+                        last = name;
+                    }
                 }
-            } else if !last.is_empty() {
-                lines.push(Line::Caption("More".into(), String::new()));
-                last.clear();
+                _ if !last.is_empty() => {
+                    lines.push(Line::Caption("More".into(), None));
+                    last.clear();
+                }
+                _ => {}
             }
             lines.push(Line::Pick(index));
         }
         lines
+    }
+
+    /// A provider's heading in the model menu: a row that folds its models.
+    fn section_heading(
+        &self,
+        index: usize,
+        (key, title, provider): (&str, &str, &str),
+        (count, open): (usize, bool),
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = index == self.composer.choice;
+        let turn = reveal(
+            SharedString::from(format!("section-turn-{key}")),
+            open,
+            160,
+            w,
+            cx,
+        );
+        let fold = key.to_owned();
+        // Rows are all one height; the heading sits low in its own, so the
+        // gap above it parts the sections.
+        div()
+            .h(px(40.))
+            .pt(px(9.))
+            .child(
+                control(format!("section-{key}"), title.to_owned())
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(11.))
+                    .aria_expanded(open)
+                    .aria_selected(selected)
+                    .when(selected, picked)
+                    .child(
+                        glyph("chevron-right", 12.)
+                            .text_color(rgb(if selected { ACCENT } else { FAINT }))
+                            .rotate(radians(turn * std::f32::consts::FRAC_PI_2)),
+                    )
+                    .child(provider_glyph(provider, 13.))
+                    .child(eyebrow(title).text_color(rgb(if selected { FG } else { MUTED })))
+                    .child(
+                        dim(count.to_string())
+                            .font_family(MONO)
+                            .text_size(px(10.5))
+                            .text_color(rgb(FAINT)),
+                    )
+                    .child(space())
+                    .when(selected, |el| {
+                        el.child(kbd(if open { "←" } else { "→" }))
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.composer.choice = index;
+                        this.fold_section(fold.clone(), cx);
+                        // The press took focus; typing still belongs to the search box.
+                        this.fields.focus("model", w, cx)
+                    })),
+            )
+            .into_any_element()
     }
 
     fn picker_item(
@@ -985,12 +1447,17 @@ impl Torque {
         pick: &Pick,
         index: usize,
         width: f32,
+        w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Control {
+    ) -> AnyElement {
         let selected = index == self.composer.choice;
         let mut checked = false;
         let mut enabled = true;
-        let mut tone = MUTED;
+        // A model's level, and whether there is a lower and a higher one.
+        let mut effort = None;
+        let stock = |name: &'static str| {
+            glyph(name, 16.).text_color(rgb(if selected { ACCENT } else { MUTED }))
+        };
         let (id, title, icon, detail) = match pick {
             Pick::Command((name, hint, icon, _)) => (
                 format!(
@@ -1001,25 +1468,25 @@ impl Torque {
                         .replace(' ', "-")
                 ),
                 name.to_string(),
-                *icon,
+                stock(icon),
                 hint.to_string(),
             ),
             Pick::Mention(s) => (
                 format!("mention-{index}"),
                 s.label.clone(),
-                s.icon,
+                stock(s.icon),
                 s.detail.clone(),
             ),
             Pick::Settings(2) => (
                 "agent-settings".into(),
                 "Providers and API keys".into(),
-                "settings-2",
+                stock("settings-2"),
                 String::new(),
             ),
             Pick::Settings(_) => (
                 "device-settings".into(),
                 "Connect a device".into(),
-                "network",
+                stock("network"),
                 String::new(),
             ),
             Pick::Device(i) => {
@@ -1040,49 +1507,69 @@ impl Torque {
                 (
                     format!("device-{}", d.id),
                     d.name.clone(),
-                    "monitor",
+                    stock("monitor"),
                     detail,
                 )
             }
             Pick::Model {
                 provider,
                 model,
-                starred,
+                group,
             } => {
                 checked = *provider == self.composer.provider && *model == self.composer.model;
-                tone = provider_tone(provider);
                 let name = self.model_name(provider, model);
                 let row = self.model_row(provider, model);
+                if let Some(row) = row {
+                    let chosen = self.prefs().efforts.get(&model_key(provider, model));
+                    effort = effort_in_force(row, chosen).map(|level| {
+                        let last = row.efforts.last().is_some_and(|top| top == level);
+                        let first = row.efforts.first().is_some_and(|low| low == level);
+                        (effort_label(level).to_owned(), !first, !last)
+                    });
+                }
                 // Show the exact id beside a friendly name, then what it is for.
                 let mut detail = Vec::new();
                 if model != "default" && name != *model && !model.ends_with(&name) {
                     detail.push(model.clone());
                 }
-                if *starred {
+                if *group != Group::Section {
                     detail.push(section(provider, model));
                 } else if let Some(text) = row.map(|r| &r.detail).filter(|d| !d.is_empty()) {
                     detail.push(text.clone());
                 } else if model == "default" {
                     detail.push("Let the harness choose".into());
                 }
+                let listing = match group {
+                    Group::Favorites => "fav-",
+                    Group::Recent => "recent-",
+                    Group::Section => "",
+                };
                 (
-                    format!(
-                        "model-{}{provider}-{model}",
-                        if *starred { "fav-" } else { "" }
-                    ),
+                    format!("model-{listing}{provider}-{model}"),
                     name,
-                    provider_icon(provider),
+                    // A logo keeps its own colour under the cursor too.
+                    provider_glyph(provider, 16.),
                     detail.join(" · "),
                 )
+            }
+            Pick::Section {
+                key,
+                title,
+                provider,
+                count,
+                open,
+            } => {
+                return self.section_heading(index, (key, title, provider), (*count, *open), w, cx);
             }
             Pick::CustomModel => (
                 "custom-model".into(),
                 format!("Use “{}”", self.fields.get("model", cx).trim()),
-                "corner-down-left",
+                stock("corner-down-left"),
                 format!("Custom ID · {}", provider_label(&self.composer.provider)),
             ),
         };
         let command = matches!(pick, Pick::Command(_));
+        let model = matches!(pick, Pick::Model { .. });
         control(id, title.clone())
             .w_full()
             .h(px(40.))
@@ -1100,7 +1587,7 @@ impl Torque {
                     .bg(rgba(TINT))
                     .border_1()
                     .border_color(rgba(if selected { 0xffe60066 } else { 0 }))
-                    .child(glyph(icon, 15.).text_color(rgb(if selected { ACCENT } else { tone }))),
+                    .child(icon),
             )
             .child(
                 div()
@@ -1108,7 +1595,7 @@ impl Torque {
                     .max_w(relative(0.62))
                     .truncate()
                     .text_color(rgb(FG))
-                    .when(command || matches!(pick, Pick::Model { .. }), |el| {
+                    .when(command || model, |el| {
                         el.font_family(MONO).text_size(px(12.5))
                     })
                     .child(title),
@@ -1120,6 +1607,32 @@ impl Torque {
                     .truncate()
                     .max_w(px((width - 190.).max(60.))),
             )
+            .when_some(effort, |item, (label, lower, higher)| {
+                // Under the cursor the level shows its arrows: ← and → step
+                // it. They keep their room on every row, so levels line up.
+                let arrow = |name, lit| {
+                    glyph(name, 11.)
+                        .text_color(rgb(if lit { ACCENT } else { FAINT }))
+                        .when(!selected, |arrow| arrow.opacity(0.))
+                };
+                item.child(
+                    row()
+                        .flex_shrink_0()
+                        .h(px(20.))
+                        .px(px(3.))
+                        .gap(px(1.))
+                        .rounded_full()
+                        .bg(rgba(TINT))
+                        .border_1()
+                        .border_color(rgba(if selected { 0xffe60047 } else { LINE }))
+                        .font_family(MONO)
+                        .text_size(px(10.5))
+                        .text_color(rgb(if selected { ACCENT } else { MUTED }))
+                        .child(arrow("chevron-left", lower))
+                        .child(label)
+                        .child(arrow("chevron-right", higher)),
+                )
+            })
             .when(checked, |item| {
                 item.child(glyph("check", 14.).text_color(rgb(MINT)))
             })
@@ -1127,7 +1640,7 @@ impl Torque {
                 match pick {
                     Pick::Model {
                         provider, model, ..
-                    } => Some(favorite_key(provider, model)),
+                    } => Some(model_key(provider, model)),
                     _ => None,
                 },
                 |item, key| {
@@ -1154,13 +1667,18 @@ impl Torque {
                                 .size(px(26.))
                                 .when(starred, |el| el.text_color(rgb(ACCENT)))
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| this.toggle_favorite(key.clone(), cx),
+                                    move |this, _, w, cx| {
+                                        this.toggle_favorite(key.clone(), cx);
+                                        this.fields.focus("model", w, cx)
+                                    },
                                 )),
                             ),
                     )
                 },
             )
-            .when(selected && enabled, |item| {
+            // The model menu says what Enter does in its footer instead, so a
+            // row keeps its layout as the cursor passes over it.
+            .when(selected && enabled && menu != Popup::Model, |item| {
                 item.child(kbd(if command && menu == Popup::Mention {
                     "tab"
                 } else {
@@ -1175,6 +1693,30 @@ impl Torque {
                     }
                 }))
             })
+            .into_any_element()
+    }
+
+    /// Records where its parent sits in the window, for the next frame to read.
+    fn spot(&self, slot: usize) -> impl IntoElement + use<> {
+        let spots = self.composer.spots.clone();
+        canvas(
+            move |bounds, _, _| {
+                let mut all = spots.get();
+                all[slot] = bounds;
+                spots.set(all)
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+    /// A press on a chip opens or shuts that chip's own menu. It must not
+    /// also count as a press outside the menu, or the menu would shut on the
+    /// way down and open again on the way up.
+    fn on_chip(&self, at: Point<Pixels>) -> bool {
+        self.composer.spots.get()[..SPOT_FRAME]
+            .iter()
+            .any(|chip| chip.contains(&at))
     }
 
     fn picker(&mut self, width: f32, w: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1201,34 +1743,78 @@ impl Torque {
             return None;
         }
         let rows = self.lines(&items);
-        let state = w.use_state(cx, |_, _| {
-            (menu, String::new(), None, UniformListScrollHandle::new())
+        let state = w.use_state(cx, |_, _| Shown {
+            menu,
+            query: String::new(),
+            choice: None,
+            held: None,
+            resting: true,
+            scroll: UniformListScrollHandle::new(),
         });
-        let scroll = state.update(cx, |(last_menu, last_query, last_choice, scroll), _| {
-            if menu != *last_menu || *last_query != query {
-                if menu == Popup::Model && *last_menu == menu {
-                    self.composer.choice = 0;
+        let (choice, provider, model) = (
+            &mut self.composer.choice,
+            &self.composer.provider,
+            &self.composer.model,
+        );
+        let scroll = state.update(cx, |shown, _| {
+            if menu != shown.menu || shown.query != query {
+                if menu == Popup::Model && shown.menu == menu {
+                    *choice = 0;
                 }
-                *last_query = query;
-                *last_menu = menu;
-                *last_choice = None;
+                // A menu just switched to has its cursor where opening put it.
+                shown.resting = menu != shown.menu;
+                shown.query = query;
+                shown.menu = menu;
+                shown.choice = None;
+                shown.held = None;
             }
-            self.composer.choice = self.composer.choice.min(count.saturating_sub(1));
-            if count > 0 && *last_choice != Some(self.composer.choice) {
+            *choice = (*choice).min(count.saturating_sub(1));
+            if menu == Popup::Model {
+                if shown.choice.is_some_and(|last| last != *choice) {
+                    shown.resting = false;
+                }
+                let on = |held: &Option<Held>, at: usize| {
+                    items
+                        .get(at)
+                        .zip(held.as_ref())
+                        .is_some_and(|(pick, held)| held.is(pick))
+                };
+                if !on(&shown.held, *choice) {
+                    // The rows changed under a cursor nobody moved: it goes
+                    // back to the model in use if it was never moved at all,
+                    // else it follows the row it was on.
+                    if shown.choice == Some(*choice) {
+                        let follow = if shown.resting {
+                            Some(home(&items, provider, model))
+                        } else {
+                            shown
+                                .held
+                                .as_ref()
+                                .and_then(|held| items.iter().position(|pick| held.is(pick)))
+                        };
+                        *choice = follow.unwrap_or(*choice);
+                    }
+                    shown.held = items.get(*choice).and_then(Held::of);
+                }
+            }
+            if count > 0 && shown.choice != Some(*choice) {
                 let line = rows
                     .iter()
-                    .position(|line| matches!(line, Line::Pick(i) if *i == self.composer.choice))
+                    .position(|line| matches!(line, Line::Pick(i) if *i == *choice))
                     .unwrap_or(0);
-                // Keep a section's caption in view with its first model.
-                let line = if line > 0 && matches!(rows[line - 1], Line::Caption(..)) {
+                // Keep a section's caption in view with its first model,
+                // unless the cursor came down onto it: scrolling to the
+                // caption would then stop one row short of the model.
+                let down = shown.choice.is_some_and(|last| last < *choice);
+                let line = if !down && line > 0 && matches!(rows[line - 1], Line::Caption(..)) {
                     line - 1
                 } else {
                     line
                 };
-                scroll.scroll_to_item(line, ScrollStrategy::Nearest);
-                *last_choice = Some(self.composer.choice);
+                shown.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
+                shown.choice = Some(*choice);
             }
-            scroll.clone()
+            shown.scroll.clone()
         });
         let title = match menu {
             Popup::Device => "Run on".to_owned(),
@@ -1246,7 +1832,14 @@ impl Torque {
             .when(menu == Popup::Model && self.busy("models"), |e| {
                 e.child(dim("Refreshing…").text_size(px(11.)))
             })
-            .when(count > 0, |e| {
+            .when(menu == Popup::Model, |e| {
+                e.child(kbd(if cfg!(target_os = "macos") {
+                    "⌘P"
+                } else {
+                    "Ctrl P"
+                }))
+            })
+            .when(count > 0 && menu != Popup::Model, |e| {
                 e.child(
                     dim(format!("{} / {count}", self.composer.choice + 1))
                         .font_family(MONO)
@@ -1254,6 +1847,31 @@ impl Torque {
                         .text_color(rgb(FAINT)),
                 )
             });
+        // What the keys do on the row under the cursor.
+        let hints = (menu == Popup::Model).then(|| {
+            let sideways = match items.get(self.composer.choice) {
+                Some(Pick::Section { .. }) => Some("fold"),
+                Some(Pick::Model {
+                    provider, model, ..
+                }) => self
+                    .model_row(provider, model)
+                    .filter(|row| !row.efforts.is_empty())
+                    .map(|_| "effort"),
+                _ => None,
+            };
+            let take = match items.get(self.composer.choice) {
+                Some(Pick::Section { open: true, .. }) => "fold",
+                Some(Pick::Section { .. }) => "open",
+                Some(Pick::Model { .. } | Pick::CustomModel) => "use",
+                _ => "open",
+            };
+            [("↑↓", "move")]
+                .into_iter()
+                .chain(sideways.map(|hint| ("←→", hint)))
+                .chain([("↵", take), ("esc", "close")])
+                .flat_map(|(key, hint)| [kbd(key), div().mr(px(6.)).child(hint)])
+                .collect::<Vec<_>>()
+        });
         let mut body = glass()
             .id("composer-picker")
             .occlude()
@@ -1265,8 +1883,8 @@ impl Torque {
             .w(px(width))
             .max_h(px(height))
             .rounded(px(24.))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if this.popup.composer() {
+            .on_mouse_down_out(cx.listener(|this, press: &MouseDownEvent, _, cx| {
+                if this.popup.composer() && !this.on_chip(press.position) {
                     this.popup = Popup::None;
                     cx.notify()
                 }
@@ -1274,6 +1892,22 @@ impl Torque {
             .child(header);
         let mut room = height - 46.;
         if menu == Popup::Model {
+            // The search box binds these keys itself; the menu takes them
+            // first and hands back the ones it has no use for.
+            macro_rules! keys {
+                ($($action:ty => $key:literal,)*) => {
+                    body$(.capture_action(cx.listener(|this, _: &$action, w, cx| {
+                        this.picker_key($key, w, cx);
+                    })))*
+                };
+            }
+            body = keys! {
+                MoveUp => "up",
+                MoveDown => "down",
+                MoveLeft => "left",
+                MoveRight => "right",
+                IndentInline => "tab",
+            };
             body = body.child(
                 row()
                     .mx(px(3.))
@@ -1298,7 +1932,7 @@ impl Torque {
                         ),
                     ),
             );
-            room -= 44.;
+            room -= 44. + 28.;
         }
         if count == 0 {
             return Some(
@@ -1314,37 +1948,268 @@ impl Torque {
             );
         }
         let total = rows.len();
+        let tall = room.min(total as f32 * 40.);
+        // Folding a section or narrowing a search resizes the menu smoothly.
+        let tall = if menu == Popup::Model {
+            glide("picker-height", tall, 180, w, cx)
+        } else {
+            tall
+        };
         let list = uniform_list(
             "picker-scroll",
             total,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, w, cx| {
                 range
                     .map(|line| match &rows[line] {
-                        Line::Caption(name, provider) => row()
+                        Line::Caption(name, icon) => row()
                             .h(px(40.))
                             .px(px(9.))
                             .pt(px(14.))
                             .gap(px(7.))
-                            .when(!provider.is_empty(), |el| {
-                                el.child(
-                                    glyph(provider_icon(provider), 12.)
-                                        .text_color(rgb(provider_tone(provider))),
-                                )
-                            })
+                            .children(icon.clone())
                             .child(eyebrow(name))
                             .into_any_element(),
-                        Line::Pick(index) => this
-                            .picker_item(menu, &items[*index], *index, width, cx)
-                            .into_any_element(),
+                        Line::Pick(index) => {
+                            this.picker_item(menu, &items[*index], *index, width, w, cx)
+                        }
                     })
                     .collect()
             }),
         )
         .w_full()
-        .h(px(room.min(total as f32 * 40.)))
+        .h(px(tall))
         .track_scroll(&scroll);
-        Some(body.child(list).into_any_element())
+        Some(
+            body.child(list)
+                .when_some(hints, |body, hints| {
+                    body.child(
+                        row()
+                            .h(px(26.))
+                            .px(px(9.))
+                            .gap(px(5.))
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(rgb(FAINT))
+                            .children(hints),
+                    )
+                })
+                .into_any_element(),
+        )
     }
+
+    /// The effort slider: a small card over its chip.
+    fn effort_popover(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const WIDTH: f32 = 250.;
+        const PAD: f32 = 10.;
+        if self.popup == Popup::Effort && self.effort().is_none() {
+            // The model was swapped for one without levels.
+            self.popup = Popup::None;
+        }
+        let shown = reveal("effort-popover", self.popup == Popup::Effort, 200, w, cx);
+        if shown <= 0.001 {
+            self.composer.effort_drag = false;
+            return None;
+        }
+        let (model, level) = self.effort()?;
+        let count = model.efforts.len();
+        let at = model
+            .efforts
+            .iter()
+            .position(|other| other == level)
+            .unwrap_or(0);
+        let label = effort_label(level).to_owned();
+        let name = self.model_name(&self.composer.provider, &self.composer.model);
+        // The thumb glides from stop to stop; the fill and the dots follow it.
+        let thumb = glide("effort-thumb", at as f32, 160, w, cx);
+        let track = WIDTH - 2. * PAD - 2.;
+        let x = stop_x(thumb, count, track);
+        let spots = self.composer.spots.get();
+        let (frame, chip) = (spots[SPOT_FRAME], spots[SPOT_EFFORT]);
+        // Hung from the chip's left edge, which stays put while the level's
+        // name, and with it the chip's width, changes under the pointer.
+        let left = ((chip.origin.x - frame.origin.x).as_f32() - 6.)
+            .min(frame.size.width.as_f32() - WIDTH)
+            .max(0.);
+        let owner = cx.weak_entity();
+        let refocus = |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+            // A pressed button takes focus; ← and → are read from the message box.
+            this.composer
+                .field
+                .update(cx, |field, cx| field.focus(w, cx))
+        };
+        let slider = div()
+            .relative()
+            .w_full()
+            .h(px(THUMB))
+            .cursor_pointer()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .top(px((THUMB - TRACK) / 2.))
+                    .h(px(TRACK))
+                    .rounded_full()
+                    .bg(rgba(0x00000080))
+                    .border_1()
+                    .border_color(rgba(LINE)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px((THUMB - TRACK) / 2.))
+                    .h(px(TRACK))
+                    .w(px(x + TRACK / 2.))
+                    .rounded_full()
+                    .bg(rgb(ACCENT)),
+            )
+            .children((0..count).map(|stop| {
+                let stop = stop_x(stop as f32, count, track);
+                div()
+                    .absolute()
+                    .left(px(stop - 2.))
+                    .top(px(THUMB / 2. - 2.))
+                    .size(px(4.))
+                    .rounded_full()
+                    .bg(rgba(if stop <= x { 0x0a0b0f73 } else { 0xffffff47 }))
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(x - THUMB / 2.))
+                    .top(px(0.))
+                    .size(px(THUMB))
+                    .rounded_full()
+                    .bg(rgb(0xffffff))
+                    .shadow(glow(0x000000, 0x99)),
+            )
+            .child(
+                // The pointer is followed past the edges of the track, which
+                // an element's own mouse handlers would not do.
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let slide = {
+                            let owner = owner.clone();
+                            move |at: Point<Pixels>, cx: &mut App| {
+                                let x = (at.x - bounds.origin.x).as_f32();
+                                let stop = nearest_stop(x, count, bounds.size.width.as_f32());
+                                let _ =
+                                    owner.update(cx, |this, cx| this.slide_effort(Some(stop), cx));
+                            }
+                        };
+                        let (press, owner) = (slide.clone(), owner.clone());
+                        let held = owner.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && event.button == MouseButton::Left
+                                && bounds.contains(&event.position)
+                            {
+                                press(event.position, cx);
+                                let _ = held.update(cx, |this, _| this.composer.effort_drag = true);
+                                // Focus stays in the message box.
+                                window.prevent_default();
+                                cx.stop_propagation()
+                            }
+                        });
+                        // Both ask whether a drag is on when the event
+                        // arrives: a quick click presses and lets go within
+                        // one frame, before anything is drawn again.
+                        let dragging = owner.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture
+                                && dragging
+                                    .read_with(cx, |this, _| this.composer.effort_drag)
+                                    .unwrap_or(false)
+                            {
+                                slide(event.position, cx)
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ =
+                                    owner.update(cx, |this, _| this.composer.effort_drag = false);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
+        let head = row()
+            .w_full()
+            .gap(px(4.))
+            .child(
+                icon_button("effort-fastest", "Fastest", "zap")
+                    .size(px(30.))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.slide_effort(Some(0), cx);
+                        refocus(this, w, cx)
+                    })),
+            )
+            .child(
+                control("effort-model", "Choose model")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(40.))
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(0.))
+                    .rounded(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ACCENT))
+                            .child(label),
+                    )
+                    .child(
+                        row()
+                            .gap(px(2.))
+                            .child(dim(short(&name, 22)).text_size(px(11.5)))
+                            .child(glyph("chevron-right", 11.).text_color(rgb(FAINT))),
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.popup(Popup::Model, w, cx))),
+            )
+            .child(
+                icon_button("effort-reset", "Reset to default", "rotate-ccw")
+                    .size(px(30.))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.slide_effort(None, cx);
+                        refocus(this, w, cx)
+                    })),
+            );
+        Some(
+            glass()
+                .id("effort-popover")
+                .occlude()
+                .absolute()
+                .left(px(left))
+                .bottom(relative(1.))
+                .mb(px(8. - (1. - shown) * 10.))
+                .opacity(shown)
+                .w(px(WIDTH))
+                .rounded(px(20.))
+                .p(px(PAD))
+                .gap(px(8.))
+                // A press on the card itself must not take focus from the message box.
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation()
+                })
+                .on_mouse_down_out(cx.listener(|this, press: &MouseDownEvent, _, cx| {
+                    if this.popup == Popup::Effort && !this.on_chip(press.position) {
+                        this.popup = Popup::None;
+                        cx.notify()
+                    }
+                }))
+                .child(head)
+                .child(slider)
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn composer_view(
         &mut self,
         width: f32,
@@ -1364,6 +2229,28 @@ impl Torque {
         let provider = self.composer.provider.as_str();
         let model = self.composer.model.as_str();
         let menu_open = self.popup.composer();
+        let effort = self
+            .effort()
+            .map(|(_, level)| effort_label(level).to_owned());
+        let levelled = effort.is_some();
+        if !levelled {
+            // No chip this frame: forget where the last one was.
+            let mut spots = self.composer.spots.get();
+            spots[SPOT_EFFORT] = Bounds::default();
+            self.composer.spots.set(spots);
+        }
+        // Each change of level replays a short pop on the chip's label.
+        let changes = self.composer.effort_changes;
+        let pop = if changes > 0 && levelled {
+            appear(
+                SharedString::from(format!("effort-pop-{changes}")),
+                420,
+                w,
+                cx,
+            )
+        } else {
+            1.
+        };
         let tools = row()
             .w_full()
             .gap(px(if tiny { 0. } else { 2. }))
@@ -1409,6 +2296,7 @@ impl Torque {
             })
             .child(
                 control("model-select", "Choose agent and model")
+                    .relative()
                     .h(px(34.))
                     .pl(px(9.))
                     .pr(px(10.))
@@ -1417,10 +2305,7 @@ impl Torque {
                     .rounded_full()
                     .bg(rgba(TINT))
                     .when(self.popup == Popup::Model, picked)
-                    .child(
-                        glyph(provider_icon(provider), 15.)
-                            .text_color(rgb(provider_tone(provider))),
-                    )
+                    .child(provider_glyph(provider, 15.))
                     .when(!tiny, |e| {
                         e.child(
                             div()
@@ -1438,10 +2323,40 @@ impl Torque {
                         )
                     })
                     .child(glyph("chevron-down", 12.).text_color(rgb(FAINT)))
+                    .child(self.spot(SPOT_MODEL))
                     .on_click(cx.listener(|this, _, w, cx| this.popup(Popup::Model, w, cx))),
             )
+            .when_some(effort, |e, label| {
+                e.child(
+                    control("effort-select", "Choose effort")
+                        .relative()
+                        .h(px(34.))
+                        .px(px(9.))
+                        .gap(px(6.))
+                        .rounded_full()
+                        .text_color(rgb(MUTED))
+                        .when(self.popup == Popup::Effort, picked)
+                        // Not over its own open slider, which says more.
+                        .when(self.popup != Popup::Effort, |e| {
+                            e.tooltip(|w, c| {
+                                Tooltip::new("Effort · ⇧Tab for the next level").build(w, c)
+                            })
+                        })
+                        .child(glyph("gauge", 15.))
+                        .when(!tiny, |e| {
+                            e.child(
+                                rise(div(), pop, 6.)
+                                    .text_color(rgb(blend(ACCENT, TEXT, pop)))
+                                    .child(label),
+                            )
+                        })
+                        .child(self.spot(SPOT_EFFORT))
+                        .on_click(cx.listener(|this, _, w, cx| this.popup(Popup::Effort, w, cx))),
+                )
+            })
             .child(
                 control("executor", "Choose where this runs")
+                    .relative()
                     .h(px(34.))
                     .px(px(9.))
                     .gap(px(6.))
@@ -1450,10 +2365,12 @@ impl Torque {
                     .when(self.popup == Popup::Device, picked)
                     .child(glyph("monitor", 15.))
                     .when(!compact, |e| e.child(short(&device.name, 18)))
+                    .child(self.spot(SPOT_DEVICE))
                     .on_click(cx.listener(|this, _, w, cx| this.popup(Popup::Device, w, cx))),
             )
             .child(space())
-            .when(!compact, |e| {
+            // The effort chip takes the room the key hints had in a narrow composer.
+            .when(!compact && (width >= 800. || !levelled), |e| {
                 e.child(
                     row()
                         .gap(px(5.))
@@ -1535,6 +2452,7 @@ impl Torque {
                     .relative()
                     .w_full()
                     .max_w(px(896.))
+                    .child(self.spot(SPOT_FRAME))
                     .child(
                         pane()
                             .w_full()
@@ -1553,11 +2471,258 @@ impl Torque {
                                     .px(px(13.))
                                     .pt(px(12.))
                                     .pb(px(6.))
+                                    // While the effort slider is open, ← and →
+                                    // move it instead of the caret.
+                                    .capture_action(cx.listener(|this, _: &MoveLeft, _, cx| {
+                                        this.effort_key(-1, cx)
+                                    }))
+                                    .capture_action(cx.listener(|this, _: &MoveRight, _, cx| {
+                                        this.effort_key(1, cx)
+                                    }))
                                     .child(self.composer.field.clone()),
                             )
                             .child(tools),
                     )
-                    .children(self.picker(width, w, cx)),
+                    .children(self.picker(width, w, cx))
+                    .children(self.effort_popover(w, cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Named one by one: a glob would bring in the toolkit's own `test`
+    // attribute in place of the standard one.
+    use super::{
+        Group, Held, ModelRow, Pick, RECENT_KEPT, arrange, blend, effort_in_force, effort_label,
+        effort_step, home, nearest_stop, remember_recent, stop_x,
+    };
+
+    const FOUND: [(&str, &str); 6] = [
+        ("claude", "default"),
+        ("claude", "opus"),
+        ("claude", "haiku"),
+        ("codex", "gpt"),
+        ("omp", "anthropic/sonnet"),
+        ("omp", "openrouter/qwen"),
+    ];
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|key| key.to_string()).collect()
+    }
+    /// The menu as text: `*`, `~` and a space mark Favorites, Recent and a
+    /// provider's own rows; `[key n]` is a heading, `+` when folded.
+    fn outline(picks: &[Pick]) -> Vec<String> {
+        picks
+            .iter()
+            .map(|pick| match pick {
+                Pick::Model {
+                    provider,
+                    model,
+                    group,
+                } => {
+                    let mark = match group {
+                        Group::Favorites => '*',
+                        Group::Recent => '~',
+                        Group::Section => ' ',
+                    };
+                    format!("{mark}{provider}:{model}")
+                }
+                Pick::Section {
+                    key, count, open, ..
+                } => format!("[{key} {count}]{}", if *open { "" } else { "+" }),
+                _ => "?".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn favorites_then_recent_then_every_provider() {
+        let favorites = keys(&["codex:gpt", "gone:model"]);
+        let recent = keys(&["claude:haiku", "codex:gpt", "omp:openrouter/qwen"]);
+        let picks = arrange(&FOUND, &favorites, &recent, &[], false);
+        assert_eq!(
+            outline(&picks),
+            [
+                "*codex:gpt",
+                "~claude:haiku",
+                "~omp:openrouter/qwen",
+                "[claude 3]",
+                " claude:default",
+                " claude:opus",
+                " claude:haiku",
+                "[codex 1]",
+                " codex:gpt",
+                "[omp/anthropic 1]",
+                " omp:anthropic/sonnet",
+                "[omp/openrouter 1]",
+                " omp:openrouter/qwen",
+            ]
+        );
+    }
+    #[test]
+    fn recent_lists_five_that_are_on_offer() {
+        let found = (0..9)
+            .map(|n| ("claude", ["a", "b", "c", "d", "e", "f", "g", "h", "i"][n]))
+            .collect::<Vec<_>>();
+        let recent = keys(&[
+            "claude:a",
+            "claude:zz",
+            "claude:b",
+            "claude:c",
+            "claude:d",
+            "claude:e",
+            "claude:f",
+            "claude:g",
+        ]);
+        let picks = arrange(&found, &keys(&["claude:b"]), &recent, &[], false);
+        let listed = outline(&picks)
+            .into_iter()
+            .filter(|row| row.starts_with('~'))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            [
+                "~claude:a",
+                "~claude:c",
+                "~claude:d",
+                "~claude:e",
+                "~claude:f"
+            ]
+        );
+    }
+    #[test]
+    fn a_folded_section_keeps_its_heading_and_count() {
+        let folded = keys(&["claude", "omp/openrouter"]);
+        let picks = arrange(&FOUND, &[], &[], &folded, false);
+        assert_eq!(
+            outline(&picks),
+            [
+                "[claude 3]+",
+                "[codex 1]",
+                " codex:gpt",
+                "[omp/anthropic 1]",
+                " omp:anthropic/sonnet",
+                "[omp/openrouter 1]+",
+            ]
+        );
+    }
+    #[test]
+    fn a_search_lists_matches_inside_folded_sections() {
+        let matches = [("omp", "openrouter/qwen"), ("claude", "opus")];
+        let picks = arrange(
+            &matches,
+            &keys(&["claude:opus"]),
+            &keys(&["claude:opus"]),
+            &keys(&["claude", "omp/openrouter"]),
+            true,
+        );
+        // Best match first, no Favorites or Recent, no headings to fold.
+        assert_eq!(outline(&picks), [" omp:openrouter/qwen", " claude:opus"]);
+    }
+    #[test]
+    fn the_cursor_starts_on_the_model_in_use() {
+        let recent = keys(&["claude:haiku"]);
+        let picks = arrange(&FOUND, &[], &recent, &[], false);
+        // Its first listing, which is the one under Recent.
+        assert_eq!(home(&picks, "claude", "haiku"), 0);
+        assert_eq!(home(&picks, "claude", "opus"), 3);
+        // Folded away: the heading that would open it.
+        let picks = arrange(&FOUND, &[], &[], &keys(&["omp/openrouter"]), false);
+        assert_eq!(outline(&picks)[8], "[omp/openrouter 1]+");
+        assert_eq!(home(&picks, "omp", "openrouter/qwen"), 8);
+        assert_eq!(home(&picks, "agy", "gemini"), 0);
+    }
+    #[test]
+    fn a_row_is_found_again_after_the_rows_change() {
+        let before = arrange(&FOUND, &[], &[], &[], false);
+        let held = Held::of(&before[2]).unwrap();
+        // Starring another model puts a row above it.
+        let after = arrange(&FOUND, &keys(&["codex:gpt"]), &[], &[], false);
+        assert_eq!(outline(&before)[2], " claude:opus");
+        assert_eq!(after.iter().position(|pick| held.is(pick)), Some(3));
+        // The same model under Favorites is a different row.
+        let starred = arrange(&FOUND, &keys(&["claude:opus"]), &[], &[], false);
+        assert!(!held.is(&starred[0]));
+        assert!(held.is(&starred[3]));
+    }
+    #[test]
+    fn a_model_id_may_hold_a_colon() {
+        let found = [("omp", "openrouter/deepseek-flash:free")];
+        let key = keys(&["omp:openrouter/deepseek-flash:free"]);
+        let picks = arrange(&found, &key, &[], &[], false);
+        assert_eq!(outline(&picks)[0], "*omp:openrouter/deepseek-flash:free");
+    }
+    #[test]
+    fn recent_models_are_newest_first_without_repeats() {
+        let mut recent = keys(&["a:1", "b:2", "c:3"]);
+        remember_recent(&mut recent, "b:2".into());
+        assert_eq!(recent, ["b:2", "a:1", "c:3"]);
+        for n in 0..20 {
+            remember_recent(&mut recent, format!("m:{n}"));
+        }
+        assert_eq!(recent.len(), RECENT_KEPT);
+        assert_eq!(recent[0], "m:19");
+        assert!(!recent.contains(&"b:2".to_owned()));
+    }
+
+    fn model(efforts: &[&str], effort: &str) -> ModelRow {
+        ModelRow {
+            efforts: keys(efforts),
+            effort: effort.into(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn effort_steps_stop_at_the_ends_unless_wrapping() {
+        let levels = keys(&["low", "medium", "high"]);
+        assert_eq!(effort_step(&levels, "low", 1, false), Some("medium"));
+        assert_eq!(effort_step(&levels, "high", 1, false), Some("high"));
+        assert_eq!(effort_step(&levels, "low", -1, false), Some("low"));
+        assert_eq!(effort_step(&levels, "high", 1, true), Some("low"));
+        assert_eq!(effort_step(&levels, "low", -1, true), Some("high"));
+        assert_eq!(effort_step(&levels, "max", 1, true), None);
+        assert_eq!(effort_step(&[], "low", 1, true), None);
+    }
+    #[test]
+    fn effort_falls_back_to_the_default_then_the_middle() {
+        let row = model(&["low", "medium", "high", "xhigh"], "high");
+        let chosen = |level: &str| effort_in_force(&row, Some(&level.to_owned()));
+        assert_eq!(chosen("low"), Some("low"));
+        // A level the model no longer offers is not kept.
+        assert_eq!(chosen("max"), Some("high"));
+        assert_eq!(effort_in_force(&row, None), Some("high"));
+        let unnamed = model(&["low", "medium", "high"], "");
+        assert_eq!(effort_in_force(&unnamed, None), Some("medium"));
+        assert_eq!(effort_in_force(&model(&[], "high"), None), None);
+    }
+    #[test]
+    fn effort_names() {
+        assert_eq!(effort_label("xhigh"), "Extra High");
+        assert_eq!(effort_label("minimal"), "Minimal");
+        assert_eq!(effort_label("turbo"), "turbo");
+    }
+    #[test]
+    fn the_slider_snaps_to_the_nearest_stop() {
+        // Four stops on a 222 px track: at 11, 77.67, 144.33 and 211.
+        let width = 222.;
+        assert_eq!(stop_x(0., 4, width), 11.);
+        assert_eq!(stop_x(3., 4, width), 211.);
+        assert_eq!(nearest_stop(-40., 4, width), 0);
+        assert_eq!(nearest_stop(44., 4, width), 0);
+        assert_eq!(nearest_stop(45., 4, width), 1);
+        assert_eq!(nearest_stop(150., 4, width), 2);
+        assert_eq!(nearest_stop(900., 4, width), 3);
+        // Every stop is the nearest one to where it is drawn.
+        for stop in 0..6 {
+            assert_eq!(nearest_stop(stop_x(stop as f32, 6, width), 6, width), stop);
+        }
+        assert_eq!(nearest_stop(100., 1, width), 0);
+        assert_eq!(stop_x(0., 1, width), 11.);
+    }
+    #[test]
+    fn colours_blend_by_channel() {
+        assert_eq!(blend(0xff0000, 0x0000ff, 0.), 0xff0000);
+        assert_eq!(blend(0xff0000, 0x0000ff, 1.), 0x0000ff);
+        assert_eq!(blend(0x000000, 0xffffff, 0.5), 0x808080);
     }
 }

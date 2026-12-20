@@ -25,6 +25,7 @@ export type MeshHooks = {
   error: (message: string) => void
 }
 type Pending = { to: string; resolve: (value: unknown) => void; reject: (err: Error) => void }
+type Folder = { project: Project; path: string }
 export class Mesh {
   readonly profile: Profile
   readonly actor: Actor
@@ -56,6 +57,7 @@ export class Mesh {
     this.namespace = profileKey(`${this.actor.user.id}:${settings.hub}`)
     this.local = new Ledger(new Store(join(profile.directory, `local-${this.actor.user.id}.sqlite`), profile.key))
     this.local.register(this.actor, hardware)
+    this.shareFolders()
     this.devices = [{ ...hardware, login: this.actor.user.login, online: true }]
     if (settings.identity && settings.credential && settings.hub)
       this.online = new Connection(
@@ -65,6 +67,27 @@ export class Mesh {
         settings.identity.id,
         settings.deviceKey
       )
+  }
+  // A folder opened on this device belongs to the device, not to the account
+  // that opened it: every account lists it, each with its own conversations.
+  private shareFolders() {
+    const { store } = this.profile
+    const user = this.actor.user
+    const own = this.local.execute(this.actor, { op: 'list' }).catalog!.filter((p) => p.local)
+    if (!store.get('folders:seen', String(user.id))) {
+      // The first time as this account, what it had opened becomes everyone's.
+      for (const { id, name } of own) {
+        const path = store.get<string>(`workspace:${user.id}:${id}`, 'root')
+        if (path && !store.get('folders', id))
+          store.put('folders', id, { project: { id, name, role: 'owner', local: true }, path })
+      }
+      store.put('folders:seen', String(user.id), true)
+    } else for (const { id } of own) if (!store.get('folders', id)) this.local.removeLocal(user, id)
+    for (const { value } of store.changes<Folder>('folders')) {
+      if (own.some((p) => p.id === value.project.id)) continue
+      this.local.addLocal(user, value.project)
+      store.put(this.workspace(value.project), 'root', value.path)
+    }
   }
   private merge(shared: Project[], local: Project[]) {
     const next = this.online ? [...local.filter((p) => p.local), ...shared] : local
@@ -93,6 +116,7 @@ export class Mesh {
   }
   addLocal(project: Project, path: string) {
     this.local.addLocal(this.actor.user, project)
+    this.profile.store.put('folders', project.id, { project, path })
     this.merge(
       this.catalog.filter((p) => !p.local),
       this.local.execute(this.actor, { op: 'list' }).catalog!
@@ -103,6 +127,7 @@ export class Mesh {
   }
   removeLocal(key: string) {
     this.local.removeLocal(this.actor.user, key)
+    this.profile.store.remove('folders', key)
     this.merge(
       this.catalog.filter((p) => !p.local),
       this.local.execute(this.actor, { op: 'list' }).catalog!

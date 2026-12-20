@@ -1,4 +1,4 @@
-import type { HarnessRequest, Inspection, Picture } from '../types.ts'
+import type { Effort, HarnessRequest, Inspection, Picture } from '../types.ts'
 import type { Steering } from './loop/steering.ts'
 
 export type Schema = Record<string, unknown>
@@ -33,7 +33,7 @@ export type ModelRequest = {
   tools: Pick<Tool, 'name' | 'description' | 'inputSchema'>[]
   signal: AbortSignal
   delta(text: string): void
-  effort?: 'low' | 'medium' | 'high'
+  effort?: Effort
 }
 export type Model = { name: string; context: number; complete(request: ModelRequest): Promise<Completion> }
 export type DirectRequest = Omit<HarnessRequest, 'mcp'> & {
