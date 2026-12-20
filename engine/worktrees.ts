@@ -9,6 +9,7 @@ import type { Room } from './room.ts'
 import type { Broadcast, Mesh } from './mesh.ts'
 import { Environments } from './environments.ts'
 import { seedEnv } from './vault/index.ts'
+import { guarded } from './openfiles.ts'
 
 // What Torque knows about a worktree it gave a branch: where a merge or pull
 // request goes, and the pull request already opened from it.
@@ -48,7 +49,7 @@ export class Worktrees {
   }
   // A worktree removed outside Torque must not strand its conversation: the
   // branch keeps its commits and work continues from the project folder.
-  private located(room: Room, thread = room.selected) {
+  located(room: Room, thread = room.selected) {
     const path = room.bound(thread)
     if (!path || existsSync(path)) return path || room.root
     const kept = this.info(room, path)?.branch
@@ -243,7 +244,7 @@ export class Worktrees {
     }
     this.unbind(room, path)
   }
-  async browse(room: Room, path: string, open: boolean, query = '') {
+  async browse(room: Room, path: string, open: boolean, query = '', id = '') {
     const cwd = this.located(room)
     const project = room.project.id
     const hosted = () => {
@@ -252,8 +253,14 @@ export class Worktrees {
       return [this.token, repo.fullName, path, repo.defaultBranch] as const
     }
     if (open) {
-      const content = cwd ? await git.readFile(cwd, path) : await github.file(...hosted())
-      if (this.mesh.active === room) this.send('file', { project, content })
+      try {
+        const content = cwd ? await git.readFile(cwd, path) : await github.file(...hosted())
+        if (content.text && guarded(path, content.text)) content.guarded = true
+        if (this.mesh.active === room) this.send('file', { project, id, cwd, content })
+      } catch (error) {
+        if (this.mesh.active === room)
+          this.send('file', { project, id, cwd, content: { path, error: (error as Error).message } })
+      }
       return
     }
     // Search needs the local index: without a checkout there is nothing to match.

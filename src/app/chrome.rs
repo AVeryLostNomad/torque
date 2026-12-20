@@ -1546,7 +1546,7 @@ impl Torque {
                 el.child(dim("Nothing matches.").p(px(9.)))
             })
     }
-    fn topbar(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    fn topbar(&self, width: f32, w: &mut Window, cx: &mut Context<Self>) -> Div {
         // The tools never give way; the breadcrumb sheds detail as space runs out.
         let compact = width < 780.;
         let tiny = width < 500.;
@@ -1678,6 +1678,9 @@ impl Torque {
                     .when(busy && !self.dock, |e| e.text_color(rgb(MINT)))
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_dock(w, cx))),
             );
+            if !self.readonly() {
+                tools = tools.child(self.run_button(width, w, cx));
+            }
         }
         pane()
             .flex_row()
@@ -2033,6 +2036,10 @@ impl Torque {
             cx.notify();
             return;
         }
+        if self.popup == Popup::Context {
+            self.picker_key("escape", w, cx);
+            return;
+        }
         if self.popup != Popup::None {
             self.popup = Popup::None;
             cx.notify();
@@ -2100,9 +2107,15 @@ impl Render for Torque {
                 _ => 250.,
             };
         }
+        // Leave room for the file toolbar and several lines of code above a pinned terminal.
+        let reserve = if dock_pinned && self.file_visible() {
+            390.
+        } else {
+            260.
+        };
         let dock_height = self
             .dock_height
-            .min(viewport.height.as_f32() - TOP - 260.)
+            .min(viewport.height.as_f32() - TOP - reserve)
             .max(120.);
         // The slideouts are clipped tracks: each card keeps its final size
         // and is revealed, so nothing inside reflows while it moves.
@@ -2145,7 +2158,7 @@ impl Render for Torque {
         } else {
             center.flex_1()
         };
-        center = center.child(self.topbar(content, cx));
+        center = center.child(self.topbar(content, w, cx));
         if announcing > 0.001
             && let Some(release) = &self.last_release
         {
@@ -2156,9 +2169,12 @@ impl Render for Torque {
             ));
         }
         if self.project().is_some() {
-            center = center.child(self.conversation(content, w, cx));
+            let flight = self.send_motion(w, cx);
+            center = center.child(self.conversation_or_file(content, w, cx));
             if !self.readonly() {
-                center = center.child(self.composer_view(content, w, cx));
+                center = center
+                    .child(self.composer_view(content, w, cx))
+                    .children(flight);
             }
             if dock_track > 0.5 && dock_pinned {
                 center = center.child(
@@ -2346,6 +2362,9 @@ impl Render for Torque {
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
                 let key = ev.keystroke.key.as_str();
                 if key == "escape" {
+                    if this.file_escape(w, cx) {
+                        return;
+                    }
                     this.escape(w, cx);
                     cx.stop_propagation()
                 } else if this.popup == Popup::Mention {
@@ -2393,6 +2412,7 @@ impl Render for Torque {
             .child(haze(0.04, 0.94, 0xb400ff, 0x42))
             .child(body)
             .children(slideover)
+            .children(self.link_card(w, cx))
             .children(self.project_menu(w, cx))
             .children(self.changelog_card(side, w, cx))
             .children(self.overlay(w, cx))

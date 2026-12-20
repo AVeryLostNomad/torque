@@ -2,6 +2,8 @@ name: Publish Torque
 
 on:
   push:
+    branches: [main]
+    paths: ['package.json']
     tags: ['v*']
   workflow_dispatch:
 
@@ -17,7 +19,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  prepare:
+  version:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -29,7 +31,9 @@ jobs:
         name: Check release version and source ref
         env:
           GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
         run: |
+          set -o pipefail
           version=$(node -p "require('./package.json').version")
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tag="v$version"
@@ -37,11 +41,34 @@ jobs:
             echo "::error::Run from main or push $tag to match package.json."
             exit 1
           fi
-          if gh release view "$tag" >/dev/null 2>&1; then
+          # Compare the two ends of a push, not just its last commit. A manual
+          # run can still retry a failed publication without another bump.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && ! "$BEFORE" =~ ^0+$ ]]; then
+            previous=$(gh api "repos/$GITHUB_REPOSITORY/contents/package.json?ref=$BEFORE" \
+              -H 'Accept: application/vnd.github.raw+json' | jq -er '.version')
+            if [[ "$previous" == "$version" ]]; then exit 0; fi
+          fi
+          # Only a missing release means we can publish. Fail on other API errors.
+          if error=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --silent 2>&1); then
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then exit 0; fi
             echo "::error::Release $tag already exists. Bump the version before publishing again."
+            exit 1
+          elif [[ "$error" != *"(HTTP 404)"* ]]; then
+            echo "::error::Could not check release $tag: $error"
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    needs: version
+    if: needs.version.outputs.tag != ''
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ env.BUN_VERSION }}

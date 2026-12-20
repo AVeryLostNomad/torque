@@ -161,12 +161,12 @@ export class Outputs {
   }
   // A job is listed in the terminal of the device that asked for it, named
   // after the device it runs on.
-  private open(room: Room, thread: string, source: string, device: string, tag = '') {
+  private open(room: Room, thread: string, source: string, device: string, tag = '', cwd = '') {
     const key = id()
     const job: Job = { room, thread, source, output: '', abort: new AbortController() }
     for (const [old, past] of this.jobs) if (this.jobs.size >= 12 && past.exit !== undefined) this.jobs.delete(old)
     this.jobs.set(key, job)
-    this.send('job', { id: key, project: room.project.id, thread, source, device, tag })
+    this.send('job', { id: key, project: room.project.id, thread, source, device, tag, cwd })
     const append = (text: string) => {
       job.output = (job.output + text).slice(-180_000)
       this.send('terminal', { id: key, text })
@@ -174,7 +174,7 @@ export class Outputs {
     return { key, job, append }
   }
   private launch(room: Room, thread: string, cwd: string, source: string, options: RunOptions) {
-    const { key, job, append } = this.open(room, thread, source, this.mesh.actor.deviceId, options.tag)
+    const { key, job, append } = this.open(room, thread, source, this.mesh.actor.deviceId, options.tag, cwd)
     const signal = options.signal ? AbortSignal.any([job.abort.signal, options.signal]) : job.abort.signal
     const output = (text: string) => {
       append(text)

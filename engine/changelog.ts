@@ -144,6 +144,38 @@ export function parse(markdown: string): Release[] {
   return bound(releases)
 }
 
+/** Keep the source, not the parsed bullets: the author's Markdown and line
+ * wrapping should survive both editing and sealing. */
+export function pending(text: string) {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n'
+  const lines = text.split(/\r?\n/)
+  const at = lines.findIndex((line) => /^##\s+\[?unreleased\]?\s*#*\s*$/i.test(line.trim()))
+  if (at < 0) throw Error(`CHANGELOG.md has no "## ${unreleased}" heading.`)
+  let end = at + 1
+  let fence = ''
+  for (; end < lines.length; end++) {
+    const body = lines[end].trim()
+    const marker = /^(?:```+|~~~+)/.exec(body)?.[0]
+    if (fence) {
+      if (marker?.startsWith(fence)) fence = ''
+    } else if (marker) fence = marker
+    else if (/^##?\s/.test(body)) break
+  }
+  return {
+    written: lines.slice(at + 1, end).join('\n').replace(/^\n+|\n+$/g, ''),
+    seal(version: string, date: string, body: string) {
+      // A stray version heading or an open fence/comment could hide older notes.
+      if (/^\s*(?:>\s*)?##?\s/m.test(body))
+        throw Error('Use ### for groups. The version heading is added for you.')
+      const block = `## ${version} — ${date}\n\n${body}`
+      const [release, after] = parse(`${block}\n\n## ${unreleased}`)
+      if (!release.sections.length) throw Error('Write at least one entry before sealing the release.')
+      if (!after) throw Error('Close any unfinished code fence or HTML comment before sealing the release.')
+      return [...lines.slice(0, at + 1), '', ...block.split('\n'), '', ...lines.slice(end)].join(eol)
+    },
+  }
+}
+
 const Published = z.object({
   releases: z.array(
     z.object({

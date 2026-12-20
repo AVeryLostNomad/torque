@@ -20,6 +20,7 @@ impl Fields {
             ("repo", "Find a repository"),
             ("commit", "Message"),
             ("fileFilter", "Filter files"),
+            ("fileAsk", "Describe a change…"),
             ("envKey", "NAME"),
             ("envValue", "value"),
             ("client", "OAuth client ID"),
@@ -34,6 +35,7 @@ impl Fields {
             ("f4", ""),
             ("f5", ""),
             ("integration", "Find a provider"),
+            ("refill", "Optional · e.g. 10.00"),
             ("roleModel", "provider/model"),
             ("assistModel", "Search models"),
             ("runnable", "Filter commands"),
@@ -41,6 +43,7 @@ impl Fields {
             ("harnessProfile", "Path to a profile folder"),
             ("switch", "Search"),
             ("model", "Search models"),
+            ("context", "Search files, repositories, machines and cards"),
             ("action", "Name this script"),
             ("login", "GitHub username"),
             ("url", "http://localhost:3000"),
@@ -57,6 +60,10 @@ impl Fields {
                 &field,
                 window,
                 move |this, _, event, window, cx| match event {
+                    InputEvent::Change if key == "context" && this.popup == Popup::Context => {
+                        this.search_context(&this.fields.get(key, cx), cx);
+                        cx.notify();
+                    }
                     InputEvent::Change => cx.notify(),
                     InputEvent::PressEnter { .. } => this.submit_field(key, window, cx),
                     _ => {}

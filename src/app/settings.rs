@@ -39,9 +39,19 @@ impl Torque {
             self.fields
                 .dress(key, prompt, field.secret, field.value.clone(), w, cx);
         }
+        let refill = id == "openrouter" && integration.connected;
+        if refill {
+            let value = self
+                .prefs()
+                .openrouter_refill_cents
+                .map(|n| format!("{}.{:02}", n / 100, n % 100))
+                .unwrap_or_default();
+            self.fields.set("refill", value, w, cx);
+        }
         self.account.setup = Some(id);
         self.account.adding = false;
-        self.fields.focus(SLOTS[0], w, cx);
+        self.fields
+            .focus(if refill { "refill" } else { SLOTS[0] }, w, cx);
         cx.notify();
     }
     /// Enter in the provider search takes the first match.
@@ -97,8 +107,20 @@ impl Torque {
             commands.push(json!({"op":"apiKey","name":field.name,"value":value}));
         }
         if commands.is_empty() {
-            self.notify("Enter a value to save.", true, cx);
-            return;
+            if integration.id != "openrouter" || !integration.connected {
+                self.notify("Enter a value to save.", true, cx);
+                return;
+            }
+            let Ok(cents) = usage::refill_cents(&self.fields.get("refill", cx)) else {
+                self.notify(
+                    "Enter a positive dollar amount, or leave it blank.",
+                    true,
+                    cx,
+                );
+                return;
+            };
+            self.update_prefs(|p| p.openrouter_refill_cents = cents, cx);
+            self.notify("Usage reminder saved on this device.", false, cx);
         }
         for key in SLOTS {
             self.fields.set(key, "", w, cx);
@@ -736,6 +758,14 @@ impl Torque {
                 .child(eyebrow(&field.label))
                 .child(self.fields.input(key));
         }
+        if integration.id == "openrouter" && integration.connected {
+            card = card
+                .child(eyebrow("Auto-refill threshold · USD"))
+                .child(self.fields.input("refill"))
+                .child(dim(
+                    "Copy the threshold from OpenRouter to track it here. This doesn’t change billing. Replacing the key clears this reminder.",
+                ));
+        }
         if integration.fields.is_empty() {
             return card.child(row().justify_end().child(
                 button("close-setup", "Done", "check").on_click(cx.listener(|this, _, _, cx| {
@@ -922,7 +952,7 @@ impl Torque {
                     .gap(px(3.))
                     .child(heading("Simple completions & suggestions"))
                     .child(dim(
-                        "A small, fast model names conversations, suggests and drafts terminal commands, and spots what a project can run. It answers one short question at a time, without tools.",
+                        "A small model names conversations, suggests and drafts terminal commands, finds runnable tasks and drafts release notes. It answers one short question at a time, without tools.",
                     )),
             )
             .child(current);
@@ -991,7 +1021,10 @@ impl Torque {
                 }),
             )
             .w_full()
-            .h(px(tall));
+            .h(px(tall))
+            .when(count > 8, |list| {
+                list.on_scroll(|_, _, cx| cx.stop_propagation())
+            });
             section = section.child(unfold(
                 "assist-list-fold",
                 listing,
@@ -1121,17 +1154,16 @@ impl Torque {
         );
         let listing = reveal("integration-list", adding, 280, w, cx);
         if listing > 0.001 {
-            let mut choices = col()
-                .id("integration-choices")
+            let mut choices = nested_scroll(col(), "integration-choices", w, cx)
                 .gap(px(2.))
-                .max_h(px(300.))
-                .overflow_y_scroll();
+                .max_h(px(300.));
             for integration in &available {
                 let id = integration.id.clone();
                 // `option` with a logo where its stock glyph would be.
                 choices = choices.child(
                     control(format!("integration-{id}"), integration.title.clone())
                         .w_full()
+                        .flex_shrink_0()
                         .h(px(38.))
                         .px(px(9.))
                         .gap(px(9.))

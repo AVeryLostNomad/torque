@@ -1,4 +1,4 @@
-use super::{chat::code, *};
+use super::*;
 use gpui::component::{
     Sizable as _,
     diff::{DiffFile, DiffParseOptions, DiffState},
@@ -24,12 +24,9 @@ pub(super) struct Files {
     pub expanded: HashSet<String>,
     pub loading: HashSet<String>,
     pub matches: Option<Vec<FileEntry>>,
-    pub open: Option<Content>,
     pub selected: String,
     /// The filter text the engine was last asked about; '' while unfiltered.
     query: String,
-    /// `open` outlives this flag so the preview can slide back out.
-    previewing: bool,
     scroll: ScrollHandle,
 }
 pub(super) struct DiffView {
@@ -111,21 +108,15 @@ impl Torque {
         self.files = Files::default();
         self.vault = Vault::default();
     }
-    /// A diff or a file needs more room than the lists that lead to it.
+    /// A diff needs more room than the list that led to it.
     pub(super) fn reading(&self) -> bool {
-        match self.panel {
-            Panel::Source => self.git.viewing,
-            Panel::Files => self.files.previewing,
-            _ => false,
-        }
+        self.panel == Panel::Source && self.git.viewing
     }
-    /// Esc leaves a diff or file preview before it closes the panel.
     pub(super) fn step_back(&mut self) -> bool {
-        match self.panel {
-            Panel::Source if self.git.viewing => self.git.viewing = false,
-            Panel::Files if self.files.previewing => self.files.previewing = false,
-            _ => return false,
+        if !self.reading() {
+            return false;
         }
+        self.git.viewing = false;
         true
     }
     /// Requests the data a panel shows. Safe to call for any panel.
@@ -160,11 +151,6 @@ impl Torque {
                 if self.git.data.is_some() {
                     self.issue(json!({"op":"git"}), cx);
                 }
-                if self.files.previewing
-                    && let Some(path) = self.files.open.as_ref().map(|c| c.path.clone())
-                {
-                    self.issue(json!({"op":"file","path":path}), cx);
-                }
                 self.load_panel(panel, window, cx);
             }
             Panel::Source => {
@@ -193,11 +179,6 @@ impl Torque {
             // Answers to superseded queries arrive late; only the current one counts.
             self.files.matches = Some(entries);
         }
-    }
-    pub(super) fn on_file(&mut self, content: Content, _: &mut Context<Self>) {
-        self.files.selected = content.path.clone();
-        self.files.open = Some(content);
-        self.files.previewing = true;
     }
     pub(super) fn on_diff(
         &mut self,
@@ -357,7 +338,7 @@ impl Torque {
                 .on_click(cx.listener(|this, _, w, cx| this.open_panel(Panel::Closed, w, cx))),
         );
         let child = match panel {
-            Panel::Files => self.file_panel(width, w, cx),
+            Panel::Files => self.file_panel(w, cx),
             Panel::Source => self.git_panel(w, cx),
             Panel::Settings => self.settings(w, cx),
             Panel::People => self.people_panel(cx),
@@ -512,7 +493,7 @@ fn more(hidden: usize) -> Div {
 fn split_path(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
-fn file_icon(name: &str) -> &'static str {
+pub(super) fn file_icon(name: &str) -> &'static str {
     if name.starts_with(".env") {
         return "file-key";
     }

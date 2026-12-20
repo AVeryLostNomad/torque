@@ -69,9 +69,27 @@ impl Torque {
         }
         cx.notify();
     }
-    pub(super) fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
-        self.issue(json!({"op":"file","path":path}), cx);
-        self.files.selected = path;
+    pub(in crate::app) fn reveal_folder(
+        &mut self,
+        path: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dock && !self.prefs().dock_pinned {
+            self.toggle_dock(w, cx);
+        }
+        self.fields.set("fileFilter", "", w, cx);
+        self.filter_files(cx);
+        self.files.selected.clone_from(&path);
+        let mut parent = path.as_str();
+        loop {
+            self.files.expanded.insert(parent.to_owned());
+            let Some((next, _)) = parent.rsplit_once('/') else {
+                break;
+            };
+            parent = next;
+        }
+        self.open_panel(Panel::Files, w, cx);
     }
     /// Rows the tree would draw with every expanded folder fully listed.
     fn visible_rows(&self, dir: &str) -> usize {
@@ -84,12 +102,7 @@ impl Torque {
                     .sum::<usize>()
         })
     }
-    pub(super) fn file_panel(
-        &self,
-        width: f32,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn file_panel(&self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let typed = self.fields.get("fileFilter", cx);
         let filtering = !typed.trim().is_empty();
         // The field only re-renders on change, so the query follows it from here.
@@ -100,33 +113,7 @@ impl Torque {
                 }
             });
         }
-        let shown = reveal(
-            "file-previewing",
-            self.files.previewing && self.files.open.is_some(),
-            280,
-            w,
-            cx,
-        );
-        let mut stage = div()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .relative()
-            .overflow_hidden();
-        if shown < 0.999 {
-            stage = stage
-                .child(layer(-28. * shown, 1. - shown).child(self.file_browser(filtering, w, cx)));
-        }
-        if shown > 0.001
-            && let Some(content) = &self.files.open
-        {
-            stage = stage.child(
-                layer(48. * (1. - shown), shown)
-                    .occlude()
-                    .child(self.file_preview(content, width, cx)),
-            );
-        }
-        stage.into_any_element()
+        self.file_browser(filtering, w, cx).into_any_element()
     }
     fn file_browser(&self, filtering: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let local = !self.workspace.cwd.is_empty();
@@ -384,7 +371,7 @@ impl Torque {
                 .child(body)
                 .into_any_element();
         }
-        let selected = !dir && entry.path == self.files.selected;
+        let selected = entry.path == self.files.selected;
         let path = entry.path.clone();
         control(format!("tree-{}", entry.path), entry.name.clone())
             .w_full()
@@ -396,12 +383,28 @@ impl Torque {
             .aria_selected(selected)
             .when(selected, |el| picked(el).text_color(rgb(FG)))
             .children(guides(depth, 1.))
+            .when(dir && selected, |el| {
+                el.child(
+                    canvas(
+                        |bounds, w, cx| {
+                            let seen =
+                                w.use_keyed_state("folder-reveal", cx, |_, _| Cell::new(false));
+                            if !seen.read(cx).replace(true) {
+                                w.request_autoscroll(bounds);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .child(body)
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, w, cx| {
                 if dir {
                     this.toggle_dir(path.clone(), cx)
                 } else {
-                    this.open_file(path.clone(), cx)
+                    this.open_file_at(path.clone(), None, w, cx)
                 }
             }))
             .into_any_element()
@@ -448,99 +451,14 @@ impl Torque {
                             .child(dir.to_owned()),
                     )
                     .when_some(mark, |el, mark| el.child(mark.badge()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_file(path.clone(), cx))),
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.open_file_at(path.clone(), None, w, cx)
+                    })),
             );
         }
         if matches.len() > LIMIT {
             list = list.child(more(matches.len() - LIMIT));
         }
         list
-    }
-    fn file_preview(&self, content: &Content, width: f32, cx: &mut Context<Self>) -> Div {
-        let (_, name) = split_path(&content.path);
-        let path = content.path.clone();
-        let note = |text: &'static str| dim(text).text_color(rgb(FAINT));
-        let mut body = col()
-            .id("file-preview")
-            .flex_1()
-            .w_full()
-            .overflow_y_scroll()
-            .p(px(14.))
-            .pb(px(28.))
-            .gap(px(10.));
-        if let Some(photo) = &content.image {
-            body = body.child(self.image_tile("file-tile".into(), photo, width - 32., 560., cx));
-        } else if let Some(text) = &content.text {
-            if content.truncated {
-                body = body.child(note("Large file · preview truncated"));
-            }
-            body = if text.is_empty() {
-                body.child(note("Empty file"))
-            } else {
-                body.child(code("file-body".into(), text))
-            };
-        } else {
-            body = body.child(note(
-                "Binary file. Reveal it in the file manager to open it.",
-            ));
-        }
-        col()
-            .size_full()
-            .child(
-                row()
-                    .h(px(40.))
-                    .flex_shrink_0()
-                    .px(px(6.))
-                    .gap(px(6.))
-                    .child(
-                        icon_button("close-file", "Back to files", "arrow-left")
-                            .size(px(28.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.files.previewing = false;
-                                cx.notify()
-                            })),
-                    )
-                    .child(glyph(file_icon(name), 14.).text_color(rgb(FAINT)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .font_family(MONO)
-                            .text_size(px(11.5))
-                            .text_color(rgb(TEXT))
-                            .child(content.path.clone()),
-                    )
-                    // A Torque Script file runs from here, in the terminal.
-                    .when_some(
-                        content
-                            .text
-                            .clone()
-                            .filter(|text| name.ends_with(".trs") && !text.trim().is_empty()),
-                        |el, source| {
-                            el.child(
-                                button("run-file", "Run", "play")
-                                    .h(px(28.))
-                                    .text_color(rgb(ACCENT))
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        if !this.dock {
-                                            this.toggle_dock(w, cx)
-                                        }
-                                        let device = this.console.device.clone();
-                                        this.run_script(source.clone(), device, String::new(), cx)
-                                    })),
-                            )
-                        },
-                    )
-                    .child(
-                        icon_button("copy-path", "Copy path", "copy")
-                            .size(px(28.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                                this.notify("Path copied", false, cx)
-                            })),
-                    ),
-            )
-            .child(rule())
-            .child(body)
     }
 }

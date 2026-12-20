@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { claudeUsage as claudeWire } from './providers/claude.ts'
 import { codexLimits } from './providers/codex.ts'
 import type { Frame } from './providers/process.ts'
+import { openRouterUsage, openRouterWallet, type Wallet } from './openrouter.ts'
 import { Usage, claudeUsage, codexUsage, pace, type Clock, type HarnessUsage, type Tracked } from './usage.ts'
 
 // `account/rateLimits/read` of codex-cli 0.179.0 on a plan with one window.
@@ -302,5 +303,168 @@ test('what Codex reports during a turn is merged into its last answer, and anoth
   usage.forget('codex')
   expect(sent.at(-1)!.map((entry) => entry.harness)).toEqual(['claude'])
   expect(asked).toHaveLength(2)
+  usage.stop()
+})
+
+// `GET /api/v1/credits` and `GET /api/v1/key` as OpenRouter documents them.
+const routerCredits = { data: { total_credits: 100.5, total_usage: 25.75 } }
+const routerKey = {
+  data: {
+    label: 'sk-or-v1-au7...890',
+    limit: 100,
+    limit_remaining: 74.5,
+    limit_reset: 'monthly',
+    usage: 25.5,
+    usage_monthly: 25.5,
+    is_free_tier: false,
+    budgets: [
+      { scope: 'key_limit', limit_usd: 100, spend_usd: 25.5, resets_at: '2027-01-01T00:00:00.000Z' },
+    ],
+    effective_budget: { scope: 'key_limit', limit_usd: 100, spend_usd: 25.5, remaining_usd: 74.5 },
+  },
+}
+
+test('OpenRouter account credits stay distinct from grants, key limits and workspace budgets', () => {
+  expect(openRouterUsage({ credits: routerCredits, key: routerKey })).toEqual({
+    plan: '',
+    balance: 74.75,
+    windows: [
+      { label: 'Credits', used: (25.75 / 100.5) * 100, resets: 0, note: '$25.75 of $100.50', left: 74.75 },
+      { label: 'Key limit', used: 25.5, resets: Date.parse('2027-01-01T00:00:00.000Z'), note: '$74.50 left' },
+    ],
+    credits: '$25.50 spent this month with this key',
+  })
+  // A key with no limit of its own spends from the account; grants are shown apart.
+  const open = { data: { ...routerKey.data, limit: null, limit_remaining: null, budgets: [], effective_budget: null } }
+  const granted = { data: { total_credits: 20, total_usage: 19.25, grant_credits: 250, grant_usage: 100 } }
+  expect(openRouterUsage({ credits: granted, key: open })).toMatchObject({
+    balance: 0.75,
+    windows: [{ label: 'Credits', used: 96.25, left: 0.75 }],
+    credits: '$150.00 of grants left · $25.50 spent this month with this key',
+  })
+  // Low workspace funds do not mean the account is about to refill.
+  const budget = { scope: 'workspace', limit_usd: 50, spend_usd: 48, resets_at: null }
+  const capped = { data: { ...open.data, budgets: [budget], effective_budget: budget } }
+  expect(openRouterUsage({ credits: routerCredits, key: capped })).toMatchObject({
+    balance: 74.75,
+    windows: [{ label: 'Credits' }, { label: 'Workspace', used: 96, resets: 0, note: '$2.00 left' }],
+  })
+  expect(openRouterUsage({ credits: { data: { total_credits: 5, total_usage: 5.42 } } })).toMatchObject({
+    balance: -0.42,
+    windows: [{ used: 100 }],
+  })
+  // A member key that may not read the account's credits has no balance to show.
+  expect(openRouterUsage({ key: open })).toEqual({
+    plan: '',
+    windows: [],
+    credits: '$25.50 spent this month with this key',
+  })
+  const member = openRouterUsage({ key: { data: { limit: 50, limit_remaining: 2 } } })
+  expect(member?.windows).toMatchObject([{ label: 'Key limit', note: '$2.00 left' }])
+  expect(member?.balance).toBeUndefined()
+  // Nothing was ever bought: no bar, and nothing left.
+  const free = { data: { ...open.data, is_free_tier: true, usage_monthly: 0 } }
+  expect(openRouterUsage({ credits: { data: { total_credits: 0, total_usage: 0 } }, key: free })).toMatchObject({
+    plan: 'Free tier',
+    balance: 0,
+    windows: [],
+  })
+  for (const answer of [undefined, {}, { credits: { error: { code: 401 } } }, { credits: { data: {} }, key: 'no' }])
+    expect(openRouterUsage(answer)).toBeUndefined()
+})
+
+/** OpenRouter as a fetch that answers from `pages` (a status or a body per
+ * path) and records what it was asked. */
+function router(pages: Record<string, unknown>) {
+  const calls: Array<{ url: string; authorization: string | null; redirect?: string }> = []
+  const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    calls.push({ url, authorization: new Headers(init?.headers).get('authorization'), redirect: init?.redirect })
+    const page = pages[new URL(url).pathname.split('/').pop()!]
+    if (page instanceof Error) throw page
+    return typeof page === 'number' ? new Response('{}', { status: page }) : Response.json(page)
+  }) as typeof fetch
+  return { calls, fetcher }
+}
+
+test('the saved key reads both answers from openrouter.ai only, and nothing is asked without one', async () => {
+  let secret: string | undefined
+  const { calls, fetcher } = router({ credits: routerCredits, key: routerKey })
+  const wallet = openRouterWallet(() => secret, fetcher)
+  expect(wallet.configured()).toBe(false)
+  expect(await wallet.read()).toBeUndefined()
+  expect(calls).toEqual([])
+  secret = ' sk-or-test '
+  expect(wallet.configured()).toBe(true)
+  expect(await wallet.read()).toEqual({ credits: routerCredits, key: routerKey })
+  expect(calls).toEqual([
+    { url: 'https://openrouter.ai/api/v1/credits', authorization: 'Bearer sk-or-test', redirect: 'error' },
+    { url: 'https://openrouter.ai/api/v1/key', authorization: 'Bearer sk-or-test', redirect: 'error' },
+  ])
+  // An organization's member key is refused the credits: the key's own answer still counts.
+  const member = openRouterWallet(() => 'k', router({ credits: 403, key: routerKey }).fetcher)
+  expect(await member.read()).toEqual({ credits: undefined, key: routerKey })
+  // A revoked key reads nothing; an outage fails the reading and never names the key.
+  expect(await openRouterWallet(() => 'k', router({ credits: 401, key: 401 }).fetcher).read()).toBeUndefined()
+  const down = openRouterWallet(() => 'sk-or-secret', router({ credits: 502, key: routerKey }).fetcher)
+  const failure = await down.read().catch((err: Error) => err)
+  expect(failure).toBeInstanceOf(Error)
+  expect(String(failure)).not.toContain('sk-or-secret')
+})
+
+test('the OpenRouter balance is read like a harness: with a key, after its turns, kept through an outage', async () => {
+  const time = manual()
+  const sent: HarnessUsage[][] = []
+  let secret = ''
+  let spent = 25.75
+  let online = true
+  let reads = 0
+  const wallet: Wallet = {
+    configured: () => !!secret,
+    async read() {
+      reads++
+      if (!online) throw Error('offline')
+      return { credits: { data: { total_credits: 100, total_usage: spent } } }
+    },
+  }
+  const usage = new Usage((harnesses) => sent.push(harnesses), async () => undefined, time.clock, wallet)
+  usage.start()
+  await settle()
+  // No key: nothing is asked and nothing is shown, however long it runs.
+  await time.advance(pace.every * 2)
+  expect(reads).toBe(0)
+  expect(sent).toEqual([])
+  // The key is saved: read at once, not on the next round.
+  secret = 'k'
+  usage.forget('openrouter')
+  await settle()
+  expect(sent.at(-1)).toMatchObject([{ harness: 'openrouter', balance: 74.25 }])
+  // Only a turn of the built-in agent on an OpenRouter model spends from it.
+  await time.advance(pace.gap)
+  spent = 30
+  usage.refresh('omp', 'anthropic/claude-haiku')
+  usage.refresh('claude', 'openrouter/x')
+  await settle()
+  expect(reads).toBe(1)
+  usage.refresh('omp', 'openrouter/qwen')
+  await settle()
+  expect(sent.at(-1)).toMatchObject([{ harness: 'openrouter', balance: 70 }])
+  // An outage keeps the last balance until it is stale, then it goes.
+  online = false
+  const shown = sent.length
+  await time.advance(pace.stale - pace.every)
+  expect(sent).toHaveLength(shown)
+  await time.advance(pace.every * 2)
+  expect(sent.at(-1)).toEqual([])
+  online = true
+  await time.advance(pace.every)
+  expect(sent.at(-1)).toHaveLength(1)
+  // The key is removed: the balance goes at once and is not asked for again.
+  secret = ''
+  usage.forget('openrouter')
+  expect(sent.at(-1)).toEqual([])
+  const before = reads
+  await time.advance(pace.every * 2)
+  expect(reads).toBe(before)
   usage.stop()
 })

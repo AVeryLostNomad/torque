@@ -244,6 +244,7 @@ impl Torque {
             let mut columns = row()
                 .id("board-columns")
                 .overflow_x_scroll()
+                .restrict_scroll_to_axis()
                 .items_stretch()
                 .flex_1()
                 .gap(px(9.));
@@ -269,6 +270,7 @@ impl Torque {
                     .h_full()
                     .flex_shrink_0()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .bg(rgba(WELL))
                     .border_1()
                     .border_color(rgba(LINE))

@@ -331,7 +331,7 @@ impl Torque {
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .text_color(rgb(TEXT))
-                        .child(Code::log(shown, roots).element(format!("job-out-{id}"))),
+                        .child(self.job_output(format!("job-out-{id}"), job, shown, cx)),
                 )
             })
             .child(actions)
@@ -489,9 +489,6 @@ impl Torque {
                 )
             })
             .child(space())
-            .when(!self.readonly(), |el| {
-                el.child(self.run_button(width, height, w, cx))
-            })
             .child(
                 icon_button("saved-scripts", "Saved scripts", "bookmark")
                     .size(px(28.))

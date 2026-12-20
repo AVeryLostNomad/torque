@@ -298,13 +298,13 @@ fn well(body: impl IntoElement) -> AnyElement {
 }
 
 /// A shell call the way it reads best: the command, then why, then the rest.
-fn command(id: String, call: &Shell, roots: &[String]) -> Div {
+fn command(source: AnyElement, call: &Shell, roots: &[String]) -> Div {
     let mut body = col().w_full().gap(px(5.)).child(
         mono()
             .text_size(px(12.5))
             .line_height(px(19.))
             .text_color(rgb(FG))
-            .child(Code::shell(&call.command, roots).element(id)),
+            .child(source),
     );
     if !call.description.is_empty() {
         body = body.child(
@@ -334,30 +334,33 @@ fn command(id: String, call: &Shell, roots: &[String]) -> Div {
     body
 }
 
-fn json_code(id: String, value: Option<&Value>, raw: &str, roots: &[String]) -> Div {
-    let code = match value.and_then(|v| serde_json::to_string_pretty(v).ok()) {
+fn json_code(value: Option<&Value>, raw: &str, roots: &[String]) -> Code {
+    match value.and_then(|v| serde_json::to_string_pretty(v).ok()) {
         Some(pretty) => Code::json(&pretty, roots),
         None => Code::plain(raw, roots),
-    };
-    mono().child(code.element(id))
+    }
 }
 
 pub(super) fn request(
+    app: &Torque,
     name: &str,
     key: &str,
     value: Option<&Value>,
     raw: &str,
-    roots: &[String],
+    cx: &mut Context<Torque>,
 ) -> AnyElement {
+    let roots = &app.workspace.roots;
+    let id = format!("input-{key}");
     if let Some(args) = value
-        && let Some(body) = edit(name, args, roots)
+        && let Some(body) = edit(app, key, name, args, cx)
     {
         return scroll_code(format!("edit-{key}"), body);
     }
     if let Some(call) = shell(name, value, raw) {
-        return well(command(format!("input-{key}"), &call, roots));
+        let source = app.linked_code(id, Code::shell(&call.command, roots), false, cx);
+        return well(command(source, &call, roots));
     }
-    well(json_code(format!("input-{key}"), value, raw, roots))
+    well(mono().child(app.linked_code(id, json_code(value, raw, roots), false, cx)))
 }
 
 /// What an approval card is asking about. A request for a command reads as
@@ -372,7 +375,7 @@ pub(super) fn approval(key: &str, title: &str, detail: &str, roots: &[String]) -
             description: String::new(),
             notes: Vec::new(),
         };
-        return command(id, &call, roots);
+        return command(Code::shell(&call.command, roots).element(id), &call, roots);
     }
     let parse = |json: &str| serde_json::from_str::<Value>(json).ok();
     let (note, value) = if text.starts_with('{') {
@@ -397,12 +400,19 @@ pub(super) fn approval(key: &str, title: &str, detail: &str, roots: &[String]) -
             el.child(dim(note.to_owned()).line_height(px(17.)))
         })
         .child(match shell(tool, Some(&value), "") {
-            Some(call) => command(id, &call, roots),
-            None => json_code(id, Some(&value), text, roots),
+            Some(call) => command(Code::shell(&call.command, roots).element(id), &call, roots),
+            None => mono().child(json_code(Some(&value), text, roots).element(id)),
         })
 }
 
-pub(super) fn output(name: &str, key: &str, text: &str, roots: &[String]) -> AnyElement {
+pub(super) fn output(
+    app: &Torque,
+    name: &str,
+    key: &str,
+    text: &str,
+    cx: &mut Context<Torque>,
+) -> AnyElement {
+    let roots = &app.workspace.roots;
     if text.is_empty() {
         return dim("No output").into_any_element();
     }
@@ -426,19 +436,15 @@ pub(super) fn output(name: &str, key: &str, text: &str, roots: &[String]) -> Any
         return scroll_code(
             format!("diff-{key}"),
             replacement(
-                col().child(lines(path, ACCENT, roots)),
+                col().child(path_line(app, format!("after-{key}"), path, cx)),
                 before,
                 after,
                 roots,
             ),
         );
     }
-    well(json_code(
-        format!("code-{key}"),
-        value.as_ref(),
-        text,
-        roots,
-    ))
+    let code = json_code(value.as_ref(), text, roots);
+    well(mono().child(app.linked_code(format!("code-{key}"), code, false, cx)))
 }
 
 fn scroll_code(id: String, content: Div) -> AnyElement {
@@ -446,6 +452,7 @@ fn scroll_code(id: String, content: Div) -> AnyElement {
         .id(SharedString::from(id))
         .w_full()
         .overflow_x_scroll()
+        .restrict_scroll_to_axis()
         .items_start()
         .child(content.flex_shrink_0().min_w_full())
         .into_any_element()
@@ -490,14 +497,29 @@ fn replacement(body: Div, before: &str, after: &str, roots: &[String]) -> Div {
     block(block(body, before, RED, roots), after, MINT, roots)
 }
 
+fn path_line(app: &Torque, id: String, path: &str, cx: &mut Context<Torque>) -> Div {
+    let code = Code::plain(path, &app.workspace.roots);
+    mono()
+        .px(px(6.))
+        .bg(rgba(0xad90ff18))
+        .text_color(rgb(ACCENT))
+        .child(app.linked_code(id, code, false, cx))
+}
 // Only show removed text when it was actually supplied. An anchored edit
 // describes a line range, not the previous contents of the file.
-fn edit(name: &str, args: &Value, roots: &[String]) -> Option<Div> {
+fn edit(
+    app: &Torque,
+    key: &str,
+    name: &str,
+    args: &Value,
+    cx: &mut Context<Torque>,
+) -> Option<Div> {
+    let roots = &app.workspace.roots;
     if !matches!(name, "write" | "edit") {
         return None;
     }
     let path = args.get("path")?.as_str()?;
-    let mut body = col().child(lines(path, ACCENT, roots));
+    let mut body = col().child(path_line(app, format!("before-{key}"), path, cx));
     if let Some(revision) = args.get("ifMatch").and_then(Value::as_str) {
         body = body.child(lines(&format!("Revision {revision}"), MUTED, roots));
     }

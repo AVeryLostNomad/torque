@@ -304,6 +304,37 @@ async function until(ok: () => boolean) {
   const deadline = performance.now() + 4000
   while (!ok() && performance.now() < deadline) await new Promise(setImmediate)
 }
+test('a turn carries the chosen checkout paths as references without reading file contents', async () => {
+  const requests: string[] = []
+  const model = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname === '/models') return Response.json({ data: [{ id: 'quick' }] })
+      requests.push(await req.text())
+      return Response.json({ choices: [{ message: { content: 'Done' }, finish_reason: 'stop' }] })
+    },
+  })
+  cleanup.push(() => model.stop(true))
+  const { app, events } = await desktop({ OPENAI_BASE_URL: model.url.origin, OPENAI_API_KEY: 'local-test-key' })
+  const path = repository()
+  await Bun.write(join(path, 'Read me.md'), 'not part of the prompt')
+  await app.execute({ op: 'add', path })
+  await app.execute({ op: 'mentionFiles', request: 5, query: 'read' })
+  expect(events.findLast(([event]) => event === 'mentionFiles')?.[1]).toMatchObject({
+    request: 5, entries: [{ path: 'Read me.md', type: 'file' }],
+  })
+  await app.execute({
+    op: 'send', provider: 'omp', model: 'openai/quick', prompt: '/chat @file:Read me.md @folder:guides',
+    mentions: ['file:Read me.md', 'folder:guides', 'file:Read me.md'],
+  })
+  await until(() => requests.some((body) => body.includes('Referenced project data')))
+  const prompt = requests.find((body) => body.includes('Referenced project data'))!
+  expect(prompt).toContain('File relative to the checkout: \\"Read me.md\\"')
+  expect(prompt).toContain('Folder relative to the checkout: \\"guides\\"')
+  expect(prompt).not.toContain('not part of the prompt')
+})
+
 test('a turn that ends rings once when asked to, and never for one stopped or watched', async () => {
   let held: PromiseWithResolvers<Response> | undefined
   const answer = () => Response.json({ choices: [{ message: { content: 'Hello.\nMore.' }, finish_reason: 'stop' }] })

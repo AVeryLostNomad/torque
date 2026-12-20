@@ -52,7 +52,19 @@ export type Repo = {
   updatedAt?: string
 }
 export type FileEntry = { name: string; path: string; type: 'file' | 'dir' | 'other'; size?: number }
-export type FileContent = { path: string; text?: string; image?: Picture; truncated?: boolean; binary?: boolean }
+export type FileContent = {
+  path: string
+  text?: string
+  image?: Picture
+  truncated?: boolean
+  binary?: boolean
+  size?: number
+  /** Names the bytes a save must still find on disk; absent when the file cannot be saved here. */
+  version?: string
+  eol?: 'lf' | 'crlf'
+  /** The text looks like it holds credentials: none of it goes to a model. */
+  guarded?: boolean
+}
 export type Board = {
   id: string
   title: string

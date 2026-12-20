@@ -182,7 +182,15 @@ impl Torque {
                 .text_size(px(12.5))
                 .line_height(px(19.))
                 .text_color(rgb(FG))
-                .child(Code::shell(source, roots).element(format!("block-code-{key}"))),
+                .child({
+                    let id = format!("block-code-{key}");
+                    let code = Code::shell(source, roots);
+                    if ready {
+                        self.linked_code(id, code, false, cx)
+                    } else {
+                        code.element(id)
+                    }
+                }),
         );
         let Some(job) = job else {
             return card;
@@ -220,10 +228,8 @@ impl Torque {
                 )
                 .when(!tail.is_empty(), |el| {
                     el.child(
-                        col()
-                            .id(SharedString::from(format!("block-out-{key}")))
+                        nested_scroll(col(), format!("block-out-{key}"), w, cx)
                             .max_h(px(280.))
-                            .overflow_y_scroll()
                             .px(px(14.))
                             .pb(px(10.))
                             .child(
@@ -234,9 +240,12 @@ impl Torque {
                                     .text_size(px(12.))
                                     .line_height(px(18.))
                                     .text_color(rgb(TEXT))
-                                    .child(
-                                        Code::log(tail, roots).element(format!("block-text-{key}")),
-                                    ),
+                                    .child(self.job_output(
+                                        format!("block-text-{}", job.id),
+                                        job,
+                                        tail,
+                                        cx,
+                                    )),
                             ),
                     )
                 }),
@@ -369,10 +378,8 @@ impl Torque {
             };
             card = card
                 .child(
-                    inset()
-                        .id(SharedString::from(format!("request-detail-{id}")))
+                    nested_scroll(inset(), format!("request-detail-{id}"), w, cx)
                         .max_h(px(240.))
-                        .overflow_y_scroll()
                         .child(
                             details::approval(
                                 &id,

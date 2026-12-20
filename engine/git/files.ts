@@ -1,5 +1,6 @@
+import { createHash, randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
-import { lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises'
 import { basename, dirname, join, parse, resolve } from 'node:path'
 import type { FileContent, FileEntry } from '../types.ts'
 import { fields, git, MiB, root, tooLarge } from './process.ts'
@@ -111,7 +112,7 @@ async function bytes(root: string, path: string, preview: boolean, limit: number
       if (!bytesRead) throw new Error(`File changed during read: ${path}`)
       offset += bytesRead
     }
-    return { buffer, size, executable: !!(mode & 0o100) }
+    return { buffer, size, executable: !!(mode & 0o100), mode }
   } finally {
     await file.close()
   }
@@ -163,8 +164,30 @@ function imageType(b: Buffer) {
   if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg'
   if (/^GIF8[79]a/.test(b.toString('ascii', 0, 6))) return 'image/gif'
   if (b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
+  if (b.length >= 14 && b[0] === 0x42 && b[1] === 0x4d && b.readUInt32LE(6) === 0) return 'image/bmp'
+  if (b.length >= 8 && (b.readUInt32BE() === 0x49492a00 || b.readUInt32BE() === 0x4d4d002a)) return 'image/tiff'
 }
 
+const byteOrderMark = Buffer.from([0xef, 0xbb, 0xbf])
+
+/** Names what a file holds: two reads with the same version saw the same bytes. */
+function fileVersion(bytes: Buffer) {
+  return createHash('sha256').update(bytes).digest('base64url').slice(0, 22)
+}
+
+// A file whose every line ends in CR LF is edited with plain line feeds and
+// gets its own endings back when it is saved.
+function windowsEndings(bytes: Buffer) {
+  let lines = 0
+  for (let at = bytes.indexOf(10); at >= 0; at = bytes.indexOf(10, at + 1)) {
+    if (bytes[at - 1] !== 13) return false
+    lines++
+  }
+  return lines > 0
+}
+
+/** A checkout file as the editor opens it. Text comes whole or not at all: a
+ * file cut short could not be saved back. */
 export async function readFile(cwd: string, path: string): Promise<FileContent> {
   if (sensitive(path)) throw new Error('Sensitive files are managed separately.')
   const { buffer, size } = await bytes(await root(cwd), path, true, 8 * MiB)
@@ -172,17 +195,83 @@ export async function readFile(cwd: string, path: string): Promise<FileContent> 
   const mime = imageType(buffer)
   if (mime)
     return size > buffer.length
-      ? { path, binary: true, truncated: true }
-      : { path, image: { mime, name: basename(path), base64: buffer.toString('base64') } }
-  const sample = buffer.subarray(0, MiB)
-  const truncated = size > sample.length
-  if (!sample.includes(0)) {
+      ? { path, binary: true, truncated: true, size }
+      : { path, size, image: { mime, name: basename(path), base64: buffer.toString('base64') } }
+  if (size > MiB) return { path, truncated: true, size }
+  if (!buffer.includes(0)) {
     try {
-      const text = new TextDecoder('utf8', { fatal: true }).decode(sample, { stream: truncated })
-      return { path, text, truncated }
+      const text = new TextDecoder('utf8', { fatal: true }).decode(buffer)
+      const crlf = windowsEndings(buffer)
+      return {
+        path,
+        size,
+        text: crlf ? text.replaceAll('\r\n', '\n') : text,
+        eol: crlf ? 'crlf' : 'lf',
+        version: fileVersion(buffer),
+      }
     } catch (e) {
       if (!(e instanceof TypeError)) throw e
     }
   }
-  return { path, binary: true }
+  return { path, binary: true, size }
+}
+
+/** Replaces a checkout file with the editor's text. `base` is the version the
+ * editor read: when the file on disk is no longer that, nothing is written and
+ * the answer is a conflict naming what is there now ('' for a file that is
+ * gone). Without `base` the file is overwritten whatever it holds.
+ *
+ * The file keeps what is its own: its line endings, its byte order mark and
+ * its mode. The new bytes land under a temporary name beside it and are
+ * renamed over it, so a reader sees the old file or the new one, never half. */
+export async function writeFile(cwd: string, path: string, text: string, base?: string) {
+  if (sensitive(path)) throw new Error('Sensitive files are managed separately.')
+  const top = await root(cwd)
+  const target = await local(top, path, base === undefined)
+  const current = (await statIfPresent(target)) ? await bytes(top, path, true, 8 * MiB) : undefined
+  const found = current ? fileVersion(current.buffer) : ''
+  if (base !== undefined && (!current || found !== base)) return { conflict: true, version: found }
+  if (current && current.size > current.buffer.length) throw new Error('The file on disk is too large to replace.')
+  if (current && hasPrivateKey(current.buffer)) throw new Error('Private keys cannot be replaced from the editor.')
+  const marked = !!current && current.buffer.subarray(0, 3).equals(byteOrderMark)
+  // Normalize pasted text too. Leave existing mixed endings alone.
+  if (current && windowsEndings(current.buffer)) text = text.replace(/\r?\n/g, '\r\n')
+  else if (!current?.buffer.includes('\r\n')) text = text.replaceAll('\r\n', '\n')
+  const body = Buffer.from(marked ? '\ufeff' + text : text)
+  if (body.length > MiB) throw new Error('Files over 1 MiB cannot be saved from the editor.')
+  if (hasPrivateKey(body)) throw new Error('Private keys cannot be written from the editor.')
+  const temporary = join(dirname(target), `.torque-${randomBytes(12).toString('hex')}.tmp`)
+  const file = await open(temporary, 'wx', 0o600)
+  let replaced = false
+  try {
+    try {
+      await file.writeFile(body)
+      if (current) await file.chmod(current.mode & 0o777)
+      await file.sync()
+    } finally {
+      await file.close()
+    }
+    // An agent may have saved while the temporary file was being flushed.
+    await local(top, path)
+    if (base !== undefined) {
+      const latest = await versionAt(top, path)
+      if (latest !== base) return { conflict: true, version: latest }
+    }
+    await rename(temporary, target)
+    replaced = true
+    return { conflict: false, version: fileVersion(body) }
+  } finally {
+    if (!replaced) await unlink(temporary).catch(() => {})
+  }
+}
+
+/** The version of a checkout file as it is on disk now, '' when it is gone or
+ * can no longer be read as a file. */
+export async function versionAt(top: string, path: string) {
+  try {
+    const { buffer, size } = await bytes(top, path, true, 8 * MiB)
+    return size > buffer.length ? `large:${size}` : fileVersion(buffer)
+  } catch {
+    return ''
+  }
 }

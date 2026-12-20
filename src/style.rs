@@ -224,6 +224,31 @@ pub fn row() -> Div {
 pub fn col() -> Div {
     div().flex().flex_col().min_h_0().min_w_0()
 }
+/// GPUI scrolls every enclosing div on the same wheel event. Let its native
+/// scroller move first, then keep the gesture here (even at either end).
+/// Short content must still let the user scroll the conversation behind it.
+pub fn nested_scroll(
+    container: Div,
+    id: impl Into<SharedString>,
+    w: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let id = id.into();
+    let scroll = w
+        .use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
+    container
+        .id(id)
+        .overflow_y_scroll()
+        .restrict_scroll_to_axis()
+        .track_scroll(&scroll)
+        .on_scroll(move |_, _, cx| {
+            if scroll.max_offset().y > px(0.) {
+                cx.stop_propagation();
+            }
+        })
+}
 pub fn space() -> Div {
     div().flex_1()
 }

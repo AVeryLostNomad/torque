@@ -1,23 +1,29 @@
 import type { Provider } from './types.ts'
 import type { Frame } from './providers/process.ts'
 import { limits } from './providers/index.ts'
+import { openRouterUsage, type Wallet } from './openrouter.ts'
 
 // One limit of a subscription: how full it is (0 to 100) and when it empties
 // again, in milliseconds since the epoch; 0 when the harness does not say.
-export type UsageWindow = { label: string; used: number; resets: number }
-// What a signed-in CLI says is used of its subscription. The first window is
-// the one a turn runs into first.
+// Money says what was spent of what in `note`, and with `left` (dollars) is
+// judged by that amount instead of by its share.
+export type UsageWindow = { label: string; used: number; resets: number; note?: string; left?: number }
+// Subscription usage or a prepaid account. The first window leads the compact readout.
 export type HarnessUsage = {
-  harness: Tracked
+  harness: Source
   plan: string
   windows: UsageWindow[]
   // The balance or spend beside the plan's own limits, in words; '' when none.
   credits: string
+  // Account credits remaining in USD, distinct from per-key limits.
+  balance?: number
 }
 // Antigravity's protocol has no reading of its limits.
 export const tracked = ['codex', 'claude'] as const
 export type Tracked = (typeof tracked)[number]
-type Reading = Omit<HarnessUsage, 'harness'>
+// A balance paid from by the model, read beside the CLIs' subscriptions.
+export type Source = Tracked | 'openrouter'
+export type Reading = Omit<HarnessUsage, 'harness'>
 
 const number = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined)
 const percent = (value: number) => Math.min(100, Math.max(0, value))
@@ -120,7 +126,11 @@ export function claudeUsage(answer: unknown): Reading | undefined {
   }
   if (windows.length) return { plan: planName(all.subscription_type), windows, credits }
 }
-const readings: Record<Tracked, (answer: unknown) => Reading | undefined> = { codex: codexUsage, claude: claudeUsage }
+const readings: Record<Source, (answer: unknown) => Reading | undefined> = {
+  codex: codexUsage,
+  claude: claudeUsage,
+  openrouter: openRouterUsage,
+}
 
 // A harness is asked at most once a minute, again every few minutes while the
 // app runs, and numbers nobody could confirm for half an hour are dropped.
@@ -151,26 +161,28 @@ type Slot = {
   retried: boolean
 }
 
-/** How much of each signed-in CLI's subscription is used. Every change is
- * sent whole; a failed reading says nothing and keeps the last numbers until
- * they are stale. */
+/** How much of each signed-in CLI's subscription is used, and what is left
+ * of the OpenRouter balance when a key is saved. Every change is sent whole;
+ * a failed reading says nothing and keeps the last numbers until they are
+ * stale. */
 export class Usage {
-  private slots = new Map<Tracked, Slot>()
+  private slots = new Map<Source, Slot>()
   private sent = '[]'
   private tick?: () => void
   private stopped = false
   constructor(
     private send: (harnesses: HarnessUsage[]) => void,
     private read: (harness: Tracked) => Promise<Frame | undefined> = limits,
-    private clock: Clock = wall
+    private clock: Clock = wall,
+    private wallet?: Wallet
   ) {
-    for (const harness of tracked)
-      this.slots.set(harness, { at: 0, asked: 0, reading: false, again: false, account: 0, retried: false })
+    for (const source of [...tracked, ...(wallet ? (['openrouter'] as const) : [])])
+      this.slots.set(source, { at: 0, asked: 0, reading: false, again: false, account: 0, retried: false })
   }
   /** Reads every harness now and keeps reading on a slow timer. */
   start() {
     const round = () => {
-      for (const harness of tracked) this.refresh(harness)
+      for (const source of this.slots.keys()) this.refresh(source)
       this.tick = this.clock.later(round, pace.every)
     }
     round()
@@ -181,10 +193,14 @@ export class Usage {
     for (const slot of this.slots.values()) slot.waiting?.()
   }
   /** Asks a harness again: at once, or as soon as a minute has passed since
-   * it was last asked. A turn's harness is told here when the turn ends. */
-  refresh(provider: Provider) {
-    const slot = this.slots.get(provider as Tracked)
+   * it was last asked. A turn's harness is told here when the turn ends; a
+   * turn of the built-in agent on an OpenRouter `model` spent from the balance. */
+  refresh(provider: Provider | Source, model = '') {
+    const source = provider === 'omp' && model.startsWith('openrouter/') ? 'openrouter' : (provider as Source)
+    const slot = this.slots.get(source)
     if (!slot || this.stopped) return
+    // Without a key there is nobody to ask, and the first key is asked at once.
+    if (source === 'openrouter' && !this.wallet?.configured()) return
     if (slot.reading) {
       slot.again = true
       return
@@ -193,17 +209,18 @@ export class Usage {
     if (slot.asked && wait > 0) {
       slot.waiting ??= this.clock.later(() => {
         slot.waiting = undefined
-        this.refresh(provider)
+        this.refresh(source)
       }, wait)
       return
     }
-    void this.ask(provider as Tracked, slot)
+    void this.ask(source, slot)
   }
-  private async ask(harness: Tracked, slot: Slot) {
+  private async ask(harness: Source, slot: Slot) {
     slot.reading = true
     slot.asked = this.clock.now()
     const account = slot.account
-    const answer = await this.read(harness).catch(() => undefined)
+    const asking = harness === 'openrouter' ? this.wallet!.read() : this.read(harness)
+    const answer = await asking.catch(() => undefined)
     slot.reading = false
     if (this.stopped) return
     const reading = account === slot.account && answer && readings[harness](answer)
@@ -238,9 +255,9 @@ export class Usage {
     slot.at = this.clock.now()
     this.publish()
   }
-  /** Another account, profile or binary: the old numbers are not its own. */
-  forget(provider: Provider) {
-    const slot = this.slots.get(provider as Tracked)
+  /** Another account, profile, binary or key: the old numbers are not its own. */
+  forget(provider: Provider | Source) {
+    const slot = this.slots.get(provider as Source)
     if (!slot) return
     slot.answer = slot.usage = undefined
     slot.at = 0
@@ -249,7 +266,7 @@ export class Usage {
     this.refresh(provider)
   }
   private publish() {
-    const harnesses = tracked.flatMap((harness) => this.slots.get(harness)?.usage ?? [])
+    const harnesses = [...this.slots.values()].flatMap((slot) => slot.usage ?? [])
     const next = JSON.stringify(harnesses)
     if (next === this.sent) return
     this.sent = next

@@ -415,8 +415,7 @@ impl Torque {
             .child(mark.badge())
             .on_click(cx.listener(move |this, _, w, cx| {
                 if untracked {
-                    this.open_panel(Panel::Files, w, cx);
-                    this.open_file(path.clone(), cx)
+                    this.open_file_at(path.clone(), None, w, cx)
                 } else {
                     this.issue(json!({"op":"diff","path":path}), cx)
                 }
@@ -431,8 +430,17 @@ impl Torque {
         }
         let discard = change.path.clone();
         let stage = change.path.clone();
+        let edit = change.path.clone();
         line.child(
             hover_actions(key)
+                .when(!untracked && mark.letter != "D", |row| {
+                    row.child(
+                        mini(format!("edit-{staged}-{index}"), "Open in editor", "pencil")
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.open_file_at(edit.clone(), None, w, cx)
+                            })),
+                    )
+                })
                 .child(
                     mini(
                         format!("discard-{staged}-{index}"),

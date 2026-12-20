@@ -136,7 +136,11 @@ impl Torque {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let Some((owner, probe)) = self.fields.caret_probe(window, cx) else {
+        let Some((owner, probe)) = self
+            .fields
+            .caret_probe(window, cx)
+            .or_else(|| self.file_caret(window, cx))
+        else {
             self.caret.owner.set(None);
             return None;
         };

@@ -50,8 +50,10 @@ pub(super) fn rich(id: String, source: &str, stream: bool) -> TextView {
     } else {
         source.to_owned()
     };
-    TextView::markdown(SharedString::from(id), content)
-        .style(prose())
+    prose_view(TextView::markdown(SharedString::from(id), content), stream)
+}
+pub(super) fn prose_view(view: TextView, stream: bool) -> TextView {
+    view.style(prose())
         .code_block_actions(|block, _, _| code_tools(block))
         .selectable(true)
         .scrollable(false)
@@ -64,22 +66,6 @@ pub(super) fn rich(id: String, source: &str, stream: bool) -> TextView {
         .w_full()
         .text_size(px(15.))
         .line_height(px(23.))
-}
-pub(super) fn code(id: String, source: &str) -> TextView {
-    // Keep literal code (including Markdown image syntax) inside the fence.
-    let longest = source.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    let fence = "`".repeat((longest + 1).max(3));
-    TextView::markdown(
-        SharedString::from(id),
-        format!("{fence}\n{source}\n{fence}"),
-    )
-    .style(prose())
-    .code_block_actions(|block, _, _| code_tools(block))
-    .selectable(true)
-    .scrollable(false)
-    .w_full()
-    .text_size(px(12.))
-    .line_height(px(18.))
 }
 impl Torque {
     fn empty_chat(&self, compact: bool, cx: &mut Context<Self>) -> Div {
@@ -339,7 +325,15 @@ impl Torque {
                     .child(body),
             )
     }
-    fn message(&self, msg: &Message, width: f32, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn message(
+        &self,
+        msg: &Message,
+        optimistic: bool,
+        width: f32,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let key = self.message_key(msg);
         let user = msg.role == "user";
         let running = msg.state == "running";
         let id = msg.id.clone();
@@ -414,13 +408,13 @@ impl Torque {
         meta = meta.child(space());
         if running {
             meta = meta.child(pulse(
-                SharedString::from(format!("working-{id}")),
+                SharedString::from(format!("working-{key}")),
                 row()
                     .gap(px(6.))
                     .child(dot(MINT))
                     .child(dim("Working").text_color(rgb(MINT))),
             ))
-        } else {
+        } else if !optimistic {
             let mut actions = row()
                 .flex_shrink_0()
                 .gap(px(1.))
@@ -460,57 +454,12 @@ impl Torque {
         );
         if running && msg.parts.is_empty() {
             // The harness is booting; say so without words.
-            body = body.child(typing(&msg.id, provider_tone(&msg.provider)));
+            body = body.child(typing(key, provider_tone(&msg.provider)));
         }
-        self.entry(&msg.id, user, name, &msg.provider, meta, body, w, cx)
-    }
-    /// The turn just sent, drawn before the engine has stored it.
-    fn outgoing(&self, turn: &Outgoing, width: f32, w: &mut Window, cx: &mut Context<Self>) -> Div {
-        let author = self
-            .workspace
-            .identity
-            .as_ref()
-            .map(|i| i.login.clone())
-            .unwrap_or_else(|| "You".into());
-        let mut said =
-            col()
-                .w_full()
-                .gap(px(10.))
-                .child(rich("outgoing-text".into(), &turn.prompt, false));
-        for (index, photo) in turn.pictures.iter().enumerate() {
-            said = said.child(self.image_tile(
-                format!("outgoing-image-{index}"),
-                photo,
-                (width - 170.).clamp(120., 610.),
-                370.,
-                cx,
-            ));
+        if let Some(flight) = &self.composer.flight {
+            body = flight.land(key, body);
         }
-        let provider = self.composer.provider.clone();
-        col()
-            .w_full()
-            .gap(px(8.))
-            .flex_shrink_0()
-            .child(self.entry(
-                "outgoing-user",
-                true,
-                author,
-                "",
-                dim("now").text_color(rgb(FAINT)).text_size(px(11.)),
-                said,
-                w,
-                cx,
-            ))
-            .child(self.entry(
-                "outgoing-agent",
-                false,
-                provider_label(&provider).to_owned(),
-                &provider,
-                row(),
-                col().child(typing("outgoing", provider_tone(&provider))),
-                w,
-                cx,
-            ))
+        self.entry(key, user, name, &msg.provider, meta, body, w, cx)
     }
     pub(super) fn conversation(
         &self,
@@ -518,12 +467,7 @@ impl Torque {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // A turn in flight belongs to the conversation it was sent from.
-        let pending = self.composer.outgoing.as_ref().filter(|turn| {
-            turn.project == self.workspace.project
-                && (turn.thread.is_empty() || turn.thread == self.workspace.thread)
-                && !self.messages.last().is_some_and(|m| m.state == "running")
-        });
+        let pending = self.pending_pair();
         let waiting = self.waiting();
         if self.messages.is_empty() && pending.is_none() && waiting.is_none() {
             return self.empty_chat(width < 565., cx).into_any_element();
@@ -536,10 +480,12 @@ impl Torque {
             .pb(px(12.))
             .pt(px(8.));
         for msg in &self.messages {
-            messages = messages.child(self.message(msg, width, w, cx))
+            messages = messages.child(self.message(msg, false, width, w, cx))
         }
         if let Some(turn) = pending {
-            messages = messages.child(self.outgoing(turn, width, w, cx))
+            for msg in turn {
+                messages = messages.child(self.message(msg, true, width, w, cx))
+            }
         }
         if let Some(request) = waiting {
             messages = messages.child(self.request_card(request, w, cx))
@@ -548,6 +494,7 @@ impl Torque {
             .id("conversation")
             .track_scroll(&self.chat_scroll)
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .flex_1()
             .w_full()
             .items_center()

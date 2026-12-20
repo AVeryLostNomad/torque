@@ -613,7 +613,7 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
     } finally {
       children.abort()
       clearTimeout(timer)
-      this.usage?.refresh(msg.provider)
+      this.usage?.refresh(msg.provider, msg.model)
       await host?.close()
       // What this device's checkout holds now decides what the next device
       // to run a turn here has to fetch.

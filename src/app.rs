@@ -6,12 +6,15 @@ mod chrome;
 mod composer;
 mod editor;
 mod fields;
+mod file_tabs;
 mod fuzzy;
 mod inspector;
+mod links;
 mod notifications;
 mod preview;
 mod project_menu;
 mod runnables;
+mod send;
 mod settings;
 mod syntax;
 mod terminal;
@@ -90,6 +93,7 @@ enum Popup {
     Device,
     Model,
     Mention,
+    Context,
     // Sidebar menus. `Torque::menu` names the project or group they act on.
     Sort,
     Add,
@@ -100,7 +104,7 @@ enum Popup {
     Chats,
     // Where an Executable Block or the terminal runs. `Torque::menu` names the block.
     Runner,
-    // What the open checkout can run, over the terminal's Run button.
+    // What the open checkout can run, under the top bar's Run button.
     Runnables,
     // The signed-in accounts, over the sidebar's account row.
     Accounts,
@@ -109,7 +113,10 @@ enum Popup {
 }
 impl Popup {
     fn composer(self) -> bool {
-        matches!(self, Self::Device | Self::Model | Self::Mention)
+        matches!(
+            self,
+            Self::Device | Self::Model | Self::Mention | Self::Context
+        )
     }
 }
 /// Sidebar arrangement, stored on this device and restored on launch.
@@ -126,6 +133,8 @@ struct Prefs {
     slim: bool,
     /// Closing the window quits instead of leaving Torque in the tray.
     quit_on_close: bool,
+    /// A local reminder, not a billing setting.
+    openrouter_refill_cents: Option<u32>,
     /// The version whose changes this device was last told about.
     seen_version: String,
     terminal_height: f32,
@@ -133,22 +142,17 @@ struct Prefs {
     pinned: bool,
     /// The same for the terminal under the conversation.
     dock_pinned: bool,
+    /// Inline suggestions send nearby source to the assist model only after opting in.
+    file_completions: bool,
     /// Models a turn was sent with on this device, newest first, as `provider:model`.
     recent_models: Vec<String>,
     /// Provider sections folded shut in the model menu, by section key.
     folded_models: Vec<String>,
+    folded_context: Vec<String>,
     /// The effort level chosen for a model, by `provider:model`. Absent: its default.
     efforts: HashMap<String, String>,
     /// Models whose turns run on their faster service tier, as `provider:model`.
     fast: Vec<String>,
-}
-/// A sent turn shown before the engine has stored it.
-struct Outgoing {
-    project: String,
-    // Empty when sent from a draft: the conversation did not exist yet.
-    thread: String,
-    prompt: String,
-    pictures: Vec<Photo>,
 }
 struct Confirmation {
     title: String,
@@ -235,14 +239,17 @@ struct Composer {
     // Every harness's models on `catalog_device`, loaded once and kept warm.
     catalog: HashMap<String, Vec<ModelRow>>,
     catalog_device: String,
+    context: composer::ContextMenu,
     device: String,
     choice: usize,
-    submitted: Option<(String, String)>,
-    outgoing: Option<Outgoing>,
+    submitted: Option<send::Submission>,
+    flight: Option<send::Flight>,
+    // Keep the optimistic rows' presentation keys when history gives them real IDs.
+    sent_keys: HashMap<String, String>,
     // Where the model, effort and device chips and the composer itself sit in
     // the window: a press on a chip is not a press outside its menu, and the
     // effort slider opens over its chip.
-    spots: Rc<Cell<[Bounds<Pixels>; 4]>>,
+    spots: Rc<Cell<[Bounds<Pixels>; 5]>>,
     // Counts effort changes: each one replays the chip's pop.
     effort_changes: u64,
     // The effort slider's thumb is being dragged.
@@ -292,6 +299,8 @@ pub struct Torque {
     last_notice: Option<(bool, String)>,
     popup: Popup,
     files: Files,
+    file_tabs: file_tabs::FileTabs,
+    links: links::Links,
     git: GitView,
     vault: Vault,
     board: BoardView,
@@ -346,6 +355,7 @@ impl Torque {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let fields = Fields::new(window, cx);
+        file_tabs::install(cx);
         let composer = Composer::new(window, cx);
         // Closing the window leaves Torque running, so this device stays
         // reachable for delegated work. Quit ends it.
@@ -401,6 +411,8 @@ impl Torque {
             last_notice: None,
             popup: Popup::None,
             files: Files::default(),
+            file_tabs: Default::default(),
+            links: Default::default(),
             git: GitView::default(),
             vault: Vault::default(),
             board: BoardView::default(),
@@ -519,12 +531,11 @@ impl Torque {
         let project = &self.workspace.project;
         let thread = &self.workspace.thread;
         match event {
-            Event::Fatal { message } => self.fatal = Some(message),
+            Event::Fatal { message } => {
+                self.restore_send(window, cx);
+                self.fatal = Some(message);
+            }
             Event::Error { message, op } => {
-                if matches!(op.as_deref(), Some("send" | "steer")) {
-                    self.composer.submitted = None;
-                    self.composer.outgoing = None;
-                }
                 if op.as_deref() == Some("files") {
                     // A listing that failed is not still on its way.
                     self.files.loading.clear();
@@ -539,12 +550,13 @@ impl Torque {
                     // Nothing asked of the old engine will be answered now.
                     self.pending.clear();
                     self.approvals.clear();
-                    self.composer.submitted = None;
-                    self.composer.outgoing = None;
+                    self.restore_send(window, cx);
                     for job in &mut self.console.jobs {
                         job.exit.get_or_insert(130);
                     }
                     self.console.assist.engine_restarted();
+                    self.file_engine_restarted(cx);
+                    self.links = Default::default();
                     // Said once the new engine has sent its state, which
                     // clears whatever notice is showing as it arrives.
                     cx.spawn(async move |this, cx| {
@@ -559,9 +571,17 @@ impl Torque {
             }
             Event::Complete { ticket, op } => {
                 self.pending.remove(&ticket);
-                if op == "send" || op == "steer" {
-                    self.composer.submitted = None;
-                    self.composer.outgoing = None;
+                // An accepted send has already emitted `sent`. Errors only
+                // name the op; wait for its ticket so an old handoff failure
+                // cannot restore a subsequent draft.
+                if matches!(op.as_str(), "send" | "steer")
+                    && self
+                        .composer
+                        .submitted
+                        .as_ref()
+                        .is_some_and(|s| s.ticket == ticket)
+                {
+                    self.restore_send(window, cx);
                 }
             }
             Event::State { state } => {
@@ -582,8 +602,11 @@ impl Torque {
                     }
                 }
                 let checkout_changed = self.workspace.cwd != state.cwd;
+                self.composer.context.invalidate();
                 if moved || checkout_changed {
                     self.reset_checkout(window, cx);
+                    self.composer.context.reset();
+                    self.links = Default::default();
                 }
                 if switched {
                     self.board = BoardView::default();
@@ -615,8 +638,24 @@ impl Torque {
                     self.prefs = Some(prefs);
                     self.greet_version(state.ui.is_null(), &state.version, cx);
                 }
+                if self.prefs().openrouter_refill_cents.is_some() {
+                    let router = |p: &&Integration| p.id == "openrouter" && p.connected;
+                    let previous = self.workspace.providers.iter().find(router);
+                    let next = state.providers.iter().find(router);
+                    if next.is_none()
+                        || previous.is_some_and(|p| next.is_some_and(|n| p.hint != n.hint))
+                    {
+                        self.update_prefs(|p| p.openrouter_refill_cents = None, cx);
+                    }
+                }
+                if switched || checkout_changed {
+                    self.switch_files(&state, window, cx);
+                }
                 self.workspace = state;
                 self.ready = true;
+                if moved || checkout_changed || self.file_tabs.reconnect {
+                    self.refresh_file_tabs(cx);
+                }
                 if let Some(p) = self.project() {
                     window.set_window_title(&format!("{} — Torque", p.title()))
                 } else {
@@ -648,6 +687,7 @@ impl Torque {
                 }
             }
             Event::Projects { projects } => {
+                self.composer.context.invalidate();
                 self.threads
                     .retain(|id, _| projects.iter().any(|p| &p.id == id));
                 self.projects = projects
@@ -668,13 +708,14 @@ impl Torque {
                 project: p,
                 messages,
             } if &t == thread && &p == project => {
-                self.messages = messages;
-                self.chat_scroll.scroll_to_bottom();
+                self.receive_history(messages);
             }
             Event::Message { thread: t, message } if &t == thread => {
                 if let Some(last) = self.messages.last_mut().filter(|m| m.id == message.id) {
                     *last = message;
-                    if self.chat_scroll.max_offset().y + self.chat_scroll.offset().y < px(70.) {
+                    if self.composer.flight.is_none()
+                        && self.chat_scroll.max_offset().y + self.chat_scroll.offset().y < px(70.)
+                    {
                         self.chat_scroll.scroll_to_bottom()
                     }
                 }
@@ -682,12 +723,16 @@ impl Torque {
             Event::Sent {
                 thread: t,
                 project: p,
-            } => self.sent(p, t, window, cx),
+            } => self.sent(p, t),
             Event::Git { project: p, state } if &p == project => {
                 if self.git.data == state {
                     return;
                 }
                 self.git.data = state;
+                self.refresh_links(cx);
+            }
+            Event::MentionFiles { request, entries } => {
+                self.composer.context.receive(request, entries);
             }
             Event::Files {
                 project: p,
@@ -697,8 +742,32 @@ impl Torque {
             } if &p == project => self.on_files(path, query, entries, cx),
             Event::File {
                 project: p,
+                cwd,
+                id,
                 content,
-            } if &p == project => self.on_file(content, cx),
+            } if &p == project && cwd == self.workspace.cwd => {
+                self.on_file(id, content, window, cx)
+            }
+            Event::FileChanged { cwd, path, version } if cwd == self.workspace.cwd => {
+                self.file_changed(&path, &version, cx)
+            }
+            Event::FileSaved {
+                id,
+                version,
+                conflict,
+                error,
+            } => self.file_saved(&id, version, conflict, error, cx),
+            Event::FileSuggestion { id, text, error } => {
+                self.file_suggestion(&id, text, error, window, cx)
+            }
+            Event::ResolvedLinks { cwd, request, hits } if cwd == self.workspace.cwd => {
+                self.resolved_links(request, hits, cx)
+            }
+            Event::Thumbnail {
+                cwd,
+                request,
+                image,
+            } if cwd == self.workspace.cwd => self.link_thumbnail(request, image),
             Event::Diff {
                 project: p,
                 path,
@@ -724,6 +793,7 @@ impl Torque {
                             .unwrap_or_default(),
                     );
                 }
+                self.composer.context.invalidate();
                 self.board.data = data;
                 self.board.loaded = true;
             }
@@ -801,6 +871,7 @@ impl Torque {
                 self.console.jobs.retain(|j| j.id != "reference");
                 self.console.jobs.push(Job {
                     id: "reference".into(),
+                    cwd: String::new(),
                     project: self.workspace.project.clone(),
                     thread: self.workspace.thread.clone(),
                     source: "Torque Script reference".into(),
@@ -813,6 +884,7 @@ impl Torque {
             }
             Event::Job {
                 id,
+                cwd,
                 project,
                 thread,
                 source,
@@ -829,6 +901,7 @@ impl Torque {
                 }
                 self.console.jobs.push(Job {
                     id,
+                    cwd,
                     project,
                     thread,
                     source,
@@ -848,6 +921,7 @@ impl Torque {
                 }
             }
             Event::JobExit { id, code } => {
+                self.refresh_links(cx);
                 if let Some(job) = self.console.jobs.iter_mut().find(|j| j.id == id) {
                     job.exit = Some(code)
                 }
@@ -917,7 +991,8 @@ impl Torque {
                 self.threads.clear();
                 self.more.clear();
                 self.composer.catalog_device.clear();
-                self.composer.outgoing = None;
+                self.composer.flight = None;
+                self.composer.sent_keys.clear();
                 self.composer.drafts.clear();
                 self.console = Console::default();
                 self.blocks.clear();
@@ -1018,7 +1093,7 @@ impl Torque {
                     self.issue(json!({"op":"approve","id":a.id,"answer":answer}), cx)
                 }
             }
-            "f0" | "f1" | "f2" | "f3" | "f4" | "f5" => self.save_integration(window, cx),
+            "f0" | "f1" | "f2" | "f3" | "f4" | "f5" | "refill" => self.save_integration(window, cx),
             "integration" => self.first_integration(window, cx),
             "roleModel" => self.save_role(window, cx),
             "assistModel" => self.first_assist_model(window, cx),
@@ -1031,13 +1106,14 @@ impl Torque {
                     self.issue(json!({"op":"project","id":p.id}), cx)
                 }
             }
-            "model" => {
+            "model" | "context" => {
                 self.picker_key("enter", window, cx);
             }
             "group" => self.set_group(window, cx),
             "icon" => self.pick_first_icon(cx),
             "repo" => self.add_first_repo(cx),
             "fileFilter" => self.filter_files(cx),
+            "fileAsk" => self.request_file_edit(window, cx),
             "commit" => self.commit_changes(window, cx),
             "envKey" | "envValue" => self.save_env_row(window, cx),
             "url" => self.preview_url(cx),

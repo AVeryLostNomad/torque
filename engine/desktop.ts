@@ -4,6 +4,7 @@ import { readFile, stat } from 'node:fs/promises'
 import { z } from 'zod'
 import { Agents, mention } from './agents.ts'
 import { Boards } from './boards.ts'
+import { Finder, references } from './mentions.ts'
 import { Mesh, type Broadcast } from './mesh.ts'
 import { Worktrees } from './worktrees.ts'
 import { Outputs } from './output.ts'
@@ -29,7 +30,10 @@ import { Runnables, type Runnable, type Survey } from './runnables.ts'
 import { effort, efforts, emptyDraft, id, identifier, picture, provider, type Edit, type Project } from './protocol.ts'
 import type { Message } from './protocol.ts'
 import { Usage } from './usage.ts'
+import { openRouterWallet } from './openrouter.ts'
 import { Completer } from './complete.ts'
+import { OpenFiles } from './openfiles.ts'
+import { resolveLinks, thumbnail } from './links.ts'
 import type { Room } from './room.ts'
 import type { Harness, Integration, Interaction, ModelRow, Picture, PreviewTarget, Provider, Repo } from './types.ts'
 import * as git from './git/index.ts'
@@ -123,6 +127,7 @@ export class Desktop {
   private output!: Outputs
   private agents!: Agents
   private boards!: Boards
+  private finder = new Finder()
   private auth?: AbortController
   private polling?: ReturnType<typeof setInterval>
   private rules?: ReturnType<typeof setInterval>
@@ -165,6 +170,8 @@ export class Desktop {
   private suggesting = false
   // What the terminal prompt offers and explains while a line is typed.
   private completer: Completer
+  // Saving, watching and the small model's help for the files open in the editor.
+  private openFiles: OpenFiles
   // The spellings of the open conversation's root, kept while it is the same folder.
   private rooted = { path: '', roots: [] as string[] }
   // The model rows last listed per device and harness, to check a chosen effort against.
@@ -199,6 +206,7 @@ export class Desktop {
       )
     this.runnables = new Runnables(this.assist)
     this.completer = new Completer(this.assist, send)
+    this.openFiles = new OpenFiles(this.assist, send)
     void this.chooseAssist()
     this.notifier = new Notifier(
       profile.directory,
@@ -215,7 +223,8 @@ export class Desktop {
     if (profile.settings.identity && !profile.settings.accounts) this.save()
     void this.chooseGuard()
     if (services.offline) return
-    this.usage = new Usage((harnesses) => send('usage', { harnesses }))
+    const wallet = openRouterWallet(() => this.profile.settings.apiKeys.OPENROUTER_API_KEY)
+    this.usage = new Usage((harnesses) => send('usage', { harnesses }), undefined, undefined, wallet)
     this.usage.start()
     this.updater.start()
     void Promise.all(harnessIds.map(probe))
@@ -604,6 +613,7 @@ export class Desktop {
     clearInterval(this.rules)
     clearInterval(this.sidebar)
     await this.agents.stop()
+    this.openFiles.close()
     await this.output.close()
     await this.mesh.close()
   }
@@ -772,7 +782,10 @@ export class Desktop {
       const unnamed = !thread.head && thread.title === 'New conversation'
       if (room.project.repo && (thread.card || /@(?:board:|(?:[\w.-]+\/[\w.-]+)?#\d+)/.test(prompt)))
         await this.boards.refresh(room, true)
-      const context = this.boards.references(room, prompt, thread.card)
+      const local = chosen === this.mesh.actor.deviceId
+      const picked = references(q.mentions, this.mesh.catalog,
+        local ? (p) => this.profile.store.get<string>(this.mesh.workspace(p), 'root') : undefined)
+      const context = [picked, this.boards.references(room, prompt, thread.card)].filter(Boolean).join('\n')
       const engine = provider.parse(q.provider)
       const model = str(q.model).trim() || 'default'
       const level = effort.parse(str(q.effort))
@@ -888,6 +901,7 @@ export class Desktop {
         const name = str(q.name).trim().toUpperCase()
         const value = str(q.value).trim()
         saveSetting(settings.apiKeys, name, value)
+        if (name === 'OPENROUTER_API_KEY') this.usage?.forget('openrouter')
         this.save()
         this.state()
         void this.chooseGuard()
@@ -924,6 +938,7 @@ export class Desktop {
             (secret) => {
               // The same path a pasted key takes.
               saveSetting(this.profile.settings.apiKeys, 'OPENROUTER_API_KEY', secret)
+              this.usage?.forget('openrouter')
               this.save()
               this.state()
               void this.chooseGuard()
@@ -944,6 +959,7 @@ export class Desktop {
         return
       case 'disconnect': {
         const entry = disconnect(settings.apiKeys, key)
+        if (entry.id === 'openrouter') this.usage?.forget('openrouter')
         this.save()
         this.state()
         void this.chooseGuard()
@@ -1084,6 +1100,17 @@ export class Desktop {
         })
         return
       }
+      // Local hints only. Never prepare a checkout, route to another device or browse GitHub.
+      case 'resolveLinks':
+      case 'thumbnail': {
+        const cwd = room?.path()
+        if (!cwd || q.cwd !== cwd) return
+        const fields = q.op === 'thumbnail'
+          ? { path, image: await thumbnail(cwd, path) }
+          : { hits: await resolveLinks(cwd, q.paths) }
+        this.send(q.op === 'thumbnail' ? 'thumbnail' : 'resolvedLinks', { cwd, request: q.request, ...fields })
+        return
+      }
       case 'guide':
         this.send('compiled', { script: actions.guide })
         return
@@ -1098,6 +1125,17 @@ export class Desktop {
         void this.completer.handle(q, room?.path() ?? '', runner.os)
         return
       }
+      case 'mentionFiles': {
+        // A checkout can be absent or go away while typing. The other
+        // sections of the picker are independent of the local index.
+        const cwd = room?.path() || ''
+        const entries = await this.finder.find(cwd, str(q.query), q.fresh === true).catch(() => [])
+        this.send('mentionFiles', { request: q.request, entries })
+        return
+      }
+      case 'watchFiles':
+        // Leaving the last project must also close its file watchers.
+        return this.openFiles.watch(room ? this.trees.located(room) : '', z.array(z.string()).parse(q.paths))
       case 'watch':
         this.output.watch(q.enabled === true)
         return
@@ -1110,7 +1148,20 @@ export class Desktop {
         return this.selectThread(room, key)
       case 'files':
       case 'file':
-        return this.trees.browse(room, path, q.op === 'file', str(q.query).trim())
+        return this.trees.browse(room, path, q.op === 'file', str(q.query).trim(), key)
+      case 'saveFile': {
+        const cwd = this.trees.located(room)
+        if (!cwd || cwd !== q.cwd || room.project.role === 'viewer' || typeof q.text !== 'string') {
+          this.send('fileSaved', { id: key, error: 'Cannot save: this checkout is not open for editing.' })
+          return
+        }
+        return this.openFiles.save(key, cwd, path, q.text, q.force === true ? undefined : str(q.base))
+      }
+      case 'askFile':
+      case 'completeFile':
+        // Let the next keystroke cancel the request without waiting for the model.
+        void this.openFiles.suggest(q)
+        return
       case 'git':
         await this.trees.refresh(room)
         return

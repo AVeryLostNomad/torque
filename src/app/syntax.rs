@@ -722,9 +722,10 @@ pub fn prompt(text: &str) -> Vec<(Range<usize>, HighlightStyle)> {
 
 /// Text ready to show: the root replaced, the colours worked out. It takes
 /// the font, size and base colour of the element it is put in.
+#[derive(Clone)]
 pub struct Code {
-    text: SharedString,
-    styles: Vec<(Range<usize>, HighlightStyle)>,
+    pub(super) text: SharedString,
+    pub(super) styles: Vec<(Range<usize>, HighlightStyle)>,
     /// The path the first `%ROOT%` replaced, for the tooltip.
     real: Option<SharedString>,
 }

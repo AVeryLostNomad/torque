@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import manifest from '../package.json'
-import { check, json, notes, release } from '../tools/changelog.ts'
+import { base, check, cut, json, next, notes, type Desk } from '../tools/changelog.ts'
 import { limits, markdown, parse, publish, read, unreleased } from './changelog.ts'
 
 const cleanup: Array<() => unknown> = []
@@ -197,33 +197,133 @@ test('a version without entries cannot be released', () => {
   )
 })
 
-test('cutting a version dates what was unreleased and sets the version to publish', () => {
-  const head = '# Changelog\n\nIntro.\n\n## Unreleased\n\n'
-  const written = '### New\n\n- **Run menu.** Lists what a project\n  can run.\n\n### Fixed\n\n- A crash\n\n'
-  const earlier = '## 0.1.0 — 2026-01-01\n\n- First\n'
+const head = '# Changelog\n\nIntro.\n\n## Unreleased\n\n'
+const written = '### New\n\n- **Run menu.** Lists what a project\n  can run.\n\n### Fixed\n\n- A crash\n\n'
+const earlier = '## 0.1.0 — 2026-01-01\n\n- First\n'
+const desk: Desk = {
+  git(command, ...args) {
+    if (command === 'rev-parse') return 'tagged\n'
+    if (command === 'log' && args.includes('tagged..HEAD'))
+      return 'Zoom in\0Use the mouse wheel to zoom.\n\0Fix a crash\0\0'
+    if (command === 'diff' && args.includes('tagged')) return ' preview.rs | 9 +++++++--\n'
+  },
+  ask: async () => '',
+  editor: (text) => text,
+  today: () => '2026-02-03',
+}
+
+test('a version step carries and resets the smaller parts; older and duplicate versions are refused', async () => {
+  expect(next('2.9.12', 'patch')).toBe('2.9.13')
+  expect(next('2.9.12', 'minor')).toBe('2.10.0')
+  expect(next('2.9.12', 'major')).toBe('3.0.0')
+  expect(next('2.9.12', '2.10.1')).toBe('2.10.1')
+  expect(() => next('0.1.0', 'v0.2')).toThrow('X.Y.Z')
+  expect(() => next('0.1.0', '0.0.9')).toThrow('0.0.9 is older than 0.1.0')
   const root = checkout('0.1.0', head + written + earlier)
-  expect(() => release(root, 'v0.2')).toThrow('X.Y.Z')
-  expect(() => release(root, '0.1.0')).toThrow('already has a section for 0.1.0')
-  expect(() => release(root, '0.0.9')).toThrow('0.0.9 is older than 0.1.0')
-  expect(release(root, '0.2.0', '2026-02-03')).toContain('v0.2.0')
+  await expect(cut(root, '0.1.0', desk)).rejects.toThrow('already has a section for 0.1.0')
+  await expect(cut(checkout('0.1.0', earlier), 'minor', desk)).rejects.toThrow('Unreleased')
+})
+
+test('a release tag wins over the manifest history; without it find the current version, not any script edit', () => {
+  const history: Desk['git'] = (cmd, ...args) => {
+    if (cmd === 'log' && args.includes('package.json') && args.some((arg) => arg.includes('0\\.1\\.0')))
+      return 'version-commit\n'
+  }
+  expect(base((cmd, ...args) => args.includes('refs/tags/v0.1.0^{commit}') ? 'release\n' : history(cmd, ...args),
+    '0.1.0')).toBe('release')
+  expect(base(history, '0.1.0')).toBe('version-commit')
+  expect(base(history, '0.1.1')).toBeUndefined()
+})
+
+test('the writer sees their own Markdown before suggestions, edits it and seals only the saved notes', async () => {
+  const root = checkout('0.1.0', head + written + earlier)
+  let prompt = ''
+  let draft = ''
+  const result = await cut(root, 'minor', {
+    ...desk,
+    async ask(question) {
+      prompt = question.prompt
+      return '```markdown\n### New\n\n- Zoom in.\n\n### Fixed\n\n- A crash\n```'
+    },
+    editor(text) {
+      draft = text
+      return text.replace('Zoom in.', 'Zoom with the mouse wheel.').replace('- A crash', '; - A crash')
+    },
+  })
+  expect(JSON.parse(prompt)).toMatchObject({
+    written: written.trim(),
+    log: expect.stringContaining('Zoom in\nUse the mouse wheel to zoom.'),
+    diff: expect.stringContaining('preview.rs'),
+  })
+  expect(draft).toStartWith(written.replace('can run.', 'can run.\n- Zoom in.'))
+  expect(result).toContain('push to main')
+  const edited = '### New\n\n- **Run menu.** Lists what a project\n  can run.\n- Zoom with the mouse wheel.\n\n### Fixed'
   expect(readFileSync(join(root, 'CHANGELOG.md'), 'utf8')).toBe(
-    `${head}## 0.2.0 — 2026-02-03\n\n${written}${earlier}`
+    `${head}## 0.2.0 — 2026-02-03\n\n${edited}\n\n${earlier}`
   )
   expect(readFileSync(join(root, 'package.json'), 'utf8')).toBe(
     '{\n  "name": "demo",\n  "version": "0.2.0",\n  "private": true\n}\n'
   )
   expect(check(root)).toBe('CHANGELOG.md describes 0.2.0: 2 entries.')
-  expect(notes(root)).toBe('### New\n\n- **Run menu.** Lists what a project can run.\n\n### Fixed\n\n- A crash\n')
+  expect(notes(root)).toBe('### New\n\n- **Run menu.** Lists what a project can run.\n- Zoom with the mouse wheel.\n')
   expect(notes(root, '0.1.0')).toBe('- First\n')
   expect(markdown(read(JSON.parse(json(root)))[0])).toBe(notes(root))
-  // Nothing is left to cut a second time, and nothing was written by the attempt.
-  expect(() => release(root, '0.3.0', '2026-03-01')).toThrow('Nothing to release')
-  expect(readFileSync(join(root, 'package.json'), 'utf8')).toContain('"version": "0.2.0"')
-  expect(() => release(checkout('0.1.0', '## 0.1.0\n- First\n'), '0.2.0')).toThrow('Nothing to release')
-  // A changelog saved with Windows line endings keeps them.
-  const windows = checkout('0.1.0', '## Unreleased\r\n\r\n- Next\r\n\r\n## 0.1.0\r\n\r\n- First\r\n')
-  release(windows, '0.1.1', '2026-02-04')
-  expect(readFileSync(join(windows, 'CHANGELOG.md'), 'utf8')).toBe(
-    '## Unreleased\r\n\r\n## 0.1.1 — 2026-02-04\r\n\r\n- Next\r\n\r\n## 0.1.0\r\n\r\n- First\r\n'
+})
+
+test('a failed model leaves raw subjects commented out, and Windows files keep CRLF and version metadata', async () => {
+  const root = checkout('0.1.0', '## Unreleased\r\n\r\n- Next\r\n\r\n## 0.1.0\r\n\r\n- First\r\n')
+  mkdirSync(join(root, 'assets'))
+  const resource = join(root, 'assets/torque.rc')
+  const rc = ' FILEVERSION 0,1,0,0\r\n PRODUCTVERSION 0,1,0,0\r\n' +
+    ' VALUE "FileVersion", "0.1.0\\0"\r\n VALUE "ProductVersion", "0.1.0\\0"\r\n'
+  writeFileSync(resource, rc)
+  const manifest = join(root, 'package.json')
+  const before = readFileSync(manifest, 'utf8').replaceAll('\n', '\r\n')
+  writeFileSync(manifest, before)
+  let draft = ''
+  await cut(root, 'patch', {
+    ...desk,
+    ask: async () => { throw Error('offline') },
+    editor(text) {
+      draft = text
+      return text.replaceAll('\n', '\r\n')
+    },
+  })
+  expect(draft).toStartWith('- Next\n\n')
+  expect(draft).toContain('; No model answered')
+  expect(draft).toContain('; - Zoom in\n; - Fix a crash')
+  expect(readFileSync(join(root, 'CHANGELOG.md'), 'utf8')).toBe(
+    '## Unreleased\r\n\r\n## 0.1.1 — 2026-02-03\r\n\r\n- Next\r\n\r\n## 0.1.0\r\n\r\n- First\r\n'
   )
+  expect(readFileSync(manifest, 'utf8')).toBe(before.replace('0.1.0', '0.1.1'))
+  expect(readFileSync(resource, 'utf8')).toBe(rc.replaceAll('0,1,0,0', '0,1,1,0').replaceAll('0.1.0', '0.1.1'))
+  expect(check(root)).toContain('0.1.1')
+  writeFileSync(resource, rc)
+  expect(() => check(root)).toThrow('does not match')
+})
+
+test('an empty Unreleased section can be drafted from scratch, but unchanged comments never seal', async () => {
+  const root = checkout('0.1.0', head + earlier)
+  await expect(cut(root, 'patch', desk)).rejects.toThrow('Empty draft')
+  await cut(root, 'patch', { ...desk, ask: async () => '### Improved\n\n- Zoom with the mouse wheel.' })
+  expect(notes(root)).toBe('### Improved\n\n- Zoom with the mouse wheel.\n')
+})
+
+test('editor failure, clearing the file, invalid headings and unfinished markup leave all files untouched', async () => {
+  const text = head + written + earlier
+  const root = checkout('0.1.0', text)
+  const before = readFileSync(join(root, 'package.json'), 'utf8')
+  const cases = [
+    [undefined, 'editor failed'],
+    ['', 'Empty draft'],
+    ['; ignored\r\n', 'Empty draft'],
+    ['### New\n', 'at least one entry'],
+    ['- Next\n## 9.9.9\n- Extra', 'Use ###'],
+    ['- Next\n<!--', 'unfinished'],
+  ] as const
+  for (const [saved, message] of cases) {
+    await expect(cut(root, 'major', { ...desk, editor: () => saved })).rejects.toThrow(message)
+    expect(readFileSync(join(root, 'CHANGELOG.md'), 'utf8')).toBe(text)
+    expect(readFileSync(join(root, 'package.json'), 'utf8')).toBe(before)
+  }
 })

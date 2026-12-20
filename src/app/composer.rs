@@ -6,6 +6,9 @@ use gpui::{
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+mod context;
+pub(super) use context::ContextMenu;
+use context::{Kind, Suggestion};
 mod flow;
 
 #[derive(Clone, Copy)]
@@ -166,9 +169,16 @@ fn slash_query(text: &str, cursor: usize) -> Option<&str> {
     .then_some(query)
 }
 
+#[derive(Clone)]
+enum Mark {
+    Provider(String),
+    Context(Kind),
+}
+
+#[derive(Clone)]
 enum Pick {
     Command(&'static Shortcut),
-    Mention(Box<Suggestion>),
+    Mention(Rc<Suggestion>),
     Device(usize),
     Settings(usize),
     // `model` is "default" for the harness's own choice. A starred or lately
@@ -178,12 +188,11 @@ enum Pick {
         model: String,
         group: Group,
     },
-    /// A provider's heading in the model menu. It is a row like any other:
-    /// the cursor stops on it, and it folds the provider's models away.
+    /// A heading is a row too: the cursor stops on it to fold its section.
     Section {
         key: String,
         title: String,
-        provider: String,
+        mark: Mark,
         count: usize,
         open: bool,
     },
@@ -237,8 +246,7 @@ impl Line {
                 } => listing(*group, provider, model),
                 Pick::Section { key, .. } => heading_row(key),
                 Pick::Command(command) => hashed((3u8, command.0)),
-                // Suggestions change wholesale: one is known by its place.
-                Pick::Mention(_) => hashed((4u8, index)),
+                Pick::Mention(s) => s.key(),
                 Pick::Device(device) => hashed((5u8, device)),
                 Pick::Settings(page) => hashed((6u8, page)),
                 Pick::CustomModel(_) => hashed(7u8),
@@ -255,6 +263,12 @@ fn line_up(picks: &[Pick]) -> Vec<Line> {
     for (index, pick) in picks.iter().enumerate() {
         match pick {
             Pick::Section { title, .. } => last.clone_from(title),
+            Pick::Mention(s) => {
+                if last != s.kind.title() {
+                    last = s.kind.title().into();
+                    lines.push(Line::Caption(last.clone(), Some(stock(s.kind.icon()))));
+                }
+            }
             Pick::Model {
                 provider,
                 model,
@@ -440,7 +454,7 @@ fn arrange(
             picks.push(Pick::Section {
                 key: key.clone(),
                 title: section(provider, id),
-                provider: (*provider).to_owned(),
+                mark: Mark::Provider((*provider).to_owned()),
                 count: members.clone().count(),
                 open,
             })
@@ -531,7 +545,7 @@ struct Shown {
     /// leaves is drawn from there until it is gone.
     flow: Flow<Rc<Left>>,
     lines: Vec<Line>,
-    items: Vec<Pick>,
+    items: Rc<Vec<Pick>>,
     /// Nothing has been drawn yet: the menu opens with its rows in place.
     fresh: bool,
     /// The row whose star was just pressed. The next frame keeps it under
@@ -631,14 +645,8 @@ pub(super) const PLACEHOLDER: &str = "Ask anything · / for commands · @ for co
 const SPOT_MODEL: usize = 0;
 const SPOT_EFFORT: usize = 1;
 const SPOT_DEVICE: usize = 2;
-const SPOT_FRAME: usize = 3;
-
-struct Suggestion {
-    value: String,
-    label: String,
-    detail: String,
-    icon: &'static str,
-}
+const SPOT_CONTEXT: usize = 3;
+const SPOT_FRAME: usize = 4;
 impl Composer {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Torque>) -> Self {
         let field = cx.new(|cx| {
@@ -710,6 +718,11 @@ impl Composer {
                     this.composer
                         .pictures
                         .retain(|id, _| atoms.iter().any(|atom| atom.id.as_ref() == id));
+                    this.composer.context.invalidate();
+                    if this.popup == Popup::Context {
+                        cx.notify();
+                        return;
+                    }
                     let mention = mention_range(field).is_some();
                     let command = slash_query(field.text(), field.cursor()).is_some_and(|query| {
                         commands(query, this.composer.provider == "omp")
@@ -717,15 +730,15 @@ impl Composer {
                             .is_some()
                     });
                     if mention || command {
+                        if mention && this.popup != Popup::Mention {
+                            this.composer.context.reset();
+                        }
                         this.popup = Popup::Mention;
                         this.shown_popup = Popup::Mention;
                         this.composer.choice = 0;
-                        if mention
-                            && !this.board.loaded
-                            && !this.busy("boards")
-                            && this.project().is_some_and(|p| p.repo.is_some())
-                        {
-                            this.issue(json!({"op":"boards","cached":true}), cx)
+                        if let Some(range) = mention_range(field) {
+                            let query = field.text()[range.start + 1..range.end].to_owned();
+                            this.search_context(&query, cx);
                         }
                     } else if matches!(this.popup, Popup::Mention | Popup::Device) {
                         this.popup = Popup::None;
@@ -775,10 +788,12 @@ impl Composer {
             model: "default".into(),
             catalog: HashMap::new(),
             catalog_device: String::new(),
+            context: ContextMenu::default(),
             device: String::new(),
             choice: 0,
             submitted: None,
-            outgoing: None,
+            flight: None,
+            sent_keys: HashMap::new(),
         }
     }
 }
@@ -795,7 +810,7 @@ fn mention_range(field: &RichEditor) -> Option<std::ops::Range<usize>> {
     }
     Some(start..end)
 }
-fn draft_key(state: &Workspace) -> String {
+pub(super) fn draft_key(state: &Workspace) -> String {
     format!("{}:{}", state.project, state.thread)
 }
 impl Torque {
@@ -806,18 +821,19 @@ impl Torque {
         cx: &mut Context<Self>,
     ) {
         let current = draft_key(&self.workspace);
-        // The first send creates a conversation before dispatch. Preserve
-        // its draft and attachments until the engine acknowledges the turn.
+        self.composer.sent_keys.clear();
+        // The first send allocates a thread. Both a possible recovery and
+        // anything typed since Enter now belong to that conversation.
         if self.workspace.thread.is_empty()
             && self.workspace.project == next.project
-            && self
-                .composer
-                .submitted
-                .as_ref()
-                .is_some_and(|(key, _)| key == &current)
+            && !self.composer.drafts.contains_key(&draft_key(next))
+            && let Some(send) = self.composer.submitted.as_mut()
+            && send.key == current
         {
+            send.key = draft_key(next);
             return;
         }
+        self.composer.flight = None;
         let document = self.composer.field.read(cx).document();
         let mut pictures = std::mem::take(&mut self.composer.pictures);
         if !document.text.is_empty() {
@@ -835,30 +851,6 @@ impl Torque {
         self.composer.field.update(cx, |field, cx| {
             field.set_document(draft.document, window, cx)
         });
-    }
-    pub(super) fn sent(
-        &mut self,
-        project: String,
-        thread: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.composer.outgoing = None;
-        if let Some((from, prompt)) = self.composer.submitted.take() {
-            self.composer.drafts.remove(&from);
-            if project == self.workspace.project
-                && thread == self.workspace.thread
-                && self.composer.field.read(cx).text() == prompt
-            {
-                self.composer
-                    .field
-                    .update(cx, |s, cx| s.set_text("", window, cx));
-                self.composer.pictures.clear();
-            }
-        }
-        self.popup = Popup::None;
-        self.chat_scroll.scroll_to_bottom();
-        cx.notify();
     }
     pub(super) fn attach(&mut self, photo: Photo, window: &mut Window, cx: &mut Context<Self>) {
         if self
@@ -899,106 +891,11 @@ impl Torque {
         self.composer.pictures.insert(key, photo);
         cx.notify();
     }
-    fn suggestions(&self, cx: &App) -> Vec<Suggestion> {
-        let input = self.composer.field.read(cx);
-        let Some(range) = mention_range(input) else {
-            return vec![];
-        };
-        let needle = input.text()[range.start + 1..range.end].to_lowercase();
-        let mut choices = Vec::new();
-        let mut add = |value: String, label: String, detail: String, icon: &'static str| {
-            if choices.len() < 9
-                && (needle.is_empty()
-                    || value.to_lowercase().contains(&needle)
-                    || label.to_lowercase().contains(&needle))
-                && !choices.iter().any(|s: &Suggestion| s.value == value)
-            {
-                choices.push(Suggestion {
-                    value,
-                    label,
-                    detail,
-                    icon,
-                });
-            }
-        };
-        for device in &self.workspace.devices {
-            if device.online
-                && (device.id == self.workspace.hardware.id
-                    || device.accepting && self.project().is_some_and(|p| !p.local))
-            {
-                add(
-                    format!("@{}", device.name),
-                    device.name.clone(),
-                    format!("{} · {} cores", device.os, device.cores),
-                    "monitor",
-                )
-            }
-        }
-        for board in &self.board.data.boards {
-            add(
-                format!("@board:{}", board.id),
-                format!("{} · #{}", board.title, board.number),
-                "GitHub Project".into(),
-                "columns-3",
-            );
-        }
-        for card in self
-            .board
-            .data
-            .boards
-            .iter()
-            .flat_map(|b| b.cards.iter())
-            .chain(self.board.data.issues.iter())
-        {
-            let repo = if card.repo.is_empty() {
-                self.project().map(|p| p.name.as_str()).unwrap_or_default()
-            } else {
-                &card.repo
-            };
-            let (value, prefix) = if let Some(n) = card.number {
-                (format!("@{repo}#{n}"), format!("#{n}  "))
-            } else {
-                (format!("@{}", card.id), String::new())
-            };
-            add(
-                value,
-                format!("{prefix}{}", card.title),
-                repo.to_owned(),
-                "panel-top",
-            );
-        }
-        for project in &self.projects {
-            if project.hidden != Some(true) && project.repo.is_some() {
-                add(
-                    format!("@{}", project.name),
-                    project.name.clone(),
-                    "Repository".into(),
-                    "github",
-                )
-            }
-        }
-        choices
-    }
-    fn complete_mention(&mut self, s: &Suggestion, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(range) = mention_range(self.composer.field.read(cx)) else {
-            return;
-        };
-        let label = short(&s.label, 38);
-        self.composer.field.update(cx, |field, cx| {
-            field.insert_atom(
-                Some(range),
-                s.value.clone(),
-                &s.value,
-                label,
-                AtomKind::Chip,
-                window,
-                cx,
-            );
-            field.insert(" ", window, cx);
-            field.focus(window, cx);
-        });
+    /// Puts a file of the open checkout into the message as context, from
+    /// outside the composer. `path` is relative to the checkout.
+    pub(super) fn mention_file(&mut self, path: &str, w: &mut Window, cx: &mut Context<Self>) {
         self.popup = Popup::None;
-        cx.notify();
+        self.complete_mention(&Suggestion::file(path, false), w, cx);
     }
     fn run_command(
         &mut self,
@@ -1096,12 +993,23 @@ impl Torque {
             && self.zoom.is_none()
     }
     fn fold_section(&mut self, key: String, cx: &mut Context<Self>) {
+        let models = self.popup == Popup::Model;
+        if !models {
+            self.composer.context.invalidate();
+        }
         self.update_prefs(
-            |prefs| match prefs.folded_models.iter().position(|k| k == &key) {
-                Some(index) => {
-                    prefs.folded_models.remove(index);
+            |prefs| {
+                let folded = if models {
+                    &mut prefs.folded_models
+                } else {
+                    &mut prefs.folded_context
+                };
+                match folded.iter().position(|k| k == &key) {
+                    Some(index) => {
+                        folded.remove(index);
+                    }
+                    None => folded.push(key),
                 }
-                None => prefs.folded_models.push(key),
             },
             cx,
         )
@@ -1213,8 +1121,8 @@ impl Torque {
         }
         // The effort slider has no rows: Enter and Escape put it away.
         let slider = self.popup == Popup::Effort && matches!(key, "enter" | "escape");
-        // In the model menu ← and → act on the row under the cursor.
-        let sideways = self.popup == Popup::Model && matches!(key, "left" | "right");
+        let sideways = matches!(self.popup, Popup::Model | Popup::Context | Popup::Mention)
+            && matches!(key, "left" | "right");
         if !slider
             && !sideways
             && (!self.popup.composer()
@@ -1228,6 +1136,12 @@ impl Torque {
         } else {
             let picks = self.picks(self.popup, cx);
             if picks.is_empty() {
+                // Don't send the half-typed query while the index is on its way.
+                if key == "enter" && self.popup == Popup::Mention && self.context_pending() {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    return true;
+                }
                 return false;
             }
             let count = picks.len();
@@ -1288,32 +1202,17 @@ impl Torque {
     }
 
     fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let text = self.composer.field.read(cx).text().to_owned();
-        let command = text.trim();
+        let field = self.composer.field.read(cx);
+        let command = field.text().trim();
         if let Some(shortcut) = COMMANDS.iter().find(|(name, _, _, action)| {
             !matches!(action, Command::Prefix)
                 && (*name == command || *name == "/clear" && command == "/clear draft")
         }) {
             return self.run_command(shortcut, w, cx);
         }
-        if self.composer.submitted.is_some() {
+        if self.composer.submitted.is_some() || command.is_empty() {
             return;
         }
-        let field = self.composer.field.read(cx);
-        if command.is_empty() {
-            return;
-        }
-        let prompt = text.to_string();
-        // In the order they appear in the text, which is how the prompt refers to them.
-        let attached = field
-            .atoms()
-            .iter()
-            .filter_map(|atom| self.composer.pictures.get(atom.id.as_ref()))
-            .collect::<Vec<_>>();
-        let images = attached
-            .iter()
-            .map(|photo| photo.wire())
-            .collect::<Vec<_>>();
         if let Some(m) = self.messages.last().filter(|m| m.state == "running") {
             if !self
                 .thread()
@@ -1327,35 +1226,29 @@ impl Torque {
                 );
                 return;
             }
-            if m.provider != "omp" || !images.is_empty() {
+            if m.provider != "omp" || !self.composer.pictures.is_empty() {
                 self.notify("Only running Torque turns accept text guidance. Send images or a new turn after this one finishes.", true, cx);
                 return;
             }
-            let id = m.id.clone();
-            self.composer.submitted = Some((draft_key(&self.workspace), prompt.clone()));
-            self.popup = Popup::None;
-            self.issue(
-                json!({"op":"steer","prompt":prompt,"id":id,"project":self.workspace.project}),
-                cx,
-            );
+            let command = json!({"op":"steer","id":m.id,"project":self.workspace.project});
+            self.launch_send(command, true, w, cx);
             return;
         }
-        self.composer.submitted = Some((draft_key(&self.workspace), prompt.clone()));
-        // Show the turn at once; the stored messages replace it when they arrive.
-        self.composer.outgoing = Some(Outgoing {
-            project: self.workspace.project.clone(),
-            thread: self.workspace.thread.clone(),
-            prompt: prompt.clone(),
-            pictures: attached.into_iter().cloned().collect(),
-        });
-        self.chat_scroll.scroll_to_bottom();
-        self.popup = Popup::None;
         let device = if self.project().is_some_and(|p| p.local) {
             &self.workspace.hardware.id
         } else {
             &self.composer.device
         };
-        let mut command = json!({"op":"send","prompt":prompt,"provider":self.composer.provider,"model":self.composer.model,"device":device,"images":images,"project":self.workspace.project});
+        let mut command = json!({"op":"send","provider":self.composer.provider,"model":self.composer.model,"device":device,"project":self.workspace.project});
+        let mentions: Vec<_> = field
+            .atoms()
+            .iter()
+            .filter(|atom| matches!(atom.kind, AtomKind::Chip { .. }) && !atom.id.starts_with('@'))
+            .map(|atom| atom.id.as_ref())
+            .collect();
+        if !mentions.is_empty() {
+            command["mentions"] = json!(mentions);
+        }
         let key = model_key(&self.composer.provider, &self.composer.model);
         // Only a level somebody chose is sent. Without one the model runs at
         // its own default, whatever that is by then.
@@ -1368,7 +1261,7 @@ impl Torque {
         if let Some((tier, true)) = self.fast() {
             command["fast"] = json!(tier.id)
         }
-        self.issue(command, cx);
+        self.launch_send(command, false, w, cx);
         if self.prefs().recent_models.first() != Some(&key) {
             self.update_prefs(|prefs| remember_recent(&mut prefs.recent_models, key), cx)
         }
@@ -1398,6 +1291,11 @@ impl Torque {
             );
             // The cached catalog is shown immediately; this refreshes it underneath.
             self.issue(json!({"op":"models","device":self.executor().id}), cx);
+        } else if self.popup == Popup::Context {
+            self.composer.context.reset();
+            self.fields.set("context", "", w, cx);
+            self.fields.focus("context", w, cx);
+            self.search_context("", cx);
         } else {
             self.composer.field.update(cx, |s, cx| s.focus(w, cx));
         }
@@ -1512,15 +1410,13 @@ impl Torque {
         picks.push(Pick::Settings(2));
         picks
     }
-    fn picks(&self, menu: Popup, cx: &App) -> Vec<Pick> {
-        match menu {
+    fn picks(&self, menu: Popup, cx: &App) -> Rc<Vec<Pick>> {
+        Rc::new(match menu {
+            Popup::Context => return self.context_rows(false, cx),
             Popup::Mention => {
                 let field = self.composer.field.read(cx);
                 if mention_range(field).is_some() {
-                    self.suggestions(cx)
-                        .into_iter()
-                        .map(|s| Pick::Mention(Box::new(s)))
-                        .collect()
+                    return self.context_rows(true, cx);
                 } else {
                     let text = field.text();
                     let query = if field.cursor() == 0 {
@@ -1528,7 +1424,7 @@ impl Torque {
                     } else if let Some(query) = slash_query(&text, field.cursor()) {
                         query
                     } else {
-                        return vec![];
+                        return Rc::default();
                     };
                     commands(query, self.composer.provider == "omp")
                         .map(Pick::Command)
@@ -1541,13 +1437,12 @@ impl Torque {
                 .collect(),
             Popup::Model => self.models(cx),
             _ => vec![],
-        }
+        })
     }
-    /// A provider's heading in the model menu: a row that folds its models.
     fn section_heading(
         &self,
         index: usize,
-        (key, title, provider): (&str, &str, &str),
+        (key, title, mark): (&str, &str, &Mark),
         (count, open): (usize, bool),
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -1581,7 +1476,10 @@ impl Torque {
                             .text_color(rgb(if selected { ACCENT } else { FAINT }))
                             .rotate(radians(turn * std::f32::consts::FRAC_PI_2)),
                     )
-                    .child(provider_glyph(provider, 13.))
+                    .child(match mark {
+                        Mark::Provider(provider) => provider_glyph(provider, 13.),
+                        Mark::Context(kind) => glyph(kind.icon(), 13.).text_color(rgb(MUTED)),
+                    })
                     .child(eyebrow(title).text_color(rgb(if selected { FG } else { MUTED })))
                     .child(
                         dim(count.to_string())
@@ -1598,8 +1496,7 @@ impl Torque {
                         el.on_click(cx.listener(move |this, _, w, cx| {
                             this.composer.choice = index;
                             this.fold_section(fold.clone(), cx);
-                            // The press took focus; typing still belongs to the search box.
-                            this.fields.focus("model", w, cx)
+                            this.focus_picker(w, cx)
                         }))
                     }),
             )
@@ -1640,12 +1537,15 @@ impl Torque {
                 stock(icon),
                 hint.to_string(),
             ),
-            Pick::Mention(s) => (
-                format!("mention-{index}"),
-                s.label.clone(),
-                stock(s.icon),
-                s.detail.clone(),
-            ),
+            Pick::Mention(s) => {
+                checked = s.checked;
+                (
+                    format!("mention-{index}"),
+                    s.label.clone(),
+                    stock(s.icon),
+                    s.detail.clone(),
+                )
+            }
             Pick::Settings(2) => (
                 "agent-settings".into(),
                 "Providers and API keys".into(),
@@ -1724,11 +1624,11 @@ impl Torque {
             Pick::Section {
                 key,
                 title,
-                provider,
+                mark,
                 count,
                 open,
             } => {
-                return self.section_heading(index, (key, title, provider), (*count, *open), w, cx);
+                return self.section_heading(index, (key, title, mark), (*count, *open), w, cx);
             }
             Pick::CustomModel(id) => (
                 "custom-model".into(),
@@ -1804,6 +1704,13 @@ impl Torque {
             .when(checked, |item| {
                 item.child(glyph("check", 14.).text_color(rgb(MINT)))
             })
+            .when(
+                matches!(pick, Pick::Mention(s) if s.kind == Kind::Selected),
+                |item| {
+                    item.child(glyph("x", 15.).text_color(rgb(MUTED)))
+                        .tooltip(|w, cx| Tooltip::new("Remove from message").build(w, cx))
+                },
+            )
             .when_some(
                 match pick {
                     Pick::Model {
@@ -1864,20 +1771,29 @@ impl Torque {
                     )
                 },
             )
-            // The model menu says what Enter does in its footer instead, so a
-            // row keeps its layout as the cursor passes over it.
-            .when(selected && enabled && menu != Popup::Model, |item| {
-                item.child(kbd(if command && menu == Popup::Mention {
-                    "tab"
-                } else {
-                    "↵"
-                }))
-            })
+            // Sectioned menus explain Enter in their footer, keeping each
+            // row's layout as the cursor passes over it.
+            .when(
+                selected && enabled && menu != Popup::Model && !matches!(pick, Pick::Mention(_)),
+                |item| {
+                    item.child(kbd(if command && menu == Popup::Mention {
+                        "tab"
+                    } else {
+                        "↵"
+                    }))
+                },
+            )
             .when(!enabled, |item| item.opacity(0.5).cursor_default())
             .when(!live, Control::still)
             .when(enabled && live, |item| {
+                let target = match pick {
+                    Pick::Mention(s) => Some(s.clone()),
+                    _ => None,
+                };
                 item.on_click(cx.listener(move |this, _, w, cx| {
-                    if let Some(pick) = this.picks(this.shown_popup, cx).get(index) {
+                    if let Some(s) = &target {
+                        this.complete_mention(s, w, cx);
+                    } else if let Some(pick) = this.picks(this.shown_popup, cx).get(index) {
                         this.choose(pick, w, cx);
                     }
                 }))
@@ -1920,12 +1836,20 @@ impl Torque {
         let lines = ((input.height().as_f32() / 24.) as usize).clamp(2, 9);
         let height =
             (w.viewport_size().height.as_f32() - TOP - 170. - 24. * lines as f32).clamp(170., 420.);
+        let inline = menu == Popup::Mention && mention_range(input).is_some();
+        let mention = inline || menu == Popup::Context;
+        let sectioned = mention || menu == Popup::Model;
+        let search = matches!(menu, Popup::Model | Popup::Context);
         let query = match menu {
             Popup::Model => self.fields.get("model", cx),
+            Popup::Context => self.fields.get("context", cx),
+            Popup::Mention if inline => {
+                let range = mention_range(input)?;
+                input.text()[range.start + 1..range.end].to_owned()
+            }
             Popup::Mention => input.cursor().to_string(),
             _ => String::new(),
         };
-        let mention = menu == Popup::Mention && mention_range(input).is_some();
         let items = self.picks(menu, cx);
         let count = items.len();
         if count == 0 && !mention {
@@ -1934,12 +1858,9 @@ impl Torque {
         let rows = line_up(&items);
         let keys = rows.iter().map(|line| line.key(&items)).collect::<Vec<_>>();
         let total = rows.len();
-        // The list gets what the menu's own rows leave: its title, and in
-        // the model menu the search box and the key hints.
-        let room = height - 46. - if menu == Popup::Model { 44. + 28. } else { 0. };
+        let room = height - 46. - if search { 44. } else { 0. } - if sectioned { 28. } else { 0. };
         let fit = room.min(total as f32 * ROW);
-        // Only the model menu moves; the others change their rows at once.
-        let motion = menu == Popup::Model && !cx.reduce_motion();
+        let motion = sectioned && !cx.reduce_motion();
         let now = cx.background_executor().now();
         let state = w.use_state(cx, |_, _| Shown {
             menu,
@@ -1950,7 +1871,7 @@ impl Torque {
             scroll: ScrollHandle::new(),
             flow: Flow::new(),
             lines: Vec::new(),
-            items: Vec::new(),
+            items: Rc::default(),
             fresh: true,
             starred: None,
         });
@@ -1962,7 +1883,7 @@ impl Torque {
         let (frame, tall, top, scroll) = state.update(cx, |shown, _| {
             let switched = menu != shown.menu;
             if switched || shown.query != query {
-                if menu == Popup::Model && !switched {
+                if sectioned && !switched {
                     *choice = 0;
                 }
                 // A menu just switched to has its cursor where opening put it.
@@ -2059,9 +1980,7 @@ impl Torque {
                     Rc::new(
                         match std::mem::replace(&mut lines[line], Line::Pick(GONE)) {
                             Line::Caption(name, icon) => Left::Caption(name, icon),
-                            Line::Pick(index) => {
-                                Left::Pick(std::mem::replace(&mut items[index], Pick::Settings(0)))
-                            }
+                            Line::Pick(index) => Left::Pick(items[index].clone()),
                         },
                     )
                 });
@@ -2110,6 +2029,9 @@ impl Torque {
                     "Ctrl P"
                 }))
             })
+            .when(mention && self.context_pending(), |e| {
+                e.child(dim("Searching files…").text_size(px(11.)))
+            })
             .when(count > 0 && menu != Popup::Model, |e| {
                 e.child(
                     dim(format!("{} / {count}", self.composer.choice + 1))
@@ -2119,7 +2041,7 @@ impl Torque {
                 )
             });
         // What the keys do on the row under the cursor.
-        let hints = (menu == Popup::Model).then(|| {
+        let hints = sectioned.then(|| {
             let sideways = match items.get(self.composer.choice) {
                 Some(Pick::Section { .. }) => Some("fold"),
                 Some(Pick::Model {
@@ -2134,6 +2056,10 @@ impl Torque {
                 Some(Pick::Section { open: true, .. }) => "fold",
                 Some(Pick::Section { .. }) => "open",
                 Some(Pick::Model { .. } | Pick::CustomModel(_)) => "use",
+                Some(Pick::Mention(s)) if s.kind == Kind::Selected => "remove",
+                Some(Pick::Mention(s)) if s.checked && !inline => "added",
+                Some(Pick::Mention(_)) if inline => "complete",
+                Some(Pick::Mention(_)) => "add",
                 _ => "open",
             };
             [("↑↓", "move")]
@@ -2161,7 +2087,7 @@ impl Torque {
                 }
             }))
             .child(header);
-        if menu == Popup::Model {
+        if search {
             // The search box binds these keys itself; the menu takes them
             // first and hands back the ones it has no use for.
             macro_rules! keys {
@@ -2195,7 +2121,7 @@ impl Torque {
                     .child(
                         div().flex_1().child(
                             self.fields
-                                .input("model")
+                                .input(if mention { "context" } else { "model" })
                                 .appearance(false)
                                 .bordered(false)
                                 .cleanable(true),
@@ -2207,10 +2133,10 @@ impl Torque {
             state.update(cx, |shown, _| (shown.lines, shown.items) = (rows, items));
             return Some(
                 body.child(
-                    dim(if self.busy("boards") {
-                        "Looking up cards…"
+                    dim(if self.context_pending() || self.busy("boards") {
+                        "Looking for context…"
                     } else {
-                        "No matching device, project or card"
+                        "No matching files, repositories, machines or cards"
                     })
                     .p(px(9.)),
                 )
@@ -2617,21 +2543,15 @@ impl Torque {
             )
             .when(!tiny, |e| {
                 e.child(
-                    ghost("mention", "Mention a device, repository or card", "at-sign").on_click(
-                        cx.listener(|this, _, w, cx| {
-                            this.composer.field.update(cx, |s, cx| {
-                                let prefix = if s.cursor() > 0
-                                    && !s.text()[..s.cursor()].ends_with(char::is_whitespace)
-                                {
-                                    " @"
-                                } else {
-                                    "@"
-                                };
-                                s.insert(prefix, w, cx);
-                                s.focus(w, cx)
-                            });
-                        }),
-                    ),
+                    ghost(
+                        "mention",
+                        "Add or remove context · files, repositories, machines and cards",
+                        "at-sign",
+                    )
+                    .relative()
+                    .child(self.spot(SPOT_CONTEXT))
+                    .when(self.popup == Popup::Context, picked)
+                    .on_click(cx.listener(|this, _, w, cx| this.popup(Popup::Context, w, cx))),
                 )
             })
             .child(
@@ -2816,6 +2736,13 @@ impl Torque {
                                     .px(px(13.))
                                     .pt(px(12.))
                                     .pb(px(6.))
+                                    .when_some(
+                                        self.composer
+                                            .flight
+                                            .as_ref()
+                                            .filter(|_| self.composer.field.read(cx).is_empty()),
+                                        |el, flight| el.opacity(flight.placeholder()),
+                                    )
                                     // While the effort slider is open, ← and →
                                     // move it instead of the caret.
                                     .capture_action(cx.listener(|this, _: &MoveLeft, _, cx| {

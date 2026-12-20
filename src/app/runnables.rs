@@ -1,6 +1,6 @@
 //! What the open checkout can run. The engine reads it from the folder's
 //! manifests and scripts and asks the small model what else there is; the
-//! terminal's Run button lists both and starts one in the terminal.
+//! top bar's Run button lists both and starts one in the terminal.
 use super::*;
 use gpui::{
     base::input::{MoveDown, MoveUp},
@@ -106,11 +106,19 @@ impl Torque {
         self.list_runnables(true, cx);
         self.set_popup(Popup::Runnables, cx)
     }
-    /// Shuts the menu and hands the keyboard back to the prompt.
+    /// The keyboard goes back to the terminal's prompt, or to the message box
+    /// while the terminal is shut.
+    fn leave_runnables(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let field = if self.dock {
+            &self.fields.script
+        } else {
+            &self.composer.field
+        };
+        field.update(cx, |field, cx| field.focus(w, cx))
+    }
+    /// Shuts the menu and hands the keyboard back.
     fn close_runnables(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.fields
-            .script
-            .update(cx, |field, cx| field.focus(w, cx));
+        self.leave_runnables(w, cx);
         self.set_popup(Popup::None, cx)
     }
     /// What a frame found out of step: a list for another conversation, or
@@ -120,12 +128,11 @@ impl Torque {
             self.list_runnables(self.popup == Popup::Runnables, cx)
         }
         if self.popup != Popup::Runnables && self.fields.focused("runnable", w, cx) {
-            self.fields
-                .script
-                .update(cx, |field, cx| field.focus(w, cx))
+            self.leave_runnables(w, cx)
         }
     }
-    /// Runs it in the terminal, on the device the terminal runs on.
+    /// Runs it in the terminal, opened if it was shut, on the device the
+    /// terminal runs on.
     fn run_runnable(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.runnables.items.get(index) else {
             return;
@@ -136,6 +143,7 @@ impl Torque {
         }
         self.console.recall = None;
         self.console.scroll.scroll_to_bottom();
+        self.dock = true;
         self.close_runnables(w, cx);
         self.run_script(command, self.console.device.clone(), String::new(), cx);
     }
@@ -168,11 +176,11 @@ impl Torque {
         }
         cx.notify()
     }
-    /// The Run button of the terminal's header, with its menu hung over it.
+    /// The Run button of the top bar, with its menu hung under it. In a
+    /// narrow window it is the mark alone.
     pub(super) fn run_button(
         &self,
         width: f32,
-        dock: f32,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -183,9 +191,11 @@ impl Torque {
         let shown = reveal("menu-runnables", open, 200, w, cx);
         let count = self.runnables.items.len();
         let spot = self.runnables.spot.clone();
+        let bare = width < 640.;
         div()
             .relative()
             .flex_shrink_0()
+            .ml(px(4.))
             .child(
                 canvas(move |bounds, _, _| spot.set(bounds), |_, _, _, _| {})
                     .absolute()
@@ -193,9 +203,14 @@ impl Torque {
             )
             .child(
                 control("run-menu", "Run something from this folder")
-                    .h(px(26.))
-                    .pl(px(8.))
-                    .pr(px(9.))
+                    .h(px(28.))
+                    .map(|el| {
+                        if bare {
+                            el.w(px(28.)).justify_center()
+                        } else {
+                            el.pl(px(9.)).pr(px(10.))
+                        }
+                    })
                     .gap(px(6.))
                     .rounded_full()
                     .bg(rgba(TINT))
@@ -204,8 +219,8 @@ impl Torque {
                     .aria_expanded(open)
                     .when(open, picked)
                     .icon(glyph("play", 12.).text_color(rgb(ACCENT)))
-                    .child("Run")
-                    .when(count > 0, |el| {
+                    .when(!bare, |el| el.child("Run"))
+                    .when(count > 0 && !bare, |el| {
                         el.child(
                             div()
                                 .font_family(MONO)
@@ -214,13 +229,16 @@ impl Torque {
                                 .child(count.to_string()),
                         )
                     })
-                    .tooltip(|w, c| Tooltip::new("What this folder can run").build(w, c))
+                    // The menu hangs where the tooltip would.
+                    .when(!open, |el| {
+                        el.tooltip(|w, c| Tooltip::new("What this folder can run").build(w, c))
+                    })
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_runnables(w, cx))),
             )
             .when(shown > 0.001, |el| {
-                // Drawn after everything else: the menu rises out of the dock,
-                // which clips what it holds while it is pinned.
-                el.child(deferred(self.runnables_menu(shown, width, dock, w, cx)))
+                // Drawn after everything else: the menu hangs over the
+                // conversation, which is painted after the bar.
+                el.child(deferred(self.runnables_menu(shown, width, w, cx)))
             })
             .into_any_element()
     }
@@ -243,6 +261,7 @@ impl Torque {
                     this.fields
                         .script
                         .update(cx, |field, cx| field.set_text(command.clone(), w, cx));
+                    this.dock = true;
                     this.close_runnables(w, cx)
                 })),
             )
@@ -322,7 +341,6 @@ impl Torque {
         &self,
         shown: f32,
         width: f32,
-        dock: f32,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -473,8 +491,8 @@ impl Torque {
                 .py(px(10.)),
             );
         }
-        // Whatever the dock leaves of the window above it, less the menu's own frame.
-        let room = (w.viewport_size().height.as_f32() - dock - TOP - 4. * GAP).clamp(220., 470.);
+        // Whatever the window leaves under the bar, less the menu's own frame.
+        let room = (w.viewport_size().height.as_f32() - TOP - 4. * GAP).clamp(220., 470.);
         let tall = glide("runnables-height", tall.min(room - 118.), 180, w, cx);
         let hints = [("↑↓", "move"), ("↵", "run"), ("esc", "close")]
             .into_iter()
@@ -485,8 +503,8 @@ impl Torque {
             .occlude()
             .absolute()
             .right(px(0.))
-            .bottom(relative(1.))
-            .mb(px(8. - (1. - shown) * 10.))
+            .top(relative(1.))
+            .mt(px(8. - (1. - shown) * 10.))
             .opacity(shown)
             .w(px(WIDTH.min(width - 24.)))
             .rounded(px(24.))

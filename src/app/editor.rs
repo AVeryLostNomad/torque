@@ -100,7 +100,10 @@ pub enum EditorEvent {
 #[derive(Clone)]
 pub enum AtomKind {
     /// An inline pill in the text flow (mentions).
-    Chip,
+    Chip {
+        icon: &'static str,
+        note: SharedString,
+    },
     /// A picture, shown as a block on its own row.
     Image {
         source: Arc<gpui::Image>,
@@ -1280,6 +1283,7 @@ struct Row {
 struct ChipSpan {
     source: Range<usize>,
     shaped: Range<usize>,
+    icon: Option<SharedString>,
 }
 
 struct TextBody {
@@ -1492,6 +1496,79 @@ struct Layout {
     metas: Vec<LineMeta>,
     /// What the highlighter made of the text this layout is for.
     tints: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+/// A paint-only view of the rows that just left the editor. Retains their
+/// shaping, chip geometry and decoded picture sources, but no input handlers.
+pub(super) struct LiftedRows {
+    layout: Layout,
+    bounds: Bounds<Pixels>,
+    scroll: f32,
+}
+
+impl LiftedRows {
+    pub(super) fn paint(
+        &self,
+        target: Point<Pixels>,
+        progress: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut bounds = self.bounds;
+        // Clear the empty field's first line on the first frame, even when
+        // the submission and paint happened in the same clock tick.
+        let from = bounds.origin;
+        bounds.origin = from + (target - from) * progress;
+        bounds.origin.y = bounds.origin.y.min(from.y - px(24.)).max(target.y);
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            self.layout
+                .paint_rows(bounds, self.scroll, 0..0, window, cx);
+        });
+    }
+}
+
+impl Layout {
+    fn paint_rows(
+        &self,
+        bounds: Bounds<Pixels>,
+        scroll: f32,
+        selection: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let first = self
+            .tops
+            .partition_point(|top| *top <= scroll)
+            .saturating_sub(1);
+        for index in first..self.lines.len() {
+            let y = px(self.tops[index] - scroll);
+            if y > bounds.size.height {
+                break;
+            }
+            let line = &self.lines[index];
+            let start = self.starts[index];
+            // The part of the line that is selected, and whether its line break is.
+            let selected = (!selection.is_empty()
+                && selection.start <= start + line.len
+                && selection.end >= start)
+                .then(|| {
+                    (
+                        selection.start.max(start) - start
+                            ..selection.end.min(start + line.len) - start,
+                        selection.end > start + line.len,
+                    )
+                });
+            let at = bounds.origin + point(px(0.), y);
+            match &line.body {
+                Body::Text(text) => {
+                    RichEditor::paint_text(self.width, line, text, at, selected, window, cx)
+                }
+                Body::Pictures(pictures) => {
+                    RichEditor::paint_pictures(pictures, at, selected, window, cx)
+                }
+            }
+        }
+    }
 }
 
 /// Where the caret stands for an offset.
@@ -1765,6 +1842,27 @@ impl RichEditor {
 
     pub fn atoms(&self) -> &[Atom] {
         &self.buffer.atoms
+    }
+
+    /// Empty the field without cloning its contents or restarting its height tween.
+    pub(super) fn lift(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Document, LiftedRows) {
+        self.relayout(window);
+        let rows = LiftedRows {
+            layout: mem::take(&mut self.layout),
+            bounds: self.bounds,
+            scroll: self.scroll,
+        };
+        self.layout.width = rows.layout.width;
+        let document = Document {
+            text: mem::take(&mut self.buffer.text),
+            atoms: mem::take(&mut self.buffer.atoms),
+        };
+        self.set_document(Document::default(), window, cx);
+        (document, rows)
     }
 
     pub fn document(&self) -> Document {
@@ -2482,9 +2580,15 @@ impl RichEditor {
             let from = shaped.len();
             // No-break spaces pad the pill and keep the label on one row.
             shaped.push('\u{a0}');
-            if matches!(atom.kind, AtomKind::Chip) && !atom.label.starts_with('@') {
-                shaped.push('@');
-            }
+            let (icon, note) = match &atom.kind {
+                AtomKind::Chip { icon, note } => {
+                    // One em of unbroken space for the icon; the whole span
+                    // still occupies a single stop for hit testing and edits.
+                    shaped.push_str("\u{a0}\u{a0}\u{a0}\u{a0}");
+                    (Some(format!("icons/{icon}.svg").into()), note.as_ref())
+                }
+                AtomKind::Image { .. } => (None, ""),
+            };
             shaped.extend(
                 atom.label
                     .chars()
@@ -2494,9 +2598,18 @@ impl RichEditor {
             let mut run = self.run(shaped.len() - from, 0, &context);
             run.color = color(CYAN);
             runs.push(run);
+            if !note.is_empty() {
+                let start = shaped.len();
+                shaped.extend(note.chars().map(|c| if c == ' ' { '\u{a0}' } else { c }));
+                shaped.push('\u{a0}');
+                let mut detail = self.run(shaped.len() - start, 0, &context);
+                detail.color = color(0x8dc6cfce);
+                runs.push(detail);
+            }
             chips.push(ChipSpan {
                 source: source.clone(),
                 shaped: from..shaped.len(),
+                icon,
             });
             at = source.end;
         }
@@ -2943,8 +3056,6 @@ impl RichEditor {
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         let origin_x = f32::from(bounds.origin.x);
-        let origin_y = f32::from(bounds.origin.y) - self.scroll;
-        let view = f32::from(bounds.size.height);
         let selection = self.buffer.selection();
 
         if self.buffer.text.is_empty() && self.placeholder_line.is_none() {
@@ -2977,39 +3088,8 @@ impl RichEditor {
                     cx,
                 );
             }
-            let layout = &self.layout;
-            let first = layout
-                .tops
-                .partition_point(|top| *top <= self.scroll)
-                .saturating_sub(1);
-            for index in first..layout.lines.len() {
-                let top = layout.tops[index];
-                if top - self.scroll > view {
-                    break;
-                }
-                let line = &layout.lines[index];
-                let start = layout.starts[index];
-                // The part of the line that is selected, and whether its line break is.
-                let selected = (!selection.is_empty()
-                    && selection.start <= start + line.len
-                    && selection.end >= start)
-                    .then(|| {
-                        (
-                            selection.start.max(start) - start
-                                ..selection.end.min(start + line.len) - start,
-                            selection.end > start + line.len,
-                        )
-                    });
-                let at = point(px(origin_x), px(origin_y + top));
-                match &line.body {
-                    Body::Text(text) => {
-                        self.paint_text(line, text, at, selected, window, cx);
-                    }
-                    Body::Pictures(pictures) => {
-                        Self::paint_pictures(pictures, at, selected, window, cx);
-                    }
-                }
-            }
+            self.layout
+                .paint_rows(bounds, self.scroll, selection, window, cx);
         });
 
         let (blink_alpha, blink_fading) = if self.caret_alpha.to > 0. {
@@ -3066,7 +3146,7 @@ impl RichEditor {
     }
 
     fn paint_text(
-        &self,
+        width: f32,
         line: &Line,
         text: &TextBody,
         at: Point<Pixels>,
@@ -3074,7 +3154,7 @@ impl RichEditor {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let width = px(self.layout.width);
+        let width = px(width);
         if matches!(line.block, Block::Fence | Block::Code) {
             let radius = |on: bool| if on { px(12.) } else { px(0.) };
             let edge = |on: bool| if on { px(1.) } else { px(0.) };
@@ -3129,6 +3209,18 @@ impl RichEditor {
                 )
                 .corner_radii(px(6.)),
             );
+            if let Some(path) = &chip.icon {
+                let side = px(text.font_size * 0.85);
+                let origin = at + point(px(left + 5.), px(top) + (px(height) - side) / 2.);
+                let _ = window.paint_svg(
+                    Bounds::new(origin, size(side, side)),
+                    path.clone(),
+                    None,
+                    gpui::TransformationMatrix::unit(),
+                    color(CYAN),
+                    cx,
+                );
+            }
         }
         if let Some((range, with_break)) = selected {
             let from = text.to_shaped(range.start);
@@ -3309,13 +3401,14 @@ impl RichEditor {
         Some((atom.clone(), self.atom_click.clone()?))
     }
 
-    /// Scrolls by a wheel delta. Returns whether anything moved, so a wheel at the end of the
-    /// text goes on to whatever scrolls around the editor.
+    /// Keep a long prompt's wheel gesture in the editor, even when the caret
+    /// reaches an edge. If the prompt fits, scroll the terminal around it.
     fn scroll_by(&mut self, delta: f32, cx: &mut Context<Self>) -> bool {
         let view = f32::from(self.bounds.size.height);
-        let scroll = (self.scroll - delta).clamp(0., (self.layout.height - view).max(0.));
+        let max = (self.layout.height - view).max(0.);
+        let scroll = (self.scroll - delta).clamp(0., max);
         if (scroll - self.scroll).abs() < 0.01 {
-            return false;
+            return max > 0.;
         }
         // The caret rides with the text instead of gliding after it.
         self.caret_y.shift(self.scroll - scroll);
@@ -3975,7 +4068,10 @@ mod tests {
         Some(NewAtom {
             id: "chip".into(),
             label: "rionya".into(),
-            kind: AtomKind::Chip,
+            kind: AtomKind::Chip {
+                icon: "monitor",
+                note: SharedString::default(),
+            },
         })
     }
 

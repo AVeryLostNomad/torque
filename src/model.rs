@@ -57,20 +57,29 @@ impl Photo {
         json!({"base64":STANDARD.encode(&self.source.bytes),"mime":mime,"name":self.name})
     }
 }
+#[derive(Deserialize)]
+struct WirePhoto {
+    base64: String,
+    #[serde(default)]
+    name: String,
+}
+impl WirePhoto {
+    fn decode(self) -> anyhow::Result<Photo> {
+        Photo::from_bytes(self.name, STANDARD.decode(self.base64)?)
+    }
+}
 impl<'de> Deserialize<'de> for Photo {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Wire {
-            base64: String,
-            #[serde(default)]
-            name: String,
-        }
-        let raw = Wire::deserialize(deserializer)?;
-        let bytes = STANDARD
-            .decode(raw.base64)
-            .map_err(serde::de::Error::custom)?;
-        Photo::from_bytes(raw.name, bytes).map_err(serde::de::Error::custom)
+        WirePhoto::deserialize(deserializer)?
+            .decode()
+            .map_err(serde::de::Error::custom)
     }
+}
+
+// A corrupt or unsupported image is still a file. Let the tab show the binary
+// file notice rather than dropping its entire reply and leaving it “Opening…”.
+fn file_image<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Photo>, D::Error> {
+    Ok(Option::<WirePhoto>::deserialize(d)?.and_then(|raw| raw.decode().ok()))
 }
 
 #[derive(Deserialize, Default)]
@@ -194,8 +203,7 @@ pub struct Tier {
     pub id: String,
     pub detail: String,
 }
-/// What a signed-in CLI says is used of its subscription. The first window is
-/// the one a turn runs into first.
+/// Subscription usage or a prepaid account, compact readout first.
 #[derive(Deserialize, Default, Clone, PartialEq)]
 #[serde(default)]
 pub struct HarnessUsage {
@@ -204,6 +212,8 @@ pub struct HarnessUsage {
     pub windows: Vec<UsageWindow>,
     /// The balance or spend beside the plan's own limits, in words.
     pub credits: String,
+    /// Account credits remaining in USD, distinct from per-key limits.
+    pub balance: Option<f64>,
 }
 /// One limit: how full it is, 0 to 100, and when it empties again; 0 when unknown.
 #[derive(Deserialize, Default, Clone, PartialEq)]
@@ -212,6 +222,10 @@ pub struct UsageWindow {
     pub label: String,
     pub used: f32,
     pub resets: i64,
+    /// What was spent of what, when the limit is money.
+    pub note: String,
+    /// Dollars left of money that is judged by the amount, not by its share.
+    pub left: Option<f64>,
 }
 /// A newer release, from the moment it is found until it is installed.
 #[derive(Deserialize, Default, Clone)]
@@ -405,13 +419,31 @@ pub struct FileEntry {
     #[serde(rename = "type")]
     pub kind: String,
 }
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkKind {
+    Dir,
+    File,
+    Image,
+}
 #[derive(Deserialize)]
+pub struct LinkHit {
+    pub path: String,
+    pub kind: LinkKind,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct Content {
     pub path: String,
     pub text: Option<String>,
+    #[serde(default, deserialize_with = "file_image")]
     pub image: Option<Photo>,
-    #[serde(default)]
     pub truncated: bool,
+    pub size: usize,
+    pub version: String,
+    pub eol: String,
+    pub guarded: bool,
+    pub error: String,
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -507,6 +539,7 @@ pub struct Runnable {
 }
 pub struct Job {
     pub id: String,
+    pub cwd: String,
     pub thread: String,
     pub project: String,
     pub source: String,
@@ -582,6 +615,10 @@ pub enum Event {
         project: String,
         members: Vec<Member>,
     },
+    MentionFiles {
+        request: u64,
+        entries: Vec<FileEntry>,
+    },
     Files {
         project: String,
         path: String,
@@ -591,7 +628,38 @@ pub enum Event {
     },
     File {
         project: String,
+        cwd: String,
+        id: String,
         content: Content,
+    },
+    FileChanged {
+        cwd: String,
+        path: String,
+        version: String,
+    },
+    FileSaved {
+        id: String,
+        #[serde(default)]
+        version: String,
+        #[serde(default)]
+        conflict: bool,
+        #[serde(default)]
+        error: String,
+    },
+    FileSuggestion {
+        id: String,
+        text: String,
+        error: String,
+    },
+    ResolvedLinks {
+        cwd: String,
+        request: u64,
+        hits: Vec<LinkHit>,
+    },
+    Thumbnail {
+        cwd: String,
+        request: u64,
+        image: Option<Photo>,
     },
     Diff {
         project: String,
@@ -673,6 +741,8 @@ pub enum Event {
     },
     Job {
         id: String,
+        #[serde(default)]
+        cwd: String,
         project: String,
         thread: String,
         source: String,

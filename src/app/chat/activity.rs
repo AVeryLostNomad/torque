@@ -26,7 +26,7 @@ fn pairs(parts: &[Part]) -> HashMap<usize, usize> {
     pairs
 }
 
-fn note(icon: &'static str, color: u32, title: &'static str, text: &str) -> Div {
+fn note(icon: &'static str, color: u32, title: &'static str, text: Option<AnyElement>) -> Div {
     row()
         .w_full()
         .items_start()
@@ -45,22 +45,20 @@ fn note(icon: &'static str, color: u32, title: &'static str, text: &str) -> Div 
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(color)),
                 )
-                .when(!text.is_empty(), |el| {
-                    el.child(label(text.to_owned()).line_height(px(20.)))
-                }),
+                .children(text),
         )
 }
 
-fn status(part: &Part) -> Div {
+fn status(part: &Part, mut body: impl FnMut(&str) -> Option<AnyElement>) -> Div {
     let text = part.text.as_str();
     let (icon, color) = match part.title.as_deref() {
-        Some("Advisor") => return note("lightbulb", ACCENT, "Advisor", text),
+        Some("Advisor") => return note("lightbulb", ACCENT, "Advisor", body(text)),
         Some("Guidance") => {
             return note(
                 "corner-down-right",
                 MINT,
                 "Guidance",
-                text.strip_prefix("User guidance: ").unwrap_or(text),
+                body(text.strip_prefix("User guidance: ").unwrap_or(text)),
             );
         }
         Some("Usage") => ("chart-no-axes-column", FAINT),
@@ -95,7 +93,10 @@ fn status(part: &Part) -> Div {
         .gap(px(7.))
         .child(glyph(icon, 14.).text_color(rgb(color)))
         .child(
-            dim(part.text.clone())
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(MUTED))
+                .children(body(text))
                 .flex_1()
                 .min_w_0()
                 .when(matches!(color, RED | AMBER), |el| el.text_color(rgb(color))),
@@ -171,17 +172,28 @@ impl Torque {
                 ));
                 continue;
             }
+            let mut note_text = |text: &str| {
+                (!text.is_empty()).then(|| {
+                    let code = Code::plain(text, &self.workspace.roots);
+                    div()
+                        .line_height(px(20.))
+                        .child(self.linked_code(format!("note-{key}"), code, false, cx))
+                        .into_any_element()
+                })
+            };
             content = match part.kind.as_str() {
                 "text" => {
                     // Prose renders as Markdown; Torque Script becomes a block to run.
                     let streaming = msg.state == "running";
                     for (n, segment) in blocks::segments(&part.text).into_iter().enumerate() {
-                        let id = format!("{key}-{n}");
                         content = match segment {
                             blocks::Segment::Prose(text) => {
-                                content.child(rich(id, text, streaming))
+                                let id = format!("part-{}-{index}-{n}", self.message_key(msg));
+                                let writing = streaming && index + 1 == msg.parts.len();
+                                content.child(self.linked_message(id, text, writing, w, cx))
                             }
                             blocks::Segment::Script { source, closed } => {
+                                let id = format!("{key}-{n}");
                                 content.child(self.exec_block(id, source, closed, w, cx))
                             }
                         };
@@ -194,21 +206,21 @@ impl Torque {
                         "Stopped." | "Cancelled." => "",
                         reason => reason,
                     };
-                    content.child(note("circle-stop", AMBER, "Cancelled", reason))
+                    content.child(note("circle-stop", AMBER, "Cancelled", note_text(reason)))
                 }
-                "status" => content.child(status(part)),
+                "status" => content.child(status(part, note_text)),
                 "error" => {
                     failed = false;
-                    content.child(note("circle-alert", RED, "Error", &part.text))
+                    content.child(note("circle-alert", RED, "Error", note_text(&part.text)))
                 }
-                _ => content.child(self.tool_card(key, msg, index, pair, cx)),
+                _ => content.child(self.tool_card(key, msg, index, pair, w, cx)),
             };
         }
         if cancelled {
-            content = content.child(note("circle-stop", AMBER, "Cancelled", ""));
+            content = content.child(note("circle-stop", AMBER, "Cancelled", None));
         }
         if failed {
-            content = content.child(note("circle-alert", RED, "Turn failed", ""));
+            content = content.child(note("circle-alert", RED, "Turn failed", None));
         }
         content
     }
@@ -219,6 +231,7 @@ impl Torque {
         msg: &Message,
         index: usize,
         pair: Option<usize>,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let part = &msg.parts[index];
@@ -314,7 +327,7 @@ impl Torque {
                     .when(tasks.is_none(), |el| {
                         el.font_family(MONO).text_size(px(11.))
                     })
-                    .child(line.styled()),
+                    .child(self.linked_code(format!("summary-{key}"), line, true, cx)),
             )
             .when(!state.is_empty() && state != title, |el| {
                 el.child(dim(state).text_color(rgb(color)).flex_shrink_0())
@@ -352,7 +365,8 @@ impl Torque {
                     msg,
                     index,
                     "Input",
-                    details::request(name, &key, input.as_ref(), &part.text, roots),
+                    details::request(self, name, &key, input.as_ref(), &part.text, cx),
+                    w,
                     cx,
                 ));
             }
@@ -361,13 +375,14 @@ impl Torque {
                 let body = if let Some(tasks) = tasks {
                     tasks.rows().into_any_element()
                 } else {
-                    details::output(name, &key, text, roots)
+                    details::output(self, name, &key, text, cx)
                 };
                 card = card.child(self.tool_section(
                     msg,
                     i,
                     if failed { "Error" } else { "Output" },
                     body,
+                    w,
                     cx,
                 ));
             }
@@ -379,7 +394,12 @@ impl Torque {
                     .px(px(11.))
                     .pb(px(9.))
                     .text_color(rgb(RED))
-                    .child(Code::plain(&short(&unroot(&p.text, roots).text, 165), &[]).styled()),
+                    .child(self.linked_code(
+                        format!("failed-{key}"),
+                        Code::plain(&short(&unroot(&p.text, roots).text, 165), &[]),
+                        true,
+                        cx,
+                    )),
             );
         }
         card
@@ -391,6 +411,7 @@ impl Torque {
         index: usize,
         heading: &'static str,
         body: AnyElement,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut bar = row()
@@ -412,11 +433,9 @@ impl Torque {
             }
         }
         col().w_full().child(rule()).child(bar).child(
-            col()
-                .id(SharedString::from(format!("out-part-{}-{index}", msg.id)))
+            nested_scroll(col(), format!("out-part-{}-{index}", msg.id), w, cx)
                 .w_full()
                 .max_h(px(330.))
-                .overflow_y_scroll()
                 .px(px(9.))
                 .pb(px(9.))
                 .child(col().w_full().flex_shrink_0().child(body)),
