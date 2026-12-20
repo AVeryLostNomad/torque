@@ -13,7 +13,9 @@
     "bridge": "bun --no-env-file run engine/main.ts bridge",
     "typecheck": "tsc --noEmit && tsc -p cloud/portal --noEmit",
     "test": "bun test engine",
-    "package": "bun run tools/package.ts"
+    "package": "bun run tools/package.ts",
+    "changelog": "bun --no-env-file tools/changelog.ts",
+    "icons": "bun --no-env-file tools/icons.ts"
   },
   "dependencies": {
     "@embedpdf/pdfium": "^2.15.1",

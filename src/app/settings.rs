@@ -322,7 +322,7 @@ impl Torque {
                 }
             }
             2 => panel = self.providers_tab(panel, w, cx),
-            _ => panel = self.general_tab(panel, cx),
+            _ => panel = self.general_tab(panel, w, cx),
         }
         panel.into_any_element()
     }
@@ -468,6 +468,32 @@ fn harness_help(id: &str) -> (&'static str, &'static str) {
 /// An integration's own logo, or a plug for one whose logo is not bundled.
 fn integration_glyph(id: &str, size: f32) -> Icon {
     provider_logo(id, size).unwrap_or_else(|| glyph("plug", size).text_color(rgb(MUTED)))
+}
+/// Whose mark stands for a model: its harness, or for the built-in agent the
+/// API that serves it.
+fn assist_mark<'a>(provider: &'a str, model: &'a str) -> &'a str {
+    match (provider, model.split_once('/')) {
+        ("omp", Some((api, _))) => api,
+        _ => provider,
+    }
+}
+/// What a model is called: its harness's own name for it when it gave one.
+fn assist_name(provider: &str, model: &str, row: Option<&ModelRow>) -> String {
+    match row {
+        Some(row) if !row.name.is_empty() && row.name != row.id && model != "default" => {
+            row.name.clone()
+        }
+        _ => composer::model_title(provider, model),
+    }
+}
+/// One line of the list a model for names and suggestions is chosen from.
+/// No provider: Torque's own pick.
+struct AssistChoice {
+    provider: &'static str,
+    model: String,
+    name: String,
+    detail: String,
+    chosen: bool,
 }
 /// The same in a tile: lit in the brand's colour, or in `tone` without a logo.
 fn integration_tile(id: &str, size: f32, tone: u32) -> Div {
@@ -735,6 +761,284 @@ impl Torque {
                     ),
             )
     }
+    /// The models this device offers. The composer keeps them, unless it is
+    /// listing another device's.
+    fn local_models(&self) -> &HashMap<String, Vec<ModelRow>> {
+        if self.composer.catalog_device == self.workspace.hardware.id {
+            &self.composer.catalog
+        } else {
+            &self.account.catalog
+        }
+    }
+    /// Every model a one-shot question can be put to, best match first, under
+    /// "Use automatic". Antigravity only runs whole agent turns.
+    fn assist_choices(&self, cx: &App) -> Vec<AssistChoice> {
+        let text = self.fields.get("assistModel", cx);
+        let query = fuzzy::query(&text);
+        let assist = &self.workspace.assist;
+        let mut found = Vec::new();
+        if query.is_empty() || query.score("use automatic cheapest small").is_some() {
+            found.push((
+                f32::MIN,
+                AssistChoice {
+                    provider: "",
+                    model: String::new(),
+                    name: "Use automatic".into(),
+                    detail: "The cheapest small model on offer".into(),
+                    chosen: !assist.chosen,
+                },
+            ));
+        }
+        for provider in ["claude", "codex", "omp"] {
+            for row in self.local_models().get(provider).into_iter().flatten() {
+                let section = composer::section(provider, &row.id);
+                let score = if query.is_empty() {
+                    0.
+                } else {
+                    let text = format!("{section} {provider} {} {}", row.name, row.id);
+                    match query.score(&text) {
+                        Some(score) => score,
+                        None => continue,
+                    }
+                };
+                let name = assist_name(provider, &row.id, Some(row));
+                let detail = if row.id == "default" || row.id.ends_with(&name) {
+                    section
+                } else {
+                    format!("{} · {section}", row.id)
+                };
+                found.push((
+                    score,
+                    AssistChoice {
+                        provider,
+                        chosen: assist.chosen
+                            && assist.provider == provider
+                            && assist.model == row.id,
+                        model: row.id.clone(),
+                        name,
+                        detail,
+                    },
+                ));
+            }
+        }
+        // Stable: without a search every model keeps its harness's order.
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found.into_iter().map(|(_, choice)| choice).collect()
+    }
+    fn choose_assist(
+        &mut self,
+        provider: &str,
+        model: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.account.assisting = false;
+        // The search folds away: it does not keep the keyboard, or its caret.
+        w.focus(&self.focus, cx);
+        self.issue(json!({"op":"assist","provider":provider,"model":model}), cx)
+    }
+    /// Enter in the model search takes the first match.
+    pub(super) fn first_assist_model(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(choice) = self.assist_choices(cx).first() {
+            let (provider, model) = (choice.provider, choice.model.clone());
+            self.choose_assist(provider, &model, w, cx)
+        }
+    }
+    /// The small model behind names and suggestions: which one is in force,
+    /// whether Torque picked it, and the list to choose another from.
+    fn assist_section(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let assist = &self.workspace.assist;
+        let open = self.account.assisting;
+        let none = assist.model.is_empty();
+        let mark = assist_mark(&assist.provider, &assist.model);
+        let known = self
+            .local_models()
+            .get(&assist.provider)
+            .and_then(|rows| rows.iter().find(|row| row.id == assist.model));
+        let (name, detail) = if none {
+            (
+                "No model available".to_owned(),
+                "Names and suggestions are off".to_owned(),
+            )
+        } else {
+            let name = assist_name(&assist.provider, &assist.model, known);
+            let section = composer::section(&assist.provider, &assist.model);
+            let detail = if assist.model == "default" || assist.model.ends_with(&name) {
+                section
+            } else {
+                format!("{} · {section}", assist.model)
+            };
+            (name, detail)
+        };
+        let current = control("assist-model", "Choose the model for names and suggestions")
+            .w_full()
+            .h(px(52.))
+            .pl(px(8.))
+            .pr(px(11.))
+            .gap(px(10.))
+            .rounded(px(14.))
+            .bg(rgba(TINT))
+            .border_color(rgba(if open { 0xffe60047 } else { LINE }))
+            .aria_expanded(open)
+            .child(if none {
+                tile(34., FAINT).child(glyph("sparkles", 16.))
+            } else {
+                tile(34., provider_tone(mark)).child(provider_glyph(mark, 17.))
+            })
+            .child(
+                col()
+                    .flex_1()
+                    .child(label(name).text_color(rgb(FG)).truncate())
+                    .child(dim(detail).font_family(MONO).text_size(px(11.)).truncate()),
+            )
+            .when(!none && !assist.chosen, |el| {
+                el.child(
+                    kbd("Automatic")
+                        .text_color(rgb(MINT))
+                        .border_color(rgba(0x8dff3a47)),
+                )
+            })
+            .child(
+                glyph(if open { "chevron-up" } else { "chevron-down" }, 14.).text_color(rgb(FAINT)),
+            )
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.account.assisting = !this.account.assisting;
+                if this.account.assisting {
+                    this.fields.set("assistModel", "", w, cx);
+                    this.fields.focus("assistModel", w, cx);
+                    // What is listed is shown at once; this brings it up to date.
+                    let device = this.workspace.hardware.id.clone();
+                    this.issue(json!({"op":"models","device":device}), cx);
+                } else {
+                    w.focus(&this.focus, cx);
+                }
+                cx.notify()
+            }));
+        let mut section = col()
+            .gap(px(8.))
+            .flex_shrink_0()
+            .child(
+                col()
+                    .gap(px(3.))
+                    .child(heading("Simple completions & suggestions"))
+                    .child(dim(
+                        "A small, fast model names conversations, suggests and drafts terminal commands, and spots what a project can run. It answers one short question at a time, without tools.",
+                    )),
+            )
+            .child(current);
+        let listing = reveal("assist-list", open, 280, w, cx);
+        if listing > 0.001 {
+            let choices = self.assist_choices(cx);
+            let count = choices.len();
+            let tall = glide(
+                "assist-list-height",
+                (count as f32 * 38.).min(304.),
+                180,
+                w,
+                cx,
+            );
+            let rows = uniform_list(
+                "assist-choices",
+                count,
+                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|index| {
+                            let choice = &choices[index];
+                            let (provider, model) = (choice.provider, choice.model.clone());
+                            let id = if provider.is_empty() {
+                                "assist-auto".to_owned()
+                            } else {
+                                format!("assist-{provider}-{model}")
+                            };
+                            let icon = if provider.is_empty() {
+                                glyph("wand-sparkles", 15.).text_color(rgb(MINT))
+                            } else {
+                                provider_glyph(assist_mark(provider, &model), 15.)
+                            };
+                            control(id, choice.name.clone())
+                                .w_full()
+                                .h(px(38.))
+                                .px(px(9.))
+                                .gap(px(9.))
+                                .rounded(px(12.))
+                                .aria_selected(choice.chosen)
+                                .when(choice.chosen, picked)
+                                .icon(icon)
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(relative(0.6))
+                                        .truncate()
+                                        .text_color(rgb(FG))
+                                        .child(choice.name.clone()),
+                                )
+                                .child(
+                                    dim(choice.detail.clone())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(rgb(FAINT)),
+                                )
+                                .when(choice.chosen, |el| {
+                                    el.child(glyph("check", 13.).text_color(rgb(MINT)))
+                                })
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.choose_assist(provider, &model, w, cx)
+                                }))
+                                .into_any_element()
+                        })
+                        .collect()
+                }),
+            )
+            .w_full()
+            .h(px(tall));
+            section = section.child(unfold(
+                "assist-list-fold",
+                listing,
+                // A list has no width of its own for the fold to measure.
+                glass()
+                    .w_full()
+                    .rounded(px(16.))
+                    .shadow(rim())
+                    .gap(px(4.))
+                    .child(
+                        row()
+                            .mx(px(3.))
+                            .mt(px(3.))
+                            .pl(px(11.))
+                            .pr(px(6.))
+                            .h(px(34.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgba(WELL))
+                            .border_1()
+                            .border_color(rgba(LINE))
+                            .gap(px(6.))
+                            .child(glyph("search", 14.).text_color(rgb(MUTED)))
+                            .child(
+                                div().flex_1().child(
+                                    self.fields
+                                        .input("assistModel")
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .cleanable(true),
+                                ),
+                            ),
+                    )
+                    .child(rows)
+                    .when(count == 0, |el| {
+                        el.child(dim("No model by that name on this device.").p(px(9.)))
+                    }),
+            ));
+        }
+        section.child(dim(if none {
+            "Nothing on this device can answer yet. Connect a provider above, or sign in to Claude Code or Codex, and names and suggestions start working."
+        } else if assist.chosen {
+            "Chosen by you. “Use automatic” hands the choice back to Torque."
+        } else {
+            "Torque picks the cheapest small model on offer: DeepSeek, Luna, Haiku and the like. Choose one to always use it."
+        }))
+    }
     fn providers_tab(
         &self,
         mut panel: Stateful<Div>,
@@ -972,6 +1276,7 @@ impl Torque {
                     }),
             );
         }
+        panel = panel.child(rule()).child(self.assist_section(w, cx));
         // Routing work to particular models is for people who want it.
         panel = panel.child(rule()).child(
             col()
@@ -1040,7 +1345,12 @@ impl Torque {
         }
         panel
     }
-    fn general_tab(&self, panel: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn general_tab(
+        &self,
+        panel: Stateful<Div>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let stay = !self.prefs().quit_on_close;
         let tray = crate::tray::available();
         let auto = self.workspace.approvals != "ask";
@@ -1065,7 +1375,7 @@ impl Torque {
                 row()
                     .gap(px(11.))
                     .flex_shrink_0()
-                    .child(tile(36., ACCENT).child(mark(18.)))
+                    .child(mark(36.))
                     .child(
                         col()
                             .flex_1()
@@ -1081,6 +1391,7 @@ impl Torque {
                 row()
                     .gap(px(6.))
                     .flex_shrink_0()
+                    .flex_wrap()
                     .child(
                         button("check-update", "Check for updates", "refresh-cw").on_click(
                             cx.listener(|this, _, _, cx| {
@@ -1089,6 +1400,7 @@ impl Torque {
                             }),
                         ),
                     )
+                    .child(self.changelog_button(cx))
                     .when(release.is_some_and(|r| r.state == "ready"), |el| {
                         el.child(
                             primary("restart-update", "Restart to update", "rotate-cw").on_click(
@@ -1130,6 +1442,8 @@ impl Torque {
             } else {
                 format!("{guard} reads each command before it runs. Routine work goes ahead; anything alarming stops and shows you why, with a Run anyway button. Change the model under Providers › Model roles › guard.")
             }))
+            .child(rule())
+            .map(|panel| self.notification_settings(panel, w, cx))
             .child(rule())
             .child(heading("When the window closes"))
             .child(

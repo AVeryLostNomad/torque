@@ -3,6 +3,7 @@ extern crate gpui_kit as gpui;
 
 mod app;
 mod bridge;
+mod dock;
 mod model;
 mod style;
 mod tray;
@@ -25,7 +26,10 @@ actions!(
         SearchProjects,
         ToggleRail,
         Preferences,
+        WhatsNew,
         Terminal,
+        ClearTerminal,
+        DraftCommand,
         ModelPicker,
         CycleEffort
     ]
@@ -48,6 +52,7 @@ fn main() {
     app.run(|cx| {
         gpui::init(cx);
         tray::install(cx);
+        dock::show_icon();
         Theme::change(ThemeMode::Dark, None, cx);
         style::install(cx);
         cx.bind_keys([
@@ -58,6 +63,9 @@ fn main() {
             KeyBinding::new(shortcut!("b"), ToggleRail, None),
             KeyBinding::new(shortcut!(","), Preferences, None),
             KeyBinding::new("ctrl-`", Terminal, None),
+            // Only while the terminal's prompt has the caret.
+            KeyBinding::new("ctrl-l", ClearTerminal, Some("Prompt")),
+            KeyBinding::new(shortcut!("i"), DraftCommand, Some("Prompt")),
             KeyBinding::new(shortcut!("p"), ModelPicker, None),
             // Bound after the toolkit's own keys and without a context, so it
             // wins over a text box's Shift+Tab. The handler passes the key on
@@ -68,6 +76,7 @@ fn main() {
         cx.set_menus([
             Menu::new("Torque").items([
                 MenuItem::action("Settings…", Preferences),
+                MenuItem::action("What’s New", WhatsNew),
                 MenuItem::separator(),
                 MenuItem::action("Quit Torque", Quit),
             ]),

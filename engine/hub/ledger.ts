@@ -17,10 +17,10 @@ import {
 } from '../protocol.ts'
 import type { Device, Member, Repo, Role } from '../types.ts'
 import type { Store } from '../storage.ts'
+import { arrange, type Layout } from '../look.ts'
 import { mutate } from './mutations.ts'
 
 type Access = { github?: Role; manual?: Role | 'none' }
-type Layout = { group: string; hidden: boolean }
 type Peer = { user: number; device: Device; seen: number; mail: Map<string, Envelope & { expires: number }> }
 const scope = (project: string) => `project:${project}`
 const acl = (uid: number) => `access:${uid}`
@@ -210,7 +210,7 @@ export class Ledger {
     if (!role) throw Error('Choose a project.')
     if (req.op === 'pull') return { changes: this.store.changes<Document>(room, req.after, pageSize) }
     if (req.op === 'layout') {
-      this.store.put(`layout:${uid}`, project, { group: req.group.trim(), hidden: req.hidden })
+      this.store.put(`layout:${uid}`, project, arrange(this.store.get<Layout>(`layout:${uid}`, project), req))
       return { catalog: this.catalog(uid) }
     }
     if (req.op === 'members') return { members: this.members(project) }

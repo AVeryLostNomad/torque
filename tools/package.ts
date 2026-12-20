@@ -3,6 +3,7 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, w
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import manifest from '../package.json'
+import { icns } from './icons.ts'
 
 const platform =
   process.argv[2] || (process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'windows' : 'hub')
@@ -60,22 +61,9 @@ function desktop() {
   )
   compile('engine/main.ts', engine, arch)
   if (mac) {
-    const temp = mkdtempSync(join(tmpdir(), 'torque-icon-'))
     const resources = join(output, 'Contents', 'Resources')
     mkdirSync(resources, { recursive: true })
-    try {
-      const set = join(temp, 'Torque.iconset')
-      mkdirSync(set)
-      for (const size of [16, 32, 128, 256, 512])
-        for (const scale of [1, 2]) {
-          const filename = join(set, `icon_${size}x${size}${scale === 2 ? '@2x' : ''}.png`)
-          const pixels = String(size * scale)
-          run('sips', ['-s', 'format', 'png', '-z', pixels, pixels, 'assets/app.svg', '--out', filename])
-        }
-      run('iconutil', ['-c', 'icns', set, '-o', join(resources, 'Torque.icns')])
-    } finally {
-      rmSync(temp, { recursive: true })
-    }
+    icns(join(resources, 'Torque.icns'))
     const values = {
       CFBundleExecutable: 'Torque',
       CFBundleIdentifier: 'dev.trytorque.desktop',

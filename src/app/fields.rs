@@ -4,6 +4,9 @@ use gpui::component::input::{Input, InputState};
 pub struct Fields {
     single: HashMap<&'static str, Entity<InputState>>,
     pub script: Entity<RichEditor>,
+    /// The prompt holds plain English to draft a command from: it is not
+    /// coloured as a command.
+    pub plain: Rc<Cell<bool>>,
     pub automation: Entity<TextareaState>,
 }
 impl Fields {
@@ -13,6 +16,7 @@ impl Fields {
             ("answer", "Or type an answer…"),
             ("search", "Search projects and chats"),
             ("group", "Group name"),
+            ("icon", "Search icons"),
             ("repo", "Find a repository"),
             ("commit", "Message"),
             ("fileFilter", "Filter files"),
@@ -31,6 +35,8 @@ impl Fields {
             ("f5", ""),
             ("integration", "Find a provider"),
             ("roleModel", "provider/model"),
+            ("assistModel", "Search models"),
+            ("runnable", "Filter commands"),
             ("harnessBinary", "Found automatically"),
             ("harnessProfile", "Path to a profile folder"),
             ("switch", "Search"),
@@ -60,40 +66,53 @@ impl Fields {
             single.insert(key, field);
         }
         // The terminal prompt: the composer's editor, as plain monospace text.
+        let plain = Rc::new(Cell::new(false));
         let script = cx.new(|cx| {
+            let plain = plain.clone();
             RichEditor::new(window, cx)
                 .markdown(false)
                 .rows(1, 8)
                 .font(MONO, px(12.5), px(20.))
-                .highlighter(syntax::prompt)
+                .highlighter(move |text| {
+                    if plain.get() {
+                        Vec::new()
+                    } else {
+                        syntax::prompt(text)
+                    }
+                })
                 .name("Command")
-                .placeholder("Run anything: npm test, ls src, .\\build.cmd…")
+                .placeholder(terminal::PLACEHOLDER)
         });
         let history = cx.weak_entity();
         script.update(cx, |field, _| {
-            // ↑ and ↓ walk the commands run before, as in any shell.
+            // ↑ and ↓ walk the commands run before, as in any shell, unless
+            // the prompt's popover has rows to walk; Tab and Esc are its too.
             field.intercept(move |key, window, cx| {
-                matches!(key, "up" | "down")
-                    && history
-                        .update(cx, |this, cx| this.recall(key == "up", window, cx))
-                        .unwrap_or(false)
+                history
+                    .update(cx, |this, cx| this.prompt_key(key, window, cx))
+                    .unwrap_or(false)
             })
         });
         cx.subscribe_in(&script, window, |this, _, event, window, cx| match event {
             EditorEvent::Change => {
                 // Text put there by recalling history does not end the walk.
-                if !std::mem::take(&mut this.console.recalled) {
+                let recalled = std::mem::take(&mut this.console.recalled);
+                if !recalled {
                     this.console.recall = None;
                 }
                 // The prompt is the last line of the scrollback: typing brings it back
                 // into view.
                 this.console.scroll.scroll_to_bottom();
+                this.prompt_edited(!recalled, cx);
                 cx.notify()
             }
             EditorEvent::Submit => this.run_prompt(window, cx),
-            _ => {}
+            // The popover at the caret is there only while the prompt has focus.
+            EditorEvent::Focus | EditorEvent::Blur => cx.notify(),
         })
         .detach();
+        cx.observe(&script, |this, _, cx| this.prompt_moved(cx))
+            .detach();
         let automation = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 7)
@@ -102,6 +121,7 @@ impl Fields {
         Self {
             single,
             script,
+            plain,
             automation,
         }
     }
@@ -123,6 +143,12 @@ impl Fields {
     }
     pub fn focus(&self, key: &'static str, window: &mut Window, cx: &mut App) {
         self.single[key].update(cx, |state, cx| state.focus(window, cx));
+    }
+    pub fn focused(&self, key: &'static str, window: &Window, cx: &App) -> bool {
+        self.single[key]
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
     }
     /// The focused field, and how to read where its caret is this frame.
     pub fn caret_probe(&self, window: &Window, cx: &App) -> Option<(EntityId, caret::Probe)> {

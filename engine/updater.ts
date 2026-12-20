@@ -2,9 +2,13 @@ import { accessSync, constants, existsSync } from 'node:fs'
 import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, win32 } from 'node:path'
 import manifest from '../package.json'
+import written from '../CHANGELOG.md' with { type: 'text' }
+import { limits, parse, read, unreleased, type Release } from './changelog.ts'
 import { engineArgs } from './tools.ts'
 
 export const version = process.env.TORQUE_UPDATE_VERSION || manifest.version
+/** What every release says changed: published beside its downloads and listed in SHA256SUMS. */
+export const notesFile = 'changelog.json'
 const downloadPage = 'https://trytorque.dev/download'
 export type UpdateEvent = {
   version: string
@@ -44,6 +48,20 @@ export function newer(candidate: string, current: string) {
   }
   return false
 }
+
+const newestFirst = (a: Release, b: Release) => (newer(a.version, b.version) ? -1 : newer(b.version, a.version) ? 1 : 0)
+/** The versions after `after` up to and including `upTo`, newest first. */
+export function between(releases: Release[], after: string, upTo: string) {
+  return releases
+    .filter((release) => newer(release.version, after) && !newer(release.version, upTo))
+    .sort(newestFirst)
+}
+
+/** What this copy and the versions before it changed, newest first, read from
+ * the changelog it was built with: the app shows it without asking anyone. */
+export const shipped = parse(written)
+  .filter((release) => release.version !== unreleased && !newer(release.version, version))
+  .sort(newestFirst)
 
 /** The release file for a device. `installed` is a Windows copy made by Setup. */
 export function assetFor(platform: string, arch: string, installed: boolean) {
@@ -262,6 +280,8 @@ type Options = {
   /** Torque's data directory: downloads live in `updates/` below it. */
   directory: string
   send: (event: UpdateEvent) => void
+  /** What an update on its way changes; empty when nothing is, or nobody said. */
+  notes?: (releases: Release[]) => void
   base?: string
   current?: string
   target?: Target
@@ -275,6 +295,7 @@ export class Updater {
   private ready?: { version: string; staged: string }
   private installing = false
   private last = ''
+  private noted = false
   private timers: ReturnType<typeof setTimeout>[] = []
   constructor(private options: Options) {
     const override = options.base ?? process.env.TORQUE_UPDATE_URL
@@ -334,6 +355,7 @@ export class Updater {
     }
     if (!newer(latest, this.current)) {
       this.ready = undefined
+      this.note([])
       await this.sweep('')
       this.emit('current', this.current, 0, '', manual)
       return
@@ -353,6 +375,36 @@ export class Updater {
       this.emit('failed', latest, 0, message, manual)
     }
   }
+  private note(releases: Release[]) {
+    if (!releases.length && !this.noted) return
+    this.noted = releases.length > 0
+    this.options.notes?.(releases)
+  }
+  /** What changed between this copy and `latest`. A release from before notes
+   * were published has none, and a file that fails any check counts as none:
+   * the update installs either way. */
+  private async describe(latest: string, expected?: string): Promise<Release[]> {
+    if (!expected) return []
+    try {
+      const notes = await this.locate(notesFile, 'GET')
+      if (notes.tag !== latest) return []
+      const response = await fetch(notes.url, { signal: AbortSignal.timeout(30_000) })
+      if (!response.ok || !response.body) return []
+      const hash = new Bun.CryptoHasher('sha256')
+      const chunks: Uint8Array[] = []
+      let received = 0
+      for await (const chunk of response.body) {
+        received += chunk.length
+        if (received > limits.bytes) return []
+        hash.update(chunk)
+        chunks.push(chunk)
+      }
+      if (hash.digest('hex') !== expected) return []
+      return between(read(JSON.parse(Buffer.concat(chunks).toString('utf8'))), this.current, latest)
+    } catch {
+      return []
+    }
+  }
   // Only the release being fetched keeps its directory.
   private async sweep(keep: string) {
     for (const name of await readdir(this.root).catch((): string[] => []))
@@ -367,8 +419,11 @@ export class Updater {
     if (sums.tag !== latest) throw Error('The release changed during the check.')
     const listed = await fetch(sums.url, { signal: AbortSignal.timeout(30_000) })
     if (!listed.ok) throw Error('No checksums.')
-    const expected = parseSums(await listed.text())[target.asset]
+    const checksums = parseSums(await listed.text())
+    const expected = checksums[target.asset]
     if (!expected) throw new Refusal('This release has no download for this device.')
+    // Said before the download starts, so the banner can tell what is coming.
+    this.note(await this.describe(latest, checksums[notesFile]))
     const file = join(dir, target.asset)
     if (!(await Bun.file(file).exists()) || (await sha256(file)) !== expected) {
       this.emit('downloading', latest)

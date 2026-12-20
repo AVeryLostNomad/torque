@@ -17,7 +17,7 @@ export function endpoint(input: string) {
   return url.href.replace(/\/+$/, '')
 }
 
-class Rejected extends Error {
+export class Rejected extends Error {
   constructor(
     message: string,
     readonly status: number

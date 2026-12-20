@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import type { HarnessRequest, ModelRow } from '../types.ts'
 import { Activities, approve } from './activity.ts'
+import { effort } from '../protocol.ts'
 import { bounded, harnessEnv, modelRow, type Frame, type Protocol } from './process.ts'
 
 async function generatedImage(item: Frame, req: HarnessRequest, events: Activities) {
@@ -72,6 +73,59 @@ export function codexAccount(found: (name: string) => void): Protocol {
   }
 }
 
+// The subscription's limits, without listing models or starting a thread.
+export function codexLimits(found: (answer: Frame) => void): Protocol {
+  return {
+    start(send) {
+      send({ id: 1, method: 'initialize', params: { clientInfo: client, capabilities: { experimentalApi: false } } })
+    },
+    async receive({ id, result, error }, send) {
+      if (error) throw new Error(error.message)
+      if (id === 1) {
+        send({ method: 'initialized', params: {} })
+        send({ id: 2, method: 'account/rateLimits/read', params: {} })
+      }
+      if (id !== 2) return
+      found(result)
+      return []
+    },
+  }
+}
+
+/** The picker rows for one page of `model/list`. Codex lists its ways of
+ * working (`ultra`, `persistent`) among the reasoning efforts: they follow
+ * the levels, in its order, each with the line Codex gives it. */
+export function codexModels(data: unknown): ModelRow[] {
+  const rows: ModelRow[] = []
+  for (const item of Array.isArray(data) ? (data as Frame[]) : []) {
+    if (!item || item.hidden) continue
+    const options: Frame[] = Array.isArray(item.supportedReasoningEfforts)
+      ? item.supportedReasoningEfforts.filter(Boolean)
+      : []
+    const words = options.map((option) => option.reasoningEffort)
+    const row = modelRow(item.model || item.id, item.displayName, item.description, words, item.defaultReasoningEffort)
+    if (!row) continue
+    const hints: Record<string, string> = {}
+    for (const option of options) {
+      const word = effort.safeParse(option.reasoningEffort).data
+      if (!word) continue
+      if (!row.efforts.includes(word)) row.efforts.push(word)
+      const hint = bounded(option.description, 160)
+      if (hint) hints[word] = hint
+    }
+    if (Object.keys(hints).length) row.hints = hints
+    // Codex's faster tier is called Fast and sent as `priority`.
+    const tiers: Frame[] = Array.isArray(item.serviceTiers) ? item.serviceTiers.filter(Boolean) : []
+    const tier = tiers.find((tier) => /^fast$/i.test(tier.name) || tier.id === 'priority')
+    const id = bounded(tier?.id, 64)
+    if (id) row.fast = { id, detail: bounded(tier?.description, 160) }
+    rows.push(row)
+    // `default` runs whichever model the account's plan marks as such.
+    if (item.isDefault) rows.unshift({ ...row, id: 'default', name: 'Default', detail: row.name })
+  }
+  return rows
+}
+
 export function codex(req?: HarnessRequest): Protocol {
   const events = req && new Activities(req)
   let threadId: string | undefined
@@ -114,6 +168,7 @@ export function codex(req?: HarnessRequest): Protocol {
               approvalsReviewer: 'user',
               developerInstructions: req.system,
               model: req.model === 'default' ? undefined : req.model || undefined,
+              serviceTier: req.fast || undefined,
               config: { mcp_servers: { torque: req.mcp } },
             },
           })
@@ -121,25 +176,11 @@ export function codex(req?: HarnessRequest): Protocol {
       }
       if (!req || !events) {
         if (id !== 2) return
-        for (const item of result.data) {
-          if (item.hidden) continue
-          // Codex also lists modes of working (`ultra`, `persistent`) as efforts:
-          // only reasoning levels are offered.
-          const levels = Array.isArray(item.supportedReasoningEfforts)
-            ? item.supportedReasoningEfforts.map((level: Frame) => level?.reasoningEffort)
-            : []
-          const row = modelRow(
-            item.model || item.id,
-            item.displayName,
-            item.description,
-            levels,
-            item.defaultReasoningEffort
-          )
-          if (!row) continue
-          models.push(row)
-          // `default` runs whichever model the account's plan marks as such.
-          if (item.isDefault) models.unshift({ ...row, id: 'default', name: 'Default', detail: row.name })
-        }
+        // A page's `default` goes ahead of every model listed so far.
+        const page = codexModels(result.data)
+        const first = page[0]?.id === 'default' ? page.splice(0, 1) : []
+        models.unshift(...first)
+        models.push(...page)
         if (!result.nextCursor) return models
         send({ id: 2, method: 'model/list', params: { cursor: result.nextCursor } })
         return
@@ -154,6 +195,8 @@ export function codex(req?: HarnessRequest): Protocol {
         return
       }
       if (id === 3) turnId = result.turn.id
+      // Account-wide, so it names no thread.
+      if (method === 'account/rateLimits/updated') req.limits?.(p?.rateLimits)
       if (!threadId || p?.threadId !== threadId) return
       if (method === 'turn/started') turnId = p.turn.id
       if (method === 'turn/completed' && (!turnId || turnId === p.turn.id)) {

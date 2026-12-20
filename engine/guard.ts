@@ -83,7 +83,7 @@ export function parseVerdict(text: string) {
 }
 
 // Small, fast families in the order the owner prefers them.
-const families = ['deepseek', 'luna', 'haiku', 'mini', 'flash', 'nano', 'lite']
+export const families = ['deepseek', 'luna', 'haiku', 'mini', 'flash', 'nano', 'lite']
 /** The cheapest model of the first preferred family on offer. Variants
  * (`:free`, `:batch`) and moving aliases (`~…-latest`) are not chosen. */
 export function cheapest(models: Priced[]) {

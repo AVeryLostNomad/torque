@@ -3,9 +3,11 @@ import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { Desktop, rootSpellings } from './desktop.ts'
 import { Guard } from './guard.ts'
+import { Assist } from './assist.ts'
+import type { Outlets } from './notify.ts'
 import { Ledger } from './hub/ledger.ts'
 import { service, type Directory } from './hub/service.ts'
 import type { Profile, Settings } from './profile.ts'
@@ -18,7 +20,12 @@ afterEach(async () => {
   while (cleanup.length) await cleanup.pop()!()
 })
 // A signed-out device with nothing installed that it would ask about itself.
-async function desktop(apiKeys: Record<string, string> = {}, signedIn: Partial<Settings> = {}) {
+async function desktop(
+  apiKeys: Record<string, string> = {},
+  signedIn: Partial<Settings> = {},
+  assist?: Assist,
+  outlets?: Outlets
+) {
   const directory = mkdtempSync(join(tmpdir(), 'torque-desktop-'))
   const key = randomBytes(32)
   const store = new Store(join(directory, 'desktop.sqlite'), key)
@@ -66,7 +73,7 @@ async function desktop(apiKeys: Record<string, string> = {}, signedIn: Partial<S
       if (event === 'state') states.push(fields)
       if (event === 'error') errors.push(fields.message)
     },
-    { guard, offline: true }
+    { guard, assist, offline: true, outlets }
   )
   cleanup.push(async () => {
     await app.close()
@@ -124,6 +131,7 @@ function hub() {
   return server.url.href.replace(/\/$/, '')
 }
 const accounts = (state: Record<string, unknown>) => state.accounts as { id: string; login: string; active: boolean }[]
+const assistant = (state: Record<string, unknown>) => state.assist as { provider: string; model: string }
 
 test('approvals are automatic until turned off, and the choice is saved', async () => {
   const { app, states, profile, errors } = await desktop()
@@ -146,7 +154,10 @@ test('a level the chosen model does not list is refused before a turn starts', a
   expect(listed[0]).toEqual({ id: 'default', name: 'Default', detail: '', efforts: [], effort: '' })
   const send = { op: 'send', prompt: 'hello', provider: 'omp', model: 'default' }
   await expect(app.execute({ ...send, effort: 'high' })).rejects.toThrow('Default does not accept high effort.')
-  await expect(app.execute({ ...send, effort: 'ultra' })).rejects.toThrow()
+  // Codex's ways of working are levels of no other harness.
+  await expect(app.execute({ ...send, effort: 'ultra' })).rejects.toThrow('Default does not accept ultra effort.')
+  await expect(app.execute({ ...send, effort: 'Ultra!' })).rejects.toThrow()
+  await expect(app.execute({ ...send, fast: 'priority' })).rejects.toThrow('Default has no fast mode.')
   expect(events.some(([event]) => event === 'sent')).toBe(false)
 })
 
@@ -232,6 +243,239 @@ test('several accounts stay signed in: each keeps its hub pairing and projects t
   expect(projects()).toEqual([local])
   expect(profile.store.get<Settings>('desktop', 'settings')?.accounts).toEqual([])
 }, 30_000)
+
+test('a new conversation is named by the small model, and the choice of model is saved', async () => {
+  const waiting = Promise.withResolvers<Response>()
+  const model = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: (req) =>
+      new URL(req.url).pathname === '/models' ? Response.json({ data: [{ id: 'slow' }] }) : waiting.promise,
+  })
+  cleanup.push(() => model.stop(true))
+  const asked: string[] = []
+  const settings: { assist?: Settings['assist'] } = {}
+  const assist = new Assist(
+    () => ({}),
+    () => settings.assist,
+    { openRouter: async () => [], standard: async () => 'ollama/small', harness: () => [] },
+    async (choice, question) => {
+      asked.push(`${choice.provider}:${choice.model}`)
+      return question.prompt.includes('websocket') ? '"Fix flaky relay reconnect test."' : ''
+    }
+  )
+  const { app, states, events, profile, settled } = await desktop(
+    { OPENAI_BASE_URL: model.url.origin, OPENAI_API_KEY: 'local-test-key' },
+    {},
+    assist
+  )
+  await settled((state) => assistant(state).model !== '')
+  expect(states.at(-1)?.assist).toEqual({ provider: 'omp', model: 'ollama/small', chosen: false })
+  await app.execute({ op: 'add', path: repository() })
+  await app.execute({ op: 'approvals', mode: 'ask' })
+  const titles = () =>
+    (events.findLast(([event]) => event === 'threads')![1].threads as { title: string }[]).map((thread) => thread.title)
+  const prompt = '/chat help me fix the flaky websocket reconnect test in the relay'
+  await app.execute({ op: 'send', prompt, provider: 'omp', model: 'openai/slow' })
+  for (let turn = 0; turn < 500 && titles()[0] === prompt; turn++) await Promise.resolve()
+  expect(titles()).toEqual(['Fix flaky relay reconnect test'])
+  expect(asked).toEqual(['omp:ollama/small'])
+  await app.execute({ op: 'cancel', id: String(events.findLast(([event]) => event === 'sent')![1].message) })
+  waiting.resolve(Response.json({ choices: [{ message: { content: 'late' }, finish_reason: 'stop' }] }))
+  // A few words are their own name: the model is not asked.
+  await app.execute({ op: 'new' })
+  await app.execute({ op: 'send', prompt: '/chat hello there', provider: 'omp', model: 'openai/slow' })
+  expect(titles()).toEqual(['/chat hello there', 'Fix flaky relay reconnect test'])
+  expect(asked.length).toBe(1)
+  await app.execute({ op: 'cancel', id: String(events.findLast(([event]) => event === 'sent')![1].message) })
+
+  settings.assist = { provider: 'claude', model: 'claude-haiku-4-5' }
+  await app.execute({ op: 'assist', provider: 'claude', model: 'claude-haiku-4-5' })
+  await settled((state) => assistant(state).provider === 'claude')
+  expect(states.at(-1)?.assist).toEqual({ provider: 'claude', model: 'claude-haiku-4-5', chosen: true })
+  expect(profile.store.get<Settings>('desktop', 'settings')?.assist).toEqual(settings.assist)
+  await expect(app.execute({ op: 'assist', provider: 'agy', model: 'gemini' })).rejects.toThrow()
+  await app.execute({ op: 'assist', model: '' })
+  expect(profile.settings.assist).toBeUndefined()
+})
+
+// Lets the engine's own work go on until `ok`, for a few seconds at most.
+async function until(ok: () => boolean) {
+  const deadline = performance.now() + 4000
+  while (!ok() && performance.now() < deadline) await new Promise(setImmediate)
+}
+test('a turn that ends rings once when asked to, and never for one stopped or watched', async () => {
+  let held: PromiseWithResolvers<Response> | undefined
+  const answer = () => Response.json({ choices: [{ message: { content: 'Hello.\nMore.' }, finish_reason: 'stop' }] })
+  const models = Response.json({ data: [{ id: 'quick' }] })
+  const model = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: (req) => (new URL(req.url).pathname === '/models' ? models.clone() : (held?.promise ?? answer())),
+  })
+  cleanup.push(() => model.stop(true))
+  const played: string[] = []
+  const banners: string[][] = []
+  const outlets: Outlets = {
+    play: (file) => {
+      played.push(basename(file, '.wav'))
+      return () => {}
+    },
+    banner: (title, body) => banners.push([title, body]),
+    now: () => clock,
+    later: (_, run) => run(),
+  }
+  let clock = 0
+  const keys = { OPENAI_BASE_URL: model.url.origin, OPENAI_API_KEY: 'local-test-key' }
+  const { app, states, events, profile, errors } = await desktop(keys, {}, undefined, outlets)
+  expect(states.at(-1)?.notifications).toMatchObject({ enabled: false, done: true, remote: false, background: true })
+  const folder = repository()
+  await app.execute({ op: 'add', path: folder })
+  await app.execute({ op: 'approvals', mode: 'ask' })
+  type Shown = { id: string; state: string }
+  // Sends a turn and waits for it to end, stopping it first when asked to.
+  const turn = async (prompt: string, stop = false) => {
+    await app.execute({ op: 'send', prompt, provider: 'omp', model: 'openai/quick' })
+    const id = String(events.findLast(([event]) => event === 'sent')![1].message)
+    if (stop) await app.execute({ op: 'cancel', id })
+    const shown = () => events.flatMap(([event, fields]) => (event === 'message' ? [fields.message as Shown] : []))
+    const state = () => shown().findLast((message) => message.id === id)?.state ?? 'running'
+    await until(() => state() !== 'running')
+    return state()
+  }
+  expect(await turn('/chat hello')).toBe('done')
+  expect(played).toEqual([])
+
+  await app.execute({ op: 'notifications', key: 'enabled', value: true })
+  await app.execute({ op: 'notifications', key: 'banner', value: true })
+  expect(states.at(-1)?.notifications).toMatchObject({ enabled: true, banner: true, sound: true })
+  expect(profile.store.get<Settings>('desktop', 'settings')?.notifications).toEqual({ enabled: true, banner: true })
+  await expect(app.execute({ op: 'notifications', key: 'loud', value: true })).rejects.toThrow()
+  await expect(app.execute({ op: 'notifications', key: 'sound', value: 'yes' })).rejects.toThrow()
+  expect(await turn('/chat hello again')).toBe('done')
+  expect(played).toEqual(['done'])
+  expect(banners).toEqual([[`${basename(folder)} · /chat hello`, 'Hello.']])
+
+  // The window comes to the front with this conversation open.
+  await app.execute({ op: 'focus', active: true })
+  expect(await turn('/chat and again')).toBe('done')
+  await app.execute({ op: 'focus', active: false })
+  held = Promise.withResolvers<Response>()
+  expect(await turn('/chat wait', true)).toBe('cancelled')
+  held.resolve(answer())
+  expect(played).toEqual(['done'])
+  expect(banners.length).toBe(1)
+
+  await app.execute({ op: 'chime', sound: 'failed' })
+  expect(played).toEqual(['done', 'failed'])
+  await expect(app.execute({ op: 'chime', sound: 'beep' })).rejects.toThrow()
+
+  // A terminal command: announced only when it kept the user waiting.
+  const command = async (source: string, took: number) => {
+    const exits = () => events.filter(([event]) => event === 'jobExit').length
+    const before = exits()
+    await app.execute({ op: 'run', source })
+    clock += took
+    await until(() => exits() > before)
+  }
+  await command('echo quick', 2000)
+  expect(played.length).toBe(2)
+  await command('echo slow', 11_000)
+  expect(played).toEqual(['done', 'failed', 'done'])
+  expect(banners.at(-1)).toEqual([`${basename(folder)} · /chat hello`, 'Finished: echo slow'])
+  expect(errors).toEqual([])
+})
+
+test('a question from an agent rings as a request, once', async () => {
+  const args = JSON.stringify({ question: 'Which environment?', options: ['Staging', 'Production'] })
+  const call = { id: 'q', type: 'function', function: { name: 'ask', arguments: args } }
+  const model = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname === '/models') return Response.json({ data: [{ id: 'asker' }] })
+      return (await req.text()).includes('Staging')
+        ? Response.json({ choices: [{ message: { content: 'Deploying.' }, finish_reason: 'stop' }] })
+        : Response.json({ choices: [{ message: { content: null, tool_calls: [call] }, finish_reason: 'tool_calls' }] })
+    },
+  })
+  cleanup.push(() => model.stop(true))
+  const played: string[] = []
+  const banners: string[][] = []
+  const outlets: Outlets = {
+    play: (file) => {
+      played.push(basename(file, '.wav'))
+      return () => {}
+    },
+    banner: (title, body) => banners.push([title, body]),
+    now: () => 0,
+    later: (_, run) => run(),
+  }
+  const keys = { OPENAI_BASE_URL: model.url.origin, OPENAI_API_KEY: 'local-test-key' }
+  const { app, events, errors } = await desktop(keys, {}, undefined, outlets)
+  const folder = repository()
+  await app.execute({ op: 'add', path: folder })
+  await app.execute({ op: 'notifications', key: 'enabled', value: true })
+  await app.execute({ op: 'notifications', key: 'banner', value: true })
+  await app.execute({ op: 'send', prompt: 'Where to?', provider: 'omp', model: 'openai/asker' })
+  const seen = (name: string) => events.findLast(([event]) => event === name)?.[1]
+  await until(() => !!seen('approval'))
+  expect(played).toEqual(['request'])
+  expect(banners).toEqual([[`${basename(folder)} · Where to?`, 'Which environment?']])
+  await app.execute({ op: 'approve', id: String(seen('approval')?.id), answer: 'Staging' })
+  await until(() => played.length > 1)
+  expect(played).toEqual(['request', 'done'])
+  expect(banners.at(-1)?.[1]).toBe('Deploying.')
+  expect(errors).toEqual([])
+})
+
+test('what a folder can run is listed at once; the small model adds to it when asked, once per set of files', async () => {
+  const asked: string[] = []
+  const answer = Promise.withResolvers<string>()
+  const assist = new Assist(
+    () => ({}),
+    () => undefined,
+    { openRouter: async () => [], standard: async () => 'ollama/small', harness: () => [] },
+    async (_, question) => {
+      asked.push(question.prompt)
+      return answer.promise
+    }
+  )
+  const { app, events } = await desktop({}, {}, assist)
+  const path = repository()
+  await Bun.write(join(path, 'package.json'), JSON.stringify({ scripts: { dev: 'vite' } }))
+  await Bun.write(join(path, 'bun.lock'), '')
+  await Bun.write(join(path, 'main.py'), '')
+  await app.execute({ op: 'add', path })
+  const listed = () =>
+    events
+      .filter(([event]) => event === 'runnables')
+      .map(([, fields]) => ({
+        cwd: fields.cwd,
+        commands: (fields.items as { command: string }[]).map((item) => item.command),
+        suggesting: fields.suggesting,
+      }))
+  // Listing alone never asks the model.
+  await app.execute({ op: 'runnables' })
+  expect(listed()).toEqual([{ cwd: path, commands: ['bun run dev'], suggesting: false }])
+  expect(asked).toEqual([])
+  await app.execute({ op: 'runnables', suggest: true })
+  expect(listed().at(-1)).toEqual({ cwd: path, commands: ['bun run dev'], suggesting: true })
+  expect(asked.length).toBe(1)
+  answer.resolve('{"commands":[{"title":"Main script","command":"python3 main.py","reason":"main.py"}]}')
+  // The answer is checked against the folder before it is shown: that reads the disk.
+  for (let turn = 0; turn < 500 && listed().length < 3; turn++) {
+    const read = Promise.withResolvers<void>()
+    setImmediate(read.resolve)
+    await read.promise
+  }
+  const complete = { cwd: path, commands: ['bun run dev', 'python3 main.py'], suggesting: false }
+  expect(listed().at(-1)).toEqual(complete)
+  // The same files again: the suggestions come with the list, unasked.
+  await app.execute({ op: 'runnables', suggest: true })
+  expect(listed().slice(3)).toEqual([complete])
+  expect(asked.length).toBe(1)
+})
 
 test('an account is not switched away from under a running turn', async () => {
   github()

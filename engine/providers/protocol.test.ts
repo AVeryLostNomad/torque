@@ -5,8 +5,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import type { Activity, HarnessRequest, Provider } from '../types.ts'
 import { acp } from './acp.ts'
 import { claude } from './claude.ts'
-import { codex } from './codex.ts'
-import { communicate, type Frame } from './process.ts'
+import { codex, codexModels } from './codex.ts'
+import { communicate, peerRow, type Frame } from './process.ts'
 
 const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvQAAAAAElFTkSuQmCC'
 function context(provider: Provider) {
@@ -173,7 +173,7 @@ test('model discovery follows Codex cursors and ACP groups, without starting a t
             description: 'Most capable.',
             isDefault: true,
             defaultReasoningEffort: 'medium',
-            // As Codex lists them: out of order, with modes that are no reasoning level.
+            // As Codex lists them: out of order, with ways of working that are no reasoning level.
             supportedReasoningEfforts: ['xhigh', 'low', 'ultra', 'medium', 'persistent', 'high'].map(
               (reasoningEffort) => ({ reasoningEffort, description: '' })
             ),
@@ -185,7 +185,8 @@ test('model discovery follows Codex cursors and ACP groups, without starting a t
     send
   )
   expect(frames.at(-1)?.params.cursor).toBe('cursor')
-  const levels = { efforts: ['low', 'medium', 'high', 'xhigh'], effort: 'medium' }
+  // Levels lowest first, then the ways of working as Codex ordered them.
+  const levels = { efforts: ['low', 'medium', 'high', 'xhigh', 'ultra', 'persistent'], effort: 'medium' }
   const none = { efforts: [], effort: '' }
   expect(
     await server.receive({ id: 2, result: { data: [{ id: 'second', defaultReasoningEffort: 'high' }] } }, send)
@@ -218,18 +219,104 @@ test('model discovery follows Codex cursors and ACP groups, without starting a t
   expect(frames.some((f) => ['turn/start', 'session/prompt'].includes(f.method))).toBe(false)
 })
 
+// What `model/list` of codex-cli 0.179.0 answers for its newest model, then a
+// made-up one whose only tier is of another kind.
+const recorded = [
+  {
+    id: 'gpt-6.3-astra',
+    model: 'gpt-6.3-astra',
+    displayName: 'GPT-6.3-Astra',
+    description: 'Our most capable and intuitive model.',
+    hidden: false,
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', description: 'Fast responses with lighter reasoning' },
+      { reasoningEffort: 'medium', description: 'Balances speed and reasoning depth for everyday tasks' },
+      { reasoningEffort: 'high', description: 'Greater reasoning depth for complex problems' },
+      { reasoningEffort: 'xhigh', description: 'Extra high reasoning depth for complex problems' },
+      { reasoningEffort: 'max', description: 'Maximum reasoning depth for the hardest problems' },
+      { reasoningEffort: 'ultra', description: 'Maximum reasoning with automatic task delegation' },
+      { reasoningEffort: 'persistent', description: 'Keep working on long-running tasks' },
+    ],
+    defaultReasoningEffort: 'medium',
+    additionalSpeedTiers: ['fast'],
+    serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x speed, increased usage' }],
+    defaultServiceTier: null,
+    isDefault: true,
+  },
+  {
+    id: 'small',
+    model: 'small',
+    displayName: 'Small',
+    description: 'Small and quick.',
+    hidden: false,
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', description: 'Fast responses with lighter reasoning' },
+      { reasoningEffort: 'medium', description: 'Balances speed and reasoning depth for everyday tasks' },
+    ],
+    defaultReasoningEffort: 'medium',
+    additionalSpeedTiers: [],
+    serviceTiers: [{ id: 'flex', name: 'Flex', description: 'Slower, cheaper' }],
+    defaultServiceTier: null,
+    isDefault: false,
+  },
+]
+
+test('Codex rows offer its ways of working after the levels, each with its own line, and its fast tier', () => {
+  const [standard, astra, small] = codexModels(recorded)
+  expect(astra).toMatchObject({
+    id: 'gpt-6.3-astra',
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+    effort: 'medium',
+    fast: { id: 'priority', detail: '2x speed, increased usage' },
+  })
+  expect(astra.hints).toMatchObject({
+    medium: 'Balances speed and reasoning depth for everyday tasks',
+    ultra: 'Maximum reasoning with automatic task delegation',
+    persistent: 'Keep working on long-running tasks',
+  })
+  // `default` is the plan's model under another name: it takes what that model takes.
+  expect(standard).toEqual({ ...astra, id: 'default', name: 'Default', detail: 'GPT-6.3-Astra' })
+  // No tier called Fast, no bolt; a tier of another kind is not offered as one.
+  expect(small.efforts).toEqual(['low', 'medium'])
+  expect(small.fast).toBeUndefined()
+  // Another device is told the ways of working beside the levels: a version
+  // from before them refuses a list that names an effort it does not know.
+  const told = peerRow(astra)
+  expect(told.efforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+  expect(told.modes).toEqual(['ultra', 'persistent'])
+  expect(told).toMatchObject({ id: astra.id, effort: 'medium', hints: astra.hints, fast: astra.fast })
+  // A word that could not be sent back as an effort is not offered.
+  const odd = { model: 'odd', supportedReasoningEfforts: [{ reasoningEffort: 'Deep Think!' }, { reasoningEffort: 7 }] }
+  expect(codexModels([odd, null])).toEqual([{ id: 'odd', name: 'odd', detail: '', efforts: [], effort: '' }])
+})
+
 test('a chosen effort reaches Codex with the turn and Antigravity as its thinking level', async () => {
   const { req, frames, send } = context('codex')
-  const turn = (effort: HarnessRequest['effort']) => {
-    const wire = codex({ ...req, effort })
-    return wire
-      .receive({ id: 1, result: {} }, send)
-      .then(() => wire.receive({ id: 2, result: { thread: { id: 't' } } }, send))
-      .then(() => frames.at(-1)!)
+  const start = async (extra: Partial<HarnessRequest>) => {
+    const wire = codex({ ...req, ...extra })
+    frames.length = 0
+    await wire.receive({ id: 1, result: {} }, send)
+    await wire.receive({ id: 2, result: { thread: { id: 't' } } }, send)
+    const sent = (method: string) => JSON.parse(JSON.stringify(frames.find((f) => f.method === method)!.params))
+    return { wire, thread: sent('thread/start'), turn: sent('turn/start') }
   }
-  expect((await turn('xhigh')).params.effort).toBe('xhigh')
+  const turn = async (effort: HarnessRequest['effort']) => (await start({ effort })).turn
+  expect((await turn('xhigh')).effort).toBe('xhigh')
+  // A way of working is sent the same way, under Codex's own word for it.
+  expect((await turn('persistent')).effort).toBe('persistent')
   // Nothing is sent for the default, so Codex keeps its own.
-  expect('effort' in JSON.parse(JSON.stringify((await turn('')).params))).toBe(false)
+  expect('effort' in (await turn(''))).toBe(false)
+  // The faster tier belongs to the thread the turn runs in; without it Codex keeps the standard one.
+  const fast = await start({ fast: 'priority', effort: 'persistent' })
+  expect(fast.thread.serviceTier).toBe('priority')
+  expect(fast.turn.effort).toBe('persistent')
+  expect('serviceTier' in (await start({})).thread).toBe(false)
+  // Limits Codex reports while the turn runs are handed on, whichever thread is active.
+  const limits: unknown[] = []
+  const running = await start({ limits: (snapshot) => limits.push(snapshot) })
+  const update = { limitId: 'codex', primary: { usedPercent: 12 } }
+  await running.wire.receive({ method: 'account/rateLimits/updated', params: { rateLimits: update } }, send)
+  expect(limits).toEqual([update])
 
   const agy = context('agy')
   const thinking = {
@@ -282,13 +369,16 @@ test('Claude discovery names models and pins each alias to the version it resolv
       supportsEffort: true,
       supportedEffortLevels: ['max', 'low', 'high'],
     },
+    // A word that is no level is not offered, and neither is a fast mode a
+    // turn cannot be started in.
     {
       value: 'opus',
       resolvedModel: 'claude-opus-5-5',
       displayName: 'Opus 5.5',
       description: 'For complex work',
       supportsEffort: true,
-      supportedEffortLevels: ['low', 'xhigh'],
+      supportedEffortLevels: ['low', 'ultra', 'xhigh'],
+      supportsFastMode: true,
     },
     // Levels are listed, but the model says it has no effort control.
     {

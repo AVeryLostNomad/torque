@@ -3,7 +3,7 @@ use gpui::{Image, ImageFormat};
 use image::{ImageFormat as Format, ImageReader};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use std::{io::Cursor, sync::Arc};
+use std::{collections::HashMap, io::Cursor, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub struct Photo {
@@ -103,9 +103,22 @@ pub struct Workspace {
     pub approvals: String,
     /// The model auto mode asks; empty when none is available.
     pub guard_model: String,
+    /// The small model that names conversations and makes suggestions.
+    pub assist: AssistModel,
+    /// Which alerts this device gives, by the engine's name for each choice.
+    pub notifications: std::collections::HashMap<String, bool>,
     /// Every spelling of the open conversation's working root, longest first.
     /// Logs show `%ROOT%` in place of any of them.
     pub roots: Vec<String>,
+}
+/// `provider` and `model` are empty when this device can reach no model for
+/// it; `chosen` is false while Torque picks the cheapest one on offer.
+#[derive(Deserialize, Default, Clone, PartialEq)]
+#[serde(default)]
+pub struct AssistModel {
+    pub provider: String,
+    pub model: String,
+    pub chosen: bool,
 }
 /// A native agent CLI on this device, with the binary and profile Torque uses for it.
 #[derive(Deserialize, Default, Clone)]
@@ -163,10 +176,42 @@ pub struct ModelRow {
     pub id: String,
     pub name: String,
     pub detail: String,
-    /// Effort levels the model accepts, lowest first; empty when it has none.
+    /// Effort levels the model accepts, lowest first, then its harness's
+    /// other ways of working; empty when it has none.
     pub efforts: Vec<String>,
     /// The level used when none is asked for.
     pub effort: String,
+    /// The harness's own line about a level, by level.
+    pub hints: HashMap<String, String>,
+    /// The faster service tier a turn can opt into, when the model has one.
+    pub fast: Option<Tier>,
+}
+/// A model's faster service tier: the id sent back with a turn, and what the
+/// harness says it costs.
+#[derive(Deserialize, Default, Clone, PartialEq)]
+#[serde(default)]
+pub struct Tier {
+    pub id: String,
+    pub detail: String,
+}
+/// What a signed-in CLI says is used of its subscription. The first window is
+/// the one a turn runs into first.
+#[derive(Deserialize, Default, Clone, PartialEq)]
+#[serde(default)]
+pub struct HarnessUsage {
+    pub harness: String,
+    pub plan: String,
+    pub windows: Vec<UsageWindow>,
+    /// The balance or spend beside the plan's own limits, in words.
+    pub credits: String,
+}
+/// One limit: how full it is, 0 to 100, and when it empties again; 0 when unknown.
+#[derive(Deserialize, Default, Clone, PartialEq)]
+#[serde(default)]
+pub struct UsageWindow {
+    pub label: String,
+    pub used: f32,
+    pub resets: i64,
 }
 /// A newer release, from the moment it is found until it is installed.
 #[derive(Deserialize, Default, Clone)]
@@ -176,6 +221,23 @@ pub struct Release {
     pub state: String,
     pub progress: f32,
     pub message: String,
+}
+/// What one version changed, as its section of the changelog says it. Each
+/// item is a line of Markdown.
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct Notes {
+    pub version: String,
+    /// `YYYY-MM-DD`, or empty when the changelog gives none.
+    pub date: String,
+    pub sections: Vec<NoteGroup>,
+}
+/// A group of entries under a version: "New", "Fixed", or untitled.
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct NoteGroup {
+    pub title: String,
+    pub items: Vec<String>,
 }
 #[derive(Deserialize, Default, Clone)]
 #[serde(default, rename_all = "camelCase")]
@@ -209,6 +271,9 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub group: String,
+    // The tile this user gave it: a Lucide icon and a palette color, or "".
+    pub icon: String,
+    pub color: String,
     pub role: String,
     // None: an accessible repository that was never placed in the sidebar.
     pub hidden: Option<bool>,
@@ -263,6 +328,15 @@ pub struct QuickAction {
     pub source: String,
     pub author: String,
 }
+/// One thing the terminal prompt can offer: what is shown, the word that
+/// replaces the one being typed when it differs, and a few words about it.
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct Suggestion {
+    pub name: String,
+    pub text: String,
+    pub detail: String,
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -281,6 +355,9 @@ pub struct Message {
     /// The effort level the turn asked for; empty when it used the model's default.
     #[serde(default)]
     pub effort: String,
+    /// The turn ran on its model's faster service tier.
+    #[serde(default)]
+    pub fast: bool,
 }
 #[derive(Deserialize)]
 pub struct Part {
@@ -416,6 +493,18 @@ pub struct Target {
     pub value: String,
     pub label: Option<String>,
 }
+/// Something the open checkout can run: what a manifest declares, or a
+/// command the small model suggests (`detail` then says why).
+#[derive(Deserialize, Default, Clone, PartialEq)]
+#[serde(default)]
+pub struct Runnable {
+    pub title: String,
+    pub command: String,
+    /// The file that declares it; the list is grouped by it.
+    pub source: String,
+    pub detail: String,
+    pub suggested: bool,
+}
 pub struct Job {
     pub id: String,
     pub thread: String,
@@ -542,6 +631,14 @@ pub enum Event {
         project: String,
         targets: Vec<Target>,
     },
+    Runnables {
+        project: String,
+        cwd: String,
+        items: Vec<Runnable>,
+        /// The model is still being asked for more.
+        #[serde(default)]
+        suggesting: bool,
+    },
     PreviewStarted {
         thread: String,
         label: String,
@@ -557,6 +654,14 @@ pub enum Event {
         provider: String,
         device: String,
         models: Vec<ModelRow>,
+    },
+    Usage {
+        harnesses: Vec<HarnessUsage>,
+    },
+    Changelog {
+        releases: Vec<Notes>,
+        #[serde(default)]
+        pending: Vec<Notes>,
     },
     Update {
         #[serde(flatten)]
@@ -583,6 +688,30 @@ pub enum Event {
     JobExit {
         id: String,
         code: i32,
+    },
+    /// A list the terminal prompt asked for; `kind` and `dir` name the question.
+    Completions {
+        kind: String,
+        cwd: String,
+        #[serde(default)]
+        dir: String,
+        items: Vec<Suggestion>,
+    },
+    /// What the small model says `line` will do on `device`; empty when it could not say.
+    Explained {
+        line: String,
+        #[serde(default)]
+        device: String,
+        summary: String,
+        destructive: bool,
+    },
+    /// The command drafted for a request in plain language, or why there is none.
+    Drafted {
+        request: String,
+        command: String,
+        explanation: String,
+        #[serde(default)]
+        error: String,
     },
     Approval {
         id: String,

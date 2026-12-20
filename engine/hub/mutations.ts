@@ -2,7 +2,7 @@ import { id, type Actor, type Document, type Message, type Request, type Thread,
 
 export type Mutation = Extract<
   Request,
-  { op: 'thread' | 'rewind' | 'discard' | 'begin' | 'abort' | 'output' | 'action' | 'env' }
+  { op: 'thread' | 'title' | 'rewind' | 'discard' | 'begin' | 'abort' | 'output' | 'action' | 'env' }
 >
 export type Snapshot = {
   get<T extends Document>(name: string): T | undefined
@@ -57,6 +57,14 @@ export function mutate(
       }
       return { documents: [thread], thread }
     }
+    case 'title': {
+      const before = load(req.thread)
+      const title = req.title.trim()
+      if (!title || title === before.title) return { documents: [], thread: before }
+      // Its place in the list is unchanged: a name is not activity.
+      const thread = { ...before, title }
+      return { documents: [thread], thread }
+    }
     case 'rewind': {
       const before = load(req.thread, req.expected)
       ready(before.head)
@@ -97,6 +105,7 @@ export function mutate(
         provider: req.provider,
         model: req.model,
         effort: req.effort ?? '',
+        ...(req.fast && { fast: true }),
         state: 'done',
         parts: [
           { kind: 'text', text: req.prompt },

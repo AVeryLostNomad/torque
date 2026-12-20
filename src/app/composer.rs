@@ -1,8 +1,12 @@
 use super::*;
+use flow::{Flow, Key, Placed, ROW, View, Who};
 use gpui::{
     base::input::{IndentInline, MoveDown, MoveLeft, MoveRight, MoveUp},
     component::{Icon, tooltip::Tooltip},
 };
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+mod flow;
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -183,10 +187,11 @@ enum Pick {
         count: usize,
         open: bool,
     },
-    CustomModel,
+    /// A model id typed into the search box that no harness lists.
+    CustomModel(String),
 }
 /// Which part of the model menu a row belongs to.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Hash)]
 enum Group {
     Favorites,
     Recent,
@@ -197,13 +202,138 @@ enum Line {
     Caption(String, Option<Icon>),
     Pick(usize),
 }
+/// A row that left the menu, kept as it was while it goes.
+enum Left {
+    Caption(String, Option<Icon>),
+    Pick(Pick),
+}
+/// The index a row that left is drawn with: it is no choice any more.
+const GONE: usize = usize::MAX;
+
+fn hashed(part: impl Hash) -> Key {
+    let mut hasher = DefaultHasher::new();
+    part.hash(&mut hasher);
+    hasher.finish()
+}
+/// The key of one listing of a model. A model starred or lately used is
+/// listed more than once, and each listing is a row of its own.
+fn listing(group: Group, provider: &str, model: &str) -> Key {
+    hashed((0u8, group, provider, model))
+}
+fn heading_row(section: &str) -> Key {
+    hashed((1u8, section))
+}
+impl Line {
+    /// What the row is, whatever line it is on: the menu's motion follows
+    /// each row by it from one frame to the next.
+    fn key(&self, picks: &[Pick]) -> Key {
+        match self {
+            Self::Caption(name, _) => hashed((2u8, name)),
+            Self::Pick(index) => match &picks[*index] {
+                Pick::Model {
+                    provider,
+                    model,
+                    group,
+                } => listing(*group, provider, model),
+                Pick::Section { key, .. } => heading_row(key),
+                Pick::Command(command) => hashed((3u8, command.0)),
+                // Suggestions change wholesale: one is known by its place.
+                Pick::Mention(_) => hashed((4u8, index)),
+                Pick::Device(device) => hashed((5u8, device)),
+                Pick::Settings(page) => hashed((6u8, page)),
+                Pick::CustomModel(_) => hashed(7u8),
+            },
+        }
+    }
+}
+/// Menu rows: picks, with a caption wherever the model section changes and
+/// no heading of its own already says so.
+fn line_up(picks: &[Pick]) -> Vec<Line> {
+    let mut lines = Vec::with_capacity(picks.len() + 8);
+    let mut last = String::new();
+    let stock = |name: &'static str| glyph(name, 12.).text_color(rgb(FAINT));
+    for (index, pick) in picks.iter().enumerate() {
+        match pick {
+            Pick::Section { title, .. } => last.clone_from(title),
+            Pick::Model {
+                provider,
+                model,
+                group,
+            } => {
+                let (name, icon) = match group {
+                    Group::Favorites => ("Favorites".to_owned(), stock("star")),
+                    Group::Recent => ("Recent".to_owned(), stock("clock")),
+                    Group::Section => (section(provider, model), provider_glyph(provider, 12.)),
+                };
+                if name != last {
+                    lines.push(Line::Caption(name.clone(), Some(icon)));
+                    last = name;
+                }
+            }
+            _ if !last.is_empty() => {
+                lines.push(Line::Caption("More".into(), None));
+                last.clear();
+            }
+            _ => {}
+        }
+        lines.push(Line::Pick(index));
+    }
+    lines
+}
+fn caption(name: &str, icon: Option<Icon>) -> AnyElement {
+    row()
+        .h(px(ROW))
+        .px(px(9.))
+        .pt(px(14.))
+        .gap(px(7.))
+        .children(icon)
+        .child(eyebrow(name))
+        .into_any_element()
+}
+/// Puts a row at its place in the list: faded, cut down to the gap it shows
+/// in, or on the card of a row in flight. `id` goes with the row from line
+/// to line, so what is under the pointer stays the same row.
+fn seat<T>(id: impl Into<ElementId>, placed: &Placed<T>, body: AnyElement) -> AnyElement {
+    let row = div().absolute().left_0().w_full().h(px(ROW));
+    let Some((top, bottom)) = placed.clip else {
+        let card = (placed.lift > 0.).then(|| {
+            div()
+                .absolute()
+                .size_full()
+                .rounded(px(14.))
+                .bg(rgb(0x1f222b))
+                .border_1()
+                .border_color(rgba(LINE_STRONG))
+                .shadow(glow(0x000000, 0x99))
+                .opacity(placed.lift)
+        });
+        return row
+            .id(id)
+            .top(px(placed.y))
+            .opacity(placed.alpha)
+            .children(card)
+            .child(body)
+            .into_any_element();
+    };
+    div()
+        .id(id)
+        .absolute()
+        .left_0()
+        .w_full()
+        .top(px(top))
+        .h(px(bottom - top))
+        .overflow_hidden()
+        .opacity(placed.alpha)
+        .child(row.top(px(placed.y - top)).child(body))
+        .into_any_element()
+}
 
 // Harness order in the model menu. Torque's own agent groups its models by API.
 const AGENTS: [&str; 4] = ["claude", "codex", "agy", "omp"];
 
 /// The caption a model is listed under: one per harness, and for Torque's
 /// built-in agent one per API provider (`anthropic/…`, `openrouter/…`).
-fn section(provider: &str, model: &str) -> String {
+pub(super) fn section(provider: &str, model: &str) -> String {
     match (provider, model.split_once('/')) {
         ("omp", Some((api, _))) => format!("Torque · {api}"),
         ("omp", None) => "Torque".into(),
@@ -213,7 +343,7 @@ fn section(provider: &str, model: &str) -> String {
     }
 }
 /// What a model is called inside its section when the harness gave it no name.
-fn model_title(provider: &str, model: &str) -> String {
+pub(super) fn model_title(provider: &str, model: &str) -> String {
     if model == "default" {
         return format!("{} default", provider_label(provider));
     }
@@ -340,11 +470,28 @@ fn home(picks: &[Pick], provider: &str, model: &str) -> usize {
 /// A row of the model menu by what it is, not where it is. The rows change
 /// under an open menu, when a harness reports its models or a star adds a
 /// favorite, and the cursor has to stay on its row.
+#[derive(Clone)]
 enum Held {
     Model(Group, String, String),
     Section(String),
 }
 impl Held {
+    /// The row's key in the menu's flow.
+    fn key(&self) -> Key {
+        match self {
+            Self::Model(group, provider, model) => listing(*group, provider, model),
+            Self::Section(key) => heading_row(key),
+        }
+    }
+    /// Every listing a model can have, this one or not: under Favorites,
+    /// under Recent and under its provider.
+    fn kin(&self) -> Option<[Key; 3]> {
+        let Self::Model(_, provider, model) = self else {
+            return None;
+        };
+        let groups = [Group::Favorites, Group::Recent, Group::Section];
+        Some(groups.map(|group| listing(group, provider, model)))
+    }
     fn of(pick: &Pick) -> Option<Self> {
         match pick {
             Pick::Model {
@@ -379,17 +526,30 @@ struct Shown {
     held: Option<Held>,
     /// Nobody has moved the cursor since the menu opened.
     resting: bool,
-    scroll: UniformListScrollHandle,
+    scroll: ScrollHandle,
+    /// The rows on their way, and the rows of the last frame: one that
+    /// leaves is drawn from there until it is gone.
+    flow: Flow<Rc<Left>>,
+    lines: Vec<Line>,
+    items: Vec<Pick>,
+    /// Nothing has been drawn yet: the menu opens with its rows in place.
+    fresh: bool,
+    /// The row whose star was just pressed. The next frame keeps it under
+    /// the pointer and flies its model to or from Favorites.
+    starred: Option<Held>,
 }
 
-// Effort levels, lowest first, and what each is called.
-const EFFORTS: [(&str, &str); 6] = [
+// Effort levels, lowest first, then Codex's other ways of working, and what
+// each is called.
+const EFFORTS: [(&str, &str); 8] = [
     ("minimal", "Minimal"),
     ("low", "Low"),
     ("medium", "Medium"),
     ("high", "High"),
     ("xhigh", "Extra High"),
     ("max", "Max"),
+    ("ultra", "Ultra"),
+    ("persistent", "Persistent"),
 ];
 /// A level's name; one this build has not heard of keeps its id.
 pub(super) fn effort_label(id: &str) -> &str {
@@ -421,6 +581,14 @@ fn effort_step<'a>(levels: &'a [String], current: &str, by: isize, wrap: bool) -
         at.clamp(0, count - 1)
     };
     levels.get(at as usize).map(String::as_str)
+}
+/// What the bolt says when the pointer rests on it: the tier in its harness's words.
+fn fast_hint(tier: &Tier) -> String {
+    if tier.detail.is_empty() {
+        "Fast".into()
+    } else {
+        format!("Fast · {}", tier.detail)
+    }
 }
 
 // The effort slider: a pill-shaped track and a round thumb a little taller.
@@ -456,6 +624,9 @@ fn blend(a: u32, b: u32, t: f32) -> u32 {
     part(16) | part(8) | part(0)
 }
 
+// What the empty message box says. The usage readout keeps clear of it too.
+pub(super) const PLACEHOLDER: &str = "Ask anything · / for commands · @ for context";
+
 // Slots of `Composer::spots`.
 const SPOT_MODEL: usize = 0;
 const SPOT_EFFORT: usize = 1;
@@ -476,7 +647,7 @@ impl Composer {
                 .font(".SystemUIFont", px(15.5), px(24.))
                 .mono_font(MONO)
                 .name("Message")
-                .placeholder("Ask anything · / for commands · @ for context")
+                .placeholder(PLACEHOLDER)
         });
         // Both hooks run while the editor is mid-event: anything that edits
         // it back is deferred to the end of that event.
@@ -911,9 +1082,7 @@ impl Torque {
                 self.composer.model.clone_from(model);
             }
             Pick::Section { key, .. } => return self.fold_section(key.clone(), cx),
-            Pick::CustomModel => {
-                self.composer.model = self.fields.get("model", cx).trim().to_owned()
-            }
+            Pick::CustomModel(id) => self.composer.model.clone_from(id),
         }
         self.popup = Popup::None;
         self.composer.field.update(cx, |s, cx| s.focus(w, cx));
@@ -996,6 +1165,28 @@ impl Torque {
             self.set_effort(&provider, &model, &level, cx);
         }
     }
+    /// The faster service tier of the composer's model, and whether its turns
+    /// run on it. `None` when the model has no such tier.
+    fn fast(&self) -> Option<(&Tier, bool)> {
+        let (provider, model) = (&self.composer.provider, &self.composer.model);
+        let tier = self.model_row(provider, model)?.fast.as_ref()?;
+        let key = model_key(provider, model);
+        Some((tier, self.prefs().fast.contains(&key)))
+    }
+    /// Turns the faster tier on or off for the composer's model, on this device.
+    fn toggle_fast(&mut self, cx: &mut Context<Self>) {
+        let key = model_key(&self.composer.provider, &self.composer.model);
+        self.update_prefs(
+            |prefs| match prefs.fast.iter().position(|other| *other == key) {
+                Some(at) => {
+                    prefs.fast.remove(at);
+                }
+                None => prefs.fast.push(key),
+            },
+            cx,
+        );
+        cx.notify()
+    }
     /// ← and → while the effort slider is open.
     fn effort_key(&mut self, by: isize, cx: &mut Context<Self>) {
         if self.popup == Popup::Effort && self.step_effort(by, false, cx) {
@@ -1017,6 +1208,9 @@ impl Torque {
     }
 
     pub(super) fn picker_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if key == "escape" && self.usage_dismiss(cx) {
+            return true;
+        }
         // The effort slider has no rows: Enter and Escape put it away.
         let slider = self.popup == Popup::Effort && matches!(key, "enter" | "escape");
         // In the model menu ← and → act on the row under the cursor.
@@ -1171,6 +1365,9 @@ impl Torque {
         {
             command["effort"] = json!(level)
         }
+        if let Some((tier, true)) = self.fast() {
+            command["fast"] = json!(tier.id)
+        }
         self.issue(command, cx);
         if self.prefs().recent_models.first() != Some(&key) {
             self.update_prefs(|prefs| remember_recent(&mut prefs.recent_models, key), cx)
@@ -1310,7 +1507,7 @@ impl Torque {
                 .iter()
                 .any(|pick| matches!(pick, Pick::Model { model, .. } if model == typed))
         {
-            picks.push(Pick::CustomModel)
+            picks.push(Pick::CustomModel(typed.to_owned()))
         }
         picks.push(Pick::Settings(2));
         picks
@@ -1346,41 +1543,6 @@ impl Torque {
             _ => vec![],
         }
     }
-    /// Menu rows: picks, with a caption wherever the model section changes
-    /// and no heading of its own already says so.
-    fn lines(&self, picks: &[Pick]) -> Vec<Line> {
-        let mut lines = Vec::with_capacity(picks.len() + 8);
-        let mut last = String::new();
-        let stock = |name: &'static str| glyph(name, 12.).text_color(rgb(FAINT));
-        for (index, pick) in picks.iter().enumerate() {
-            match pick {
-                Pick::Section { title, .. } => last.clone_from(title),
-                Pick::Model {
-                    provider,
-                    model,
-                    group,
-                } => {
-                    let (name, icon) = match group {
-                        Group::Favorites => ("Favorites".to_owned(), stock("star")),
-                        Group::Recent => ("Recent".to_owned(), stock("clock")),
-                        Group::Section => (section(provider, model), provider_glyph(provider, 12.)),
-                    };
-                    if name != last {
-                        lines.push(Line::Caption(name.clone(), Some(icon)));
-                        last = name;
-                    }
-                }
-                _ if !last.is_empty() => {
-                    lines.push(Line::Caption("More".into(), None));
-                    last.clear();
-                }
-                _ => {}
-            }
-            lines.push(Line::Pick(index));
-        }
-        lines
-    }
-
     /// A provider's heading in the model menu: a row that folds its models.
     fn section_heading(
         &self,
@@ -1390,6 +1552,7 @@ impl Torque {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let live = index != GONE;
         let selected = index == self.composer.choice;
         let turn = reveal(
             SharedString::from(format!("section-turn-{key}")),
@@ -1413,7 +1576,6 @@ impl Torque {
                     .rounded(px(11.))
                     .aria_expanded(open)
                     .aria_selected(selected)
-                    .when(selected, picked)
                     .child(
                         glyph("chevron-right", 12.)
                             .text_color(rgb(if selected { ACCENT } else { FAINT }))
@@ -1431,25 +1593,32 @@ impl Torque {
                     .when(selected, |el| {
                         el.child(kbd(if open { "←" } else { "→" }))
                     })
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.composer.choice = index;
-                        this.fold_section(fold.clone(), cx);
-                        // The press took focus; typing still belongs to the search box.
-                        this.fields.focus("model", w, cx)
-                    })),
+                    .when(!live, Control::still)
+                    .when(live, |el| {
+                        el.on_click(cx.listener(move |this, _, w, cx| {
+                            this.composer.choice = index;
+                            this.fold_section(fold.clone(), cx);
+                            // The press took focus; typing still belongs to the search box.
+                            this.fields.focus("model", w, cx)
+                        }))
+                    }),
             )
             .into_any_element()
     }
 
+    /// One row of a menu. `index` is `GONE` for a row that left and is only
+    /// drawn on its way out: it takes no part in anything.
     fn picker_item(
         &self,
         menu: Popup,
         pick: &Pick,
         index: usize,
         width: f32,
+        shown: &Entity<Shown>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let live = index != GONE;
         let selected = index == self.composer.choice;
         let mut checked = false;
         let mut enabled = true;
@@ -1561,9 +1730,9 @@ impl Torque {
             } => {
                 return self.section_heading(index, (key, title, provider), (*count, *open), w, cx);
             }
-            Pick::CustomModel => (
+            Pick::CustomModel(id) => (
                 "custom-model".into(),
-                format!("Use “{}”", self.fields.get("model", cx).trim()),
+                format!("Use “{id}”"),
                 stock("corner-down-left"),
                 format!("Custom ID · {}", provider_label(&self.composer.provider)),
             ),
@@ -1577,7 +1746,6 @@ impl Torque {
             .gap(px(11.))
             .rounded(px(14.))
             .aria_selected(selected)
-            .when(selected, picked)
             .child(
                 row()
                     .size(px(28.))
@@ -1645,33 +1813,53 @@ impl Torque {
                 },
                 |item, key| {
                     let starred = self.prefs().favorites.contains(&key);
+                    // How far the star is lit. Every listing of the model
+                    // shares it, so each one shows the change.
+                    let lit = SharedString::from(format!("star-lit-{key}"));
+                    let lit = reveal(lit, starred, 220, w, cx);
                     let group = SharedString::from(format!("star-{index}"));
+                    let (held, shown) = (Held::of(pick), shown.clone());
+                    let name = if starred {
+                        "Remove from favorites"
+                    } else {
+                        "Add to favorites"
+                    };
+                    // A lit star keeps its own colour under the pointer,
+                    // where a plain one brightens like any other button.
+                    let star = glyph(if starred { "star-fill" } else { "star" }, 16.);
+                    let star = if lit > 0. {
+                        star.text_color(rgb(blend(MUTED, ACCENT, lit)))
+                    } else {
+                        star
+                    };
                     // A press on the star must not also choose the model.
                     item.group(group.clone()).child(
                         div()
                             .flex_shrink_0()
-                            .when(!starred, |el| {
-                                el.opacity(0.).group_hover(group, |s| s.opacity(1.))
-                            })
+                            // Unstarred, it shows only under the pointer.
+                            .opacity(lit)
+                            .group_hover(group, |s| s.opacity(1.))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
-                                icon_button(
-                                    format!("star-{index}"),
-                                    if starred {
-                                        "Remove from favorites"
-                                    } else {
-                                        "Add to favorites"
-                                    },
-                                    "star",
-                                )
-                                .size(px(26.))
-                                .when(starred, |el| el.text_color(rgb(ACCENT)))
-                                .on_click(cx.listener(
-                                    move |this, _, w, cx| {
-                                        this.toggle_favorite(key.clone(), cx);
-                                        this.fields.focus("model", w, cx)
-                                    },
-                                )),
+                                control(format!("star-{index}"), name)
+                                    .size(px(26.))
+                                    .rounded_full()
+                                    .justify_center()
+                                    .text_color(rgb(MUTED))
+                                    .tooltip(move |w, cx| Tooltip::new(name).build(w, cx))
+                                    .icon(star)
+                                    // It swells as it fills or empties.
+                                    .swell(1. + 1.6 * lit * (1. - lit))
+                                    .when(!live, Control::still)
+                                    .when(live, |el| {
+                                        el.on_click(cx.listener(move |this, _, w, cx| {
+                                            shown.update(cx, |shown, _| {
+                                                shown.starred = held.clone()
+                                            });
+                                            this.toggle_favorite(key.clone(), cx);
+                                            this.fields.focus("model", w, cx)
+                                        }))
+                                    }),
                             ),
                     )
                 },
@@ -1686,7 +1874,8 @@ impl Torque {
                 }))
             })
             .when(!enabled, |item| item.opacity(0.5).cursor_default())
-            .when(enabled, |item| {
+            .when(!live, Control::still)
+            .when(enabled && live, |item| {
                 item.on_click(cx.listener(move |this, _, w, cx| {
                     if let Some(pick) = this.picks(this.shown_popup, cx).get(index) {
                         this.choose(pick, w, cx);
@@ -1742,33 +1931,50 @@ impl Torque {
         if count == 0 && !mention {
             return None;
         }
-        let rows = self.lines(&items);
+        let rows = line_up(&items);
+        let keys = rows.iter().map(|line| line.key(&items)).collect::<Vec<_>>();
+        let total = rows.len();
+        // The list gets what the menu's own rows leave: its title, and in
+        // the model menu the search box and the key hints.
+        let room = height - 46. - if menu == Popup::Model { 44. + 28. } else { 0. };
+        let fit = room.min(total as f32 * ROW);
+        // Only the model menu moves; the others change their rows at once.
+        let motion = menu == Popup::Model && !cx.reduce_motion();
+        let now = cx.background_executor().now();
         let state = w.use_state(cx, |_, _| Shown {
             menu,
             query: String::new(),
             choice: None,
             held: None,
             resting: true,
-            scroll: UniformListScrollHandle::new(),
+            scroll: ScrollHandle::new(),
+            flow: Flow::new(),
+            lines: Vec::new(),
+            items: Vec::new(),
+            fresh: true,
+            starred: None,
         });
         let (choice, provider, model) = (
             &mut self.composer.choice,
             &self.composer.provider,
             &self.composer.model,
         );
-        let scroll = state.update(cx, |shown, _| {
-            if menu != shown.menu || shown.query != query {
-                if menu == Popup::Model && shown.menu == menu {
+        let (frame, tall, top, scroll) = state.update(cx, |shown, _| {
+            let switched = menu != shown.menu;
+            if switched || shown.query != query {
+                if menu == Popup::Model && !switched {
                     *choice = 0;
                 }
                 // A menu just switched to has its cursor where opening put it.
-                shown.resting = menu != shown.menu;
+                shown.resting = switched;
                 shown.query = query;
                 shown.menu = menu;
                 shown.choice = None;
                 shown.held = None;
             }
             *choice = (*choice).min(count.saturating_sub(1));
+            // The rows changed and the cursor went with the row it was on.
+            let mut followed = false;
             if menu == Popup::Model {
                 if shown.choice.is_some_and(|last| last != *choice) {
                     shown.resting = false;
@@ -1787,35 +1993,100 @@ impl Torque {
                         let follow = if shown.resting {
                             Some(home(&items, provider, model))
                         } else {
-                            shown
-                                .held
-                                .as_ref()
-                                .and_then(|held| items.iter().position(|pick| held.is(pick)))
+                            let held = shown.held.as_ref();
+                            let at =
+                                held.and_then(|held| items.iter().position(|pick| held.is(pick)));
+                            followed = at.is_some();
+                            at
                         };
                         *choice = follow.unwrap_or(*choice);
                     }
                     shown.held = items.get(*choice).and_then(Held::of);
                 }
             }
-            if count > 0 && shown.choice != Some(*choice) {
-                let line = rows
-                    .iter()
-                    .position(|line| matches!(line, Line::Pick(i) if *i == *choice))
-                    .unwrap_or(0);
+            let starred = shown.starred.take();
+            // The flow holds the rows this menu drew last.
+            let known = !shown.fresh && !switched;
+            let animate = motion && known;
+            shown.fresh = false;
+            let tall = shown.flow.stretch(fit, now, animate);
+            let top = (-shown.scroll.offset().y.as_f32()).max(0.);
+            let mut to = top;
+            // One row keeps its place on screen through a change: the one
+            // whose star was pressed, so the pointer stays on it, else the
+            // cursor's when it only followed its row.
+            let pinned = starred
+                .as_ref()
+                .or(shown.held.as_ref().filter(|_| followed));
+            let line_of = |key: Key| keys.iter().position(|other| *other == key);
+            if known
+                && let Some(key) = pinned.map(Held::key)
+                && let Some(was) = shown.flow.line(key)
+                && let Some(line) = line_of(key)
+            {
+                // The listing a starred model gains is where it flies to.
+                let landing = (starred.as_ref().and_then(Held::kin))
+                    .and_then(|kin| kin.into_iter().find(|key| shown.flow.line(*key).is_none()))
+                    .and_then(line_of);
+                to = flow::anchored(top, was, line, landing);
+            }
+            let line = rows
+                .iter()
+                .position(|line| matches!(line, Line::Pick(i) if *i == *choice))
+                .filter(|_| count > 0);
+            let moved = shown.choice != Some(*choice) && !followed && starred.is_none();
+            if moved && let Some(line) = line {
                 // Keep a section's caption in view with its first model,
                 // unless the cursor came down onto it: scrolling to the
                 // caption would then stop one row short of the model.
                 let down = shown.choice.is_some_and(|last| last < *choice);
-                let line = if !down && line > 0 && matches!(rows[line - 1], Line::Caption(..)) {
-                    line - 1
-                } else {
-                    line
-                };
-                shown.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
+                let headed = !down && line > 0 && matches!(rows[line - 1], Line::Caption(..));
+                to = flow::reveal(to, fit, line - headed as usize, line);
+            }
+            let to = to.clamp(0., (total as f32 * ROW - fit).max(0.));
+            // While the menu shrinks, what it still shows counts as in view.
+            let view = View {
+                top: to,
+                tall: tall.max(fit),
+            };
+            if animate {
+                let kin = starred.as_ref().and_then(Held::kin);
+                let kin = kin.as_ref().map_or(&[][..], |kin| &kin[..]);
+                let Shown {
+                    flow, lines, items, ..
+                } = shown;
+                flow.retarget(&keys, to - top, view, kin, now, |line| {
+                    Rc::new(
+                        match std::mem::replace(&mut lines[line], Line::Pick(GONE)) {
+                            Line::Caption(name, icon) => Left::Caption(name, icon),
+                            Line::Pick(index) => {
+                                Left::Pick(std::mem::replace(&mut items[index], Pick::Settings(0)))
+                            }
+                        },
+                    )
+                });
+            } else {
+                shown.flow.snap(&keys);
+            }
+            if to != top {
+                shown.scroll.set_offset(point(px(0.), px(-to)));
+            }
+            // A heading is lit lower and less tall than a model's row.
+            let lit = match items.get(*choice) {
+                Some(Pick::Section { .. }) => 30.,
+                _ => ROW,
+            };
+            let cursor = line.map(|line| keys[line]);
+            shown.flow.point(cursor, lit, view.reach(), now, animate);
+            if count > 0 {
                 shown.choice = Some(*choice);
             }
-            shown.scroll.clone()
+            let view = View { top: to, tall };
+            (shown.flow.frame(view, now), tall, to, shown.scroll.clone())
         });
+        if frame.moving {
+            w.request_animation_frame();
+        }
         let title = match menu {
             Popup::Device => "Run on".to_owned(),
             Popup::Model => format!("Models on {}", self.executor().name),
@@ -1862,7 +2133,7 @@ impl Torque {
             let take = match items.get(self.composer.choice) {
                 Some(Pick::Section { open: true, .. }) => "fold",
                 Some(Pick::Section { .. }) => "open",
-                Some(Pick::Model { .. } | Pick::CustomModel) => "use",
+                Some(Pick::Model { .. } | Pick::CustomModel(_)) => "use",
                 _ => "open",
             };
             [("↑↓", "move")]
@@ -1890,7 +2161,6 @@ impl Torque {
                 }
             }))
             .child(header);
-        let mut room = height - 46.;
         if menu == Popup::Model {
             // The search box binds these keys itself; the menu takes them
             // first and hands back the ones it has no use for.
@@ -1932,9 +2202,9 @@ impl Torque {
                         ),
                     ),
             );
-            room -= 44. + 28.;
         }
         if count == 0 {
+            state.update(cx, |shown, _| (shown.lines, shown.items) = (rows, items));
             return Some(
                 body.child(
                     dim(if self.busy("boards") {
@@ -1947,38 +2217,72 @@ impl Torque {
                 .into_any_element(),
             );
         }
-        let total = rows.len();
-        let tall = room.min(total as f32 * 40.);
-        // Folding a section or narrowing a search resizes the menu smoothly.
-        let tall = if menu == Popup::Model {
-            glide("picker-height", tall, 180, w, cx)
-        } else {
-            tall
-        };
-        let list = uniform_list(
-            "picker-scroll",
-            total,
-            cx.processor(move |this, range: std::ops::Range<usize>, w, cx| {
-                range
-                    .map(|line| match &rows[line] {
-                        Line::Caption(name, icon) => row()
-                            .h(px(40.))
-                            .px(px(9.))
-                            .pt(px(14.))
-                            .gap(px(7.))
-                            .children(icon.clone())
-                            .child(eyebrow(name))
-                            .into_any_element(),
-                        Line::Pick(index) => {
-                            this.picker_item(menu, &items[*index], *index, width, w, cx)
+        let mut seats = Vec::with_capacity(frame.rows.len() + 1);
+        if let Some((y, lit)) = frame.cursor {
+            // The chosen row's wash is drawn apart from the row, so that it
+            // can glide from one row to the next.
+            let wash = div()
+                .absolute()
+                .left_0()
+                .w_full()
+                .top(px(y + (ROW - lit) * 0.9))
+                .h(px(lit))
+                .rounded(px(11. + (lit - 30.) * 0.3))
+                .border_1();
+            seats.push(picked(wash).into_any_element())
+        }
+        for placed in &frame.rows {
+            let mut item = |pick: &Pick, index: usize| {
+                self.picker_item(menu, pick, index, width, &state, w, cx)
+            };
+            seats.push(match &placed.who {
+                Who::Line(line) => {
+                    let body = match &rows[*line] {
+                        Line::Caption(name, icon) => caption(name, icon.clone()),
+                        Line::Pick(index) => item(&items[*index], *index),
+                    };
+                    seat(("row", keys[*line]), placed, body)
+                }
+                Who::Gone(key, left) => {
+                    let body = match &**left {
+                        Left::Caption(name, icon) => caption(name, icon.clone()),
+                        // A favorite flying home is drawn as the listing it
+                        // lands on, so the two are one where they meet.
+                        Left::Pick(Pick::Model {
+                            provider, model, ..
+                        }) if placed.lift > 0. => {
+                            let (provider, model) = (provider.clone(), model.clone());
+                            let group = Group::Section;
+                            let home = Pick::Model {
+                                provider,
+                                model,
+                                group,
+                            };
+                            item(&home, GONE)
                         }
-                    })
-                    .collect()
-            }),
-        )
-        .w_full()
-        .h(px(tall))
-        .track_scroll(&scroll);
+                        Left::Pick(pick) => item(pick, GONE),
+                    };
+                    seat(("gone", *key), placed, body)
+                }
+            })
+        }
+        // Tall enough for the offset in force while the menu shrinks: the
+        // scroll box would pull a shorter one down at once.
+        let list = div()
+            .id("picker-scroll")
+            .w_full()
+            .h(px(tall))
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_shrink_0()
+                    .h(px((total as f32 * ROW).max(top + tall)))
+                    .children(seats),
+            );
+        state.update(cx, |shown, _| (shown.lines, shown.items) = (rows, items));
         Some(
             body.child(list)
                 .when_some(hints, |body, hints| {
@@ -2001,6 +2305,9 @@ impl Torque {
     fn effort_popover(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         const WIDTH: f32 = 250.;
         const PAD: f32 = 10.;
+        // Two lines of a level's description, so the card keeps its height
+        // while the thumb moves.
+        const HINT: f32 = 32.;
         if self.popup == Popup::Effort && self.effort().is_none() {
             // The model was swapped for one without levels.
             self.popup = Popup::None;
@@ -2018,6 +2325,10 @@ impl Torque {
             .position(|other| other == level)
             .unwrap_or(0);
         let label = effort_label(level).to_owned();
+        let hint =
+            (!model.hints.is_empty()).then(|| model.hints.get(level).cloned().unwrap_or_default());
+        let fast = self.fast().map(|(tier, on)| (fast_hint(tier), on));
+        let changes = self.composer.effort_changes;
         let name = self.model_name(&self.composer.provider, &self.composer.model);
         // The thumb glides from stop to stop; the fill and the dots follow it.
         let thumb = glide("effort-thumb", at as f32, 160, w, cx);
@@ -2140,14 +2451,21 @@ impl Torque {
         let head = row()
             .w_full()
             .gap(px(4.))
-            .child(
-                icon_button("effort-fastest", "Fastest", "zap")
-                    .size(px(30.))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.slide_effort(Some(0), cx);
-                        refocus(this, w, cx)
-                    })),
-            )
+            // Only a model with a faster tier has the bolt: lit while its
+            // turns run on it. The lowest level is one press on the track.
+            .map(|head| match fast {
+                Some((hint, on)) => head.child(
+                    icon_button("effort-fast", hint, "zap")
+                        .size(px(30.))
+                        .when(on, |bolt| picked(bolt).text_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.toggle_fast(cx);
+                            refocus(this, w, cx)
+                        })),
+                ),
+                // The level's name stays in the middle of the card.
+                None => head.child(div().size(px(30.)).flex_shrink_0()),
+            })
             .child(
                 control("effort-model", "Choose model")
                     .flex_1()
@@ -2205,6 +2523,27 @@ impl Torque {
                     }
                 }))
                 .child(head)
+                .when_some(hint, |card, hint| {
+                    // Each level's line fades in as the thumb lands on it.
+                    let fresh = appear(
+                        SharedString::from(format!("effort-hint-{changes}")),
+                        260,
+                        w,
+                        cx,
+                    );
+                    card.child(
+                        div()
+                            .id("effort-hint")
+                            .px(px(4.))
+                            .h(px(HINT))
+                            .overflow_hidden()
+                            .text_size(px(11.5))
+                            .line_height(px(HINT / 2.))
+                            .text_color(rgb(MUTED))
+                            .opacity(0.35 + 0.65 * fresh)
+                            .child(hint),
+                    )
+                })
                 .child(slider)
                 .into_any_element(),
         )
@@ -2233,6 +2572,7 @@ impl Torque {
             .effort()
             .map(|(_, level)| effort_label(level).to_owned());
         let levelled = effort.is_some();
+        let fast = matches!(self.fast(), Some((_, true)));
         if !levelled {
             // No chip this frame: forget where the last one was.
             let mut spots = self.composer.spots.get();
@@ -2350,6 +2690,10 @@ impl Torque {
                                     .child(label),
                             )
                         })
+                        // Turns run on the faster tier: said without opening the slider.
+                        .when(fast, |e| {
+                            e.child(glyph("zap", 12.).text_color(rgb(ACCENT)).ml(px(-2.)))
+                        })
                         .child(self.spot(SPOT_EFFORT))
                         .on_click(cx.listener(|this, _, w, cx| this.popup(Popup::Effort, w, cx))),
                 )
@@ -2455,6 +2799,7 @@ impl Torque {
                     .child(self.spot(SPOT_FRAME))
                     .child(
                         pane()
+                            .relative()
                             .w_full()
                             .rounded(px(28.))
                             .border_color(if focus > 0.01 {
@@ -2481,9 +2826,11 @@ impl Torque {
                                     }))
                                     .child(self.composer.field.clone()),
                             )
+                            .children(self.usage_readout(width, w, cx))
                             .child(tools),
                     )
                     .children(self.picker(width, w, cx))
+                    .children(self.usage_card(w, cx))
                     .children(self.effort_popover(w, cx)),
             )
     }
@@ -2494,8 +2841,8 @@ mod tests {
     // Named one by one: a glob would bring in the toolkit's own `test`
     // attribute in place of the standard one.
     use super::{
-        Group, Held, ModelRow, Pick, RECENT_KEPT, arrange, blend, effort_in_force, effort_label,
-        effort_step, home, nearest_stop, remember_recent, stop_x,
+        Group, Held, Key, ModelRow, Pick, RECENT_KEPT, Tier, arrange, blend, effort_in_force,
+        effort_label, effort_step, fast_hint, home, line_up, nearest_stop, remember_recent, stop_x,
     };
 
     const FOUND: [(&str, &str); 6] = [
@@ -2645,6 +2992,37 @@ mod tests {
         assert!(!held.is(&starred[0]));
         assert!(held.is(&starred[3]));
     }
+    /// What the menu's motion knows each row by, captions included.
+    fn row_keys(picks: &[Pick]) -> Vec<Key> {
+        line_up(picks).iter().map(|line| line.key(picks)).collect()
+    }
+
+    #[test]
+    fn a_row_is_known_by_what_it_is_not_where_it_is() {
+        let plain = arrange(&FOUND, &[], &[], &[], false);
+        let starred = arrange(&FOUND, &keys(&["claude:haiku"]), &[], &[], false);
+        let (before, after) = (row_keys(&plain), row_keys(&starred));
+        // The Favorites caption and the new listing come in on top. Every
+        // row there was is still there under its own key, two lines down.
+        assert_eq!(after[2..], before[..]);
+        let mut unique = after.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), before.len() + 2);
+        // The new listing is one of the model's, as is the one whose star
+        // was pressed: the first flies in from the second.
+        let pressed = Held::Model(Group::Section, "claude".into(), "haiku".into());
+        let kin = pressed.kin().unwrap();
+        assert!(kin.contains(&after[1]) && kin.contains(&pressed.key()));
+        assert!(before.contains(&pressed.key()) && !before.contains(&after[1]));
+
+        // A folded section keeps its heading's key, and loses its rows'.
+        let folded = row_keys(&arrange(&FOUND, &[], &[], &keys(&["claude"]), false));
+        assert_eq!(folded[0], before[0]);
+        assert_eq!(folded[1..], before[4..]);
+        assert_eq!(Held::Section("claude".into()).key(), before[0]);
+    }
+
     #[test]
     fn a_model_id_may_hold_a_colon() {
         let found = [("omp", "openrouter/deepseek-flash:free")];
@@ -2696,9 +3074,23 @@ mod tests {
         assert_eq!(effort_in_force(&model(&[], "high"), None), None);
     }
     #[test]
+    fn the_bolt_names_the_tier_in_its_harness_words() {
+        let tier = |detail: &str| Tier {
+            id: "priority".into(),
+            detail: detail.into(),
+        };
+        assert_eq!(
+            fast_hint(&tier("2x speed, increased usage")),
+            "Fast · 2x speed, increased usage"
+        );
+        assert_eq!(fast_hint(&tier("")), "Fast");
+    }
+    #[test]
     fn effort_names() {
         assert_eq!(effort_label("xhigh"), "Extra High");
         assert_eq!(effort_label("minimal"), "Minimal");
+        assert_eq!(effort_label("persistent"), "Persistent");
+        assert_eq!(effort_label("ultra"), "Ultra");
         assert_eq!(effort_label("turbo"), "turbo");
     }
     #[test]

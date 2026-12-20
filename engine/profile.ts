@@ -8,6 +8,7 @@ import { id, type Hardware, type Identity } from './protocol.ts'
 import type { Provider } from './types.ts'
 import { providers } from './providers/index.ts'
 import { configureHarnesses, type HarnessSettings } from './providers/process.ts'
+import type { Notifications } from './notify.ts'
 
 const windows = process.platform === 'win32'
 const home = homedir()
@@ -48,6 +49,12 @@ export type Settings = {
   harness?: HarnessSettings
   // 'auto' (the default) lets a reviewer model pass ordinary tool approvals.
   approvals?: 'auto' | 'ask'
+  // The small model that names conversations and makes suggestions; absent
+  // while Torque picks the cheapest one on offer.
+  assist?: { provider: Provider; model: string }
+  // Which alerts this device gives; absent ones keep their defaults, and
+  // nothing sounds until `enabled`.
+  notifications?: Partial<Notifications>
   // Every signed-in account, the active one included. `identity`, `credential`,
   // `hub`, `deviceKey` and `accepting` above are the active account's.
   accounts?: Account[]

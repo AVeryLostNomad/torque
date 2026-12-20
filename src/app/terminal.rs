@@ -2,8 +2,16 @@
 //! Script: portable commands are translated for the device they run on, and
 //! anything else is handed to that device's own shell.
 use super::*;
-use gpui::component::tooltip::Tooltip;
+use gpui::component::{
+    input::{MoveEnd, MoveRight},
+    tooltip::Tooltip,
+};
 use syntax::Code;
+
+mod assist;
+mod shell;
+
+pub(super) use assist::{Assist, PLACEHOLDER};
 
 /// Output kept on screen per command; the rest stays one copy away.
 const TAIL: usize = 12_000;
@@ -27,6 +35,9 @@ fn chevron(tone: u32) -> Div {
 impl Torque {
     pub(super) fn toggle_dock(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.dock = !self.dock;
+        if self.popup == Popup::Runnables {
+            self.popup = Popup::None;
+        }
         if self.dock {
             self.fields
                 .script
@@ -44,6 +55,10 @@ impl Torque {
         if source.trim().is_empty() || self.readonly() {
             return;
         }
+        // Plain English is drafted into a command, never run.
+        if self.console.assist.drafting() {
+            return self.draft_command(source, cx);
+        }
         if self.console.history.last() != Some(&source) {
             self.console.history.push(source.clone());
         }
@@ -52,6 +67,10 @@ impl Torque {
         self.fields
             .script
             .update(cx, |field, cx| field.set_text("", w, cx));
+        // As in any terminal, `clear` is for the screen, not for a shell.
+        if matches!(source.trim(), "clear" | "cls") {
+            return self.clear_terminal(cx);
+        }
         // Enter always shows what it started, wherever the view was.
         self.console.scroll.scroll_to_bottom();
         self.run_script(source, self.console.device.clone(), String::new(), cx);
@@ -169,6 +188,7 @@ impl Torque {
                         };
                         if target.is_empty() {
                             this.console.device = device;
+                            this.prompt_retargeted(cx);
                         } else {
                             this.blocks.entry(target.clone()).or_default().device = device;
                         }
@@ -271,12 +291,9 @@ impl Torque {
                     "corner-down-left",
                 )
                 .size(px(22.))
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.fields.script.update(cx, |field, cx| {
-                        field.set_text(again.clone(), w, cx);
-                        field.focus(w, cx)
-                    })
-                })),
+                .on_click(
+                    cx.listener(move |this, _, w, cx| this.fill_prompt(again.clone(), w, cx)),
+                ),
             )
             .when(job.exit.is_none(), |el| {
                 el.child(
@@ -351,10 +368,7 @@ impl Torque {
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.console.script_id = key.clone();
                                 this.fields.set("action", title.clone(), w, cx);
-                                this.fields.script.update(cx, |field, cx| {
-                                    field.set_text(source.clone(), w, cx);
-                                    field.focus(w, cx)
-                                });
+                                this.fill_prompt(source.clone(), w, cx);
                                 cx.notify()
                             })),
                     )
@@ -475,6 +489,9 @@ impl Torque {
                 )
             })
             .child(space())
+            .when(!self.readonly(), |el| {
+                el.child(self.run_button(width, height, w, cx))
+            })
             .child(
                 icon_button("saved-scripts", "Saved scripts", "bookmark")
                     .size(px(28.))
@@ -518,10 +535,7 @@ impl Torque {
                 el.child(
                     icon_button("clear-terminal", "Clear finished commands", "eraser")
                         .size(px(28.))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.console.jobs.retain(|j| j.exit.is_none());
-                            cx.notify()
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_terminal(cx))),
                 )
             })
             .child(
@@ -578,25 +592,70 @@ impl Torque {
             .find(|j| j.exit.is_none())
             .map(|j| j.id.clone());
         let typed = !self.fields.script.read(cx).text().trim().is_empty();
+        let drafting = self.console.assist.drafting();
+        let lead = if let Some(lead) = self.prompt_lead() {
+            lead
+        } else if running.is_some() {
+            row()
+                .w(px(8.))
+                .h(px(20.))
+                .flex_shrink_0()
+                .child(pulse("prompt-live", row().child(dot(ACCENT))))
+                .into_any_element()
+        } else {
+            chevron(ACCENT).into_any_element()
+        };
+        // Keys that mean something only in the prompt.
+        let field = div()
+            .flex_1()
+            .min_w_0()
+            .key_context("Prompt")
+            .on_action(cx.listener(|this, _: &crate::ClearTerminal, _, cx| this.clear_terminal(cx)))
+            .on_action(cx.listener(|this, _: &crate::DraftCommand, w, cx| this.toggle_draft(w, cx)))
+            // → and End move the caret unless they take a suggestion.
+            .capture_action(cx.listener(|this, _: &MoveRight, w, cx| {
+                if this.accept_at_end(w, cx) {
+                    cx.stop_propagation()
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveEnd, w, cx| {
+                if this.accept_at_end(w, cx) {
+                    cx.stop_propagation()
+                }
+            }))
+            .child(self.fields.script.clone());
+        // An empty prompt says how to have a command written for it.
+        let inviting = !typed && !drafting && !self.readonly() && width > 520.;
+        let runnable = typed && !self.readonly() && !self.console.assist.asking();
+        let (run, mark) = if drafting {
+            ("Draft · Enter", "sparkles")
+        } else {
+            ("Run · Enter", "corner-down-left")
+        };
         let prompt = row()
             .w_full()
             .flex_shrink_0()
             .items_start()
             .gap(px(9.))
-            .child(if running.is_some() {
-                row()
-                    .w(px(8.))
-                    .h(px(20.))
-                    .flex_shrink_0()
-                    .child(pulse("prompt-live", row().child(dot(ACCENT))))
-                    .into_any_element()
-            } else {
-                chevron(ACCENT).into_any_element()
-            })
-            .child(div().flex_1().min_w_0().child(self.fields.script.clone()))
-            .when(typed && !self.readonly(), |el| {
+            .child(lead)
+            .child(field)
+            .when(inviting, |el| {
                 el.child(
-                    icon_button("run-action", "Run · Enter", "corner-down-left")
+                    row()
+                        .h(px(20.))
+                        .gap(px(5.))
+                        .flex_shrink_0()
+                        .child(kbd(assist::draft_keys()))
+                        .child(
+                            dim("draft a command")
+                                .text_size(px(11.))
+                                .text_color(rgb(FAINT)),
+                        ),
+                )
+            })
+            .when(runnable, |el| {
+                el.child(
+                    icon_button("run-action", run, mark)
                         .size(px(20.))
                         .text_color(rgb(ACCENT))
                         .on_click(cx.listener(|this, _, w, cx| this.run_prompt(w, cx))),
@@ -613,7 +672,7 @@ impl Torque {
                         })),
                 )
             });
-        log = log.child(prompt);
+        log = log.child(prompt).children(self.prompt_note(w, cx));
         // Nearly opaque: the dock may be laid over the conversation.
         let mut card = col()
             .bg(linear_gradient(
@@ -655,7 +714,7 @@ impl Torque {
                 col().child(self.saved_scripts(cx)).child(rule()),
             ));
         }
-        card = card.child(log);
+        card = card.child(log).children(self.prompt_popover(w, cx));
         if menu > 0.001 {
             card = card.child(
                 glass()

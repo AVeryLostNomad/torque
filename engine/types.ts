@@ -5,8 +5,21 @@ export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type HarnessId = Exclude<Provider, 'omp'>
 // What a model picker shows. `id` is the selector sent back to run a turn.
 // `efforts` are the reasoning levels the model accepts on its harness, lowest
-// first, and `effort` the one used when none is sent ('' when unknown).
-export type ModelRow = { id: string; name: string; detail: string; efforts: string[]; effort: string }
+// first, then the harness's other ways of working (Codex: `ultra`,
+// `persistent`) in its own order, and `effort` the level used when none is
+// sent ('' when unknown).
+export type ModelRow = {
+  id: string
+  name: string
+  detail: string
+  efforts: string[]
+  effort: string
+  // The harness's own line about a level or way of working, by its id.
+  hints?: Record<string, string>
+  // The faster service tier a turn can opt into: what the harness calls it
+  // and what it says that costs.
+  fast?: { id: string; detail: string }
+}
 export type Harness = {
   id: HarnessId
   installed: boolean
@@ -86,8 +99,12 @@ export type Activity = {
 export type HarnessRequest = {
   provider: Provider
   model: string
-  // A reasoning level the model lists, or '' for the harness default.
-  effort?: Effort | ''
+  // A level or way of working the model lists, or '' for the harness default.
+  effort?: string
+  // The service tier the turn opted into, as the harness names it.
+  fast?: string
+  // Subscription limits the harness reports while the turn runs.
+  limits?: (snapshot: unknown) => void
   cwd: string
   prompt: string
   images: Picture[]

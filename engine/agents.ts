@@ -1,7 +1,8 @@
-import type { Activity, Device, Effort, HarnessRequest, Inspection, Interaction, Picture, Provider } from './types.ts'
+import type { Activity, Device, HarnessRequest, Inspection, Interaction, Picture, Provider } from './types.ts'
 import { z } from 'zod'
-import { ancestry, effort, id, identifier, provider, text, type Message, type Thread } from './protocol.ts'
+import { ancestry, effort, id, identifier, level, provider, text, type Message, type Thread } from './protocol.ts'
 import type { Room } from './room.ts'
+import { Rejected } from './hub/client.ts'
 import type { Broadcast, Mesh } from './mesh.ts'
 import type { Worktrees } from './worktrees.ts'
 import type { Outputs } from './output.ts'
@@ -9,19 +10,23 @@ import { discover } from './preview/index.ts'
 import { hasCommit, snapshot, tip, type Snapshot } from './git/index.ts'
 import { guide } from './actions/index.ts'
 import { models, run } from './providers/index.ts'
+import { peerRow } from './providers/process.ts'
 import { builtins, engineArgs, toolHost, type ToolCall } from './tools.ts'
 import type { Chat } from './agent/contracts.ts'
 import { Steering } from './agent/loop/steering.ts'
 import { Guard } from './guard.ts'
 import { controls } from './agent/loop/controls.ts'
+import type { Usage } from './usage.ts'
 
 export type Turn = {
   prompt: string
   images: Picture[]
   provider: Provider
   model: string
-  // A reasoning level the model lists; absent or '' is the harness default.
-  effort?: Effort | ''
+  // A level or way of working the model lists; absent or '' is the harness default.
+  effort?: string
+  // The model's faster service tier, as its harness names it, when the turn opts in.
+  fast?: string
   device: string
   context?: string
   depth?: number
@@ -34,7 +39,8 @@ type Dispatch = {
   depth: number
   context?: string
   isolate?: boolean
-  effort?: Effort | ''
+  effort?: string
+  fast?: string
   // What could not be carried over, said in the transcript unless the
   // executing device turns out to have the commit `unless` names.
   note?: string
@@ -134,6 +140,8 @@ export class Agents {
   private approvals = new Map<string, (value: boolean | string) => void>()
   private scripts = new Map<string, AbortController>()
   private tasks = new Set<Promise<void>>()
+  // Told what a harness says about its limits, and when its turns end.
+  usage?: Usage
   constructor(
     private mesh: Mesh,
     private trees: Worktrees,
@@ -169,7 +177,7 @@ export class Agents {
     const me = this.mesh.actor.deviceId
     if (kind === 'models') {
       const selected = provider.parse(body)
-      return models(selected, this.mesh.profile.settings.apiKeys)
+      return (await models(selected, this.mesh.profile.settings.apiKeys)).map(peerRow)
     }
     if (kind === 'approve' || kind === 'ask') {
       const { title, detail, options, thread, flagged, reason, intent } = body as Approval & { thread?: unknown }
@@ -274,18 +282,28 @@ export class Agents {
       throw Error('Device handoff requires a shared GitHub project.')
     const depth = turn.depth || 0
     const previous = room.messages.get(thread.head)
-    const { message } = await room.write({
-      op: 'begin',
-      project: room.project.id,
-      thread: thread.id,
-      expected: thread.head,
-      prompt: turn.prompt,
-      images: turn.images,
-      provider: turn.provider,
-      model: turn.model || 'default',
-      device: turn.device,
-      effort: turn.effort || '',
-      senderName: this.mesh.profile.hardware.name,
+    const begin = (recorded: string) =>
+      room.write({
+        op: 'begin',
+        project: room.project.id,
+        thread: thread.id,
+        expected: thread.head,
+        prompt: turn.prompt,
+        images: turn.images,
+        provider: turn.provider,
+        model: turn.model || 'default',
+        device: turn.device,
+        effort: recorded,
+        fast: turn.fast ? true : undefined,
+        senderName: this.mesh.profile.hardware.name,
+      })
+    const wanted = effort.parse(turn.effort || '')
+    // A hub from before ways of working refuses such a word as an invalid
+    // request. The turn still runs with it; that hub records the harness default.
+    const { message } = await begin(wanted).catch((err) => {
+      const refused = err instanceof Rejected && err.status === 400
+      if (!refused || !wanted || level.safeParse(wanted).success) throw err
+      return begin('')
     })
     if (!message) throw Error('The turn could not be created.')
     // The working tree with this conversation's newest state: the device that
@@ -299,7 +317,8 @@ export class Agents {
         depth,
         context: turn.context,
         isolate: turn.isolate,
-        effort: turn.effort || '',
+        effort: wanted,
+        fast: turn.fast,
       }
       if (depth || turn.isolate || holder !== turn.device) {
         if (holder === me) {
@@ -529,8 +548,8 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
       const images = request.parts.flatMap((p) => (p.image ? [p.image] : []))
       const previous = history(room, request, direct)
       // A level from another device is data like the rest of its request.
-      const level: Effort | '' = effort.safeParse(job.effort).data || ''
-      const input = { model: msg.model, effort: level, cwd, prompt, images, system, signal, emit, approve }
+      const asked = effort.safeParse(job.effort).data || ''
+      const input = { model: msg.model, effort: asked, cwd, prompt, images, system, signal, emit, approve }
       if (!host) {
         const scope = `memory:${room.local}`
         await run({
@@ -562,6 +581,8 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
           ...input,
           provider: msg.provider,
           prompt: context + prompt,
+          fast: identifier.safeParse(job.fast).data,
+          limits: (snapshot) => this.usage?.note(msg.provider, snapshot),
           system: `${system}\nWithout MCP access, call ${cli} tool <tool_name> '<JSON arguments>'. Tool names: torque_devices {}, torque_delegate {device,prompt}, torque_action {source,background?}, torque_preview {kind?,value?}, torque_inspect {action:{kind,x?,y?}}, torque_history_image {message,index}.`,
           mcp: host.mcp,
           env: host.mcp.env,
@@ -592,6 +613,7 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
     } finally {
       children.abort()
       clearTimeout(timer)
+      this.usage?.refresh(msg.provider)
       await host?.close()
       // What this device's checkout holds now decides what the next device
       // to run a turn here has to fetch.
@@ -674,6 +696,7 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
           model: args.model || (provider === parent.provider ? parent.model : 'default'),
           // The level chosen for a turn goes with its model to a subagent.
           effort: !args.model && provider === parent.provider ? job.effort : '',
+          fast: !args.model && provider === parent.provider ? job.fast : undefined,
           device: device.id,
           depth,
         })

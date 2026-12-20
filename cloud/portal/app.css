@@ -199,7 +199,8 @@ header { display: flex; align-items: center; justify-content: space-between; gap
 main { display: flex; flex: 1; flex-direction: column; }
 .brand { display: inline-flex; align-items: center; gap: 9px; color: var(--fg); font-size: 1.07rem; font-weight: 650; letter-spacing: -0.01em; }
 a.brand:hover { color: var(--fg); text-decoration: none; }
-.mark { width: 22px; height: 22px; fill: var(--accent); stroke: none; filter: drop-shadow(0 3px 10px rgb(255 230 0 / 0.4)); }
+/* The light tile of the app icon: the mark's grey would sink into the dark page. */
+.mark { width: 22px; height: 22px; border-radius: 23%; background: linear-gradient(#fff, #e9ecf0); stroke: none; }
 #boot, #loading { display: flex; align-items: center; justify-content: center; gap: 10px; }
 #boot { margin: auto; }
 #loading { padding: 28px 0; }
@@ -210,7 +211,7 @@ body:not(.signed-in) #session-error { margin: auto auto 0; }
 
 /* Sign-in and pairing: one focused card */
 .compact { width: min(100%, 420px); margin: auto; padding: clamp(24px, 6vw, 32px); border-radius: 28px; }
-.compact > .mark { display: block; width: 44px; height: 44px; margin-bottom: 18px; filter: drop-shadow(0 8px 22px rgb(255 230 0 / 0.42)); }
+.compact > .mark { display: block; width: 44px; height: 44px; margin-bottom: 18px; }
 .compact > .tile { width: 44px; height: 44px; margin-bottom: 18px; }
 .compact > .tile svg { width: 21px; height: 21px; }
 #auth-error { margin-top: 18px; }

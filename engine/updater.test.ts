@@ -3,8 +3,10 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { limits, type Release } from './changelog.ts'
 import {
   assetFor,
+  between,
   macHelper,
   newer,
   parseSums,
@@ -167,13 +169,17 @@ function releases(tag: string, files: Record<string, string>, sums?: string) {
     },
   })
   cleanup.push(() => server.stop(true))
-  return { base: server.url.href, served }
+  return { base: server.url.href, served, retag: (next: string) => void (tag = next) }
 }
 function updater(base: string, current: string, asset = 'Torque-Windows-x64-Setup.exe') {
   const directory = mkdtempSync(join(tmpdir(), 'torque-updater-'))
   cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
   const events: UpdateEvent[] = []
   const staged: string[] = []
+  // What the window is told an update changes, in the order it is told.
+  const notes: Release[][] = []
+  // Everything the window hears, to see what came first.
+  const heard: string[] = []
   // The seam between verifying a download and installing it: a Setup program
   // needs no unpacking or signature check, a fake one even less.
   const fake: Target = {
@@ -187,9 +193,101 @@ function updater(base: string, current: string, asset = 'Torque-Windows-x64-Setu
       throw Error('The test never installs.')
     },
   }
-  const instance = new Updater({ directory, base, current, target: fake, send: (event) => events.push(event) })
-  return { instance, events, staged, directory }
+  const instance = new Updater({
+    directory,
+    base,
+    current,
+    target: fake,
+    send: (event) => {
+      events.push(event)
+      heard.push(event.state)
+    },
+    notes: (releases) => {
+      notes.push(releases)
+      heard.push('notes')
+    },
+  })
+  return { instance, events, staged, directory, notes, heard }
 }
+const sum = (body: string) => createHash('sha256').update(body).digest('hex')
+const entry = (version: string, ...items: string[]): Release => ({
+  version,
+  date: '2026-02-01',
+  sections: [{ title: 'New', items }],
+})
+
+test('an update says what it changes since the installed version, before it downloads', async () => {
+  const asset = 'Torque-Windows-x64-Setup.exe'
+  // As published: every version, in the order the changelog lists them.
+  const published = [
+    entry('0.4.0', 'not out yet'),
+    entry('0.2.10', 'a fix'),
+    entry('0.3.0', '**Shiny**'),
+    entry('0.2.9', 'installed'),
+    entry('0.1.0', 'long ago'),
+  ]
+  const { base, served } = releases('v0.3.0', {
+    [asset]: 'setup',
+    'changelog.json': JSON.stringify({ releases: published, generator: 'later' }),
+  })
+  const { instance, events, notes, heard } = updater(base, '0.2.9')
+  await instance.check()
+  expect(notes).toEqual([[entry('0.3.0', '**Shiny**'), entry('0.2.10', 'a fix')]])
+  expect(heard.slice(0, 2)).toEqual(['notes', 'downloading'])
+  expect(events.at(-1)?.state).toBe('ready')
+  expect(served).toContain('GET /download/changelog.json')
+  // Asking again neither fetches nor says it twice.
+  const fetched = served.length
+  await instance.check(true)
+  expect(notes).toHaveLength(1)
+  expect(served.filter((line) => line.endsWith('changelog.json')).length).toBe(
+    served.slice(0, fetched).filter((line) => line.endsWith('changelog.json')).length
+  )
+  expect(between(published, '0.3.0', '0.3.0')).toEqual([])
+})
+
+test('an update without notes, or with notes that fail a check, installs all the same', async () => {
+  const asset = 'Torque-Windows-x64-Setup.exe'
+  const good = JSON.stringify({ releases: [entry('0.3.0', 'Shiny')] })
+  const listed = (body: string) => `${sum('setup')}  ${asset}\n${sum(body)}  changelog.json\n`
+  const cases: Array<[string, Record<string, string>, string?]> = [
+    // Published before releases carried notes: nothing is asked for.
+    ['absent', { [asset]: 'setup' }],
+    ['unlisted', { [asset]: 'setup', 'changelog.json': good }, `${sum('setup')}  ${asset}\n`],
+    ['missing', { [asset]: 'setup' }, listed(good)],
+    ['tampered', { [asset]: 'setup', 'changelog.json': good.replace('Shiny', 'Run this') }, listed(good)],
+    ['not JSON', { [asset]: 'setup', 'changelog.json': '<html>' }],
+    ['another shape', { [asset]: 'setup', 'changelog.json': JSON.stringify([entry('0.3.0', 'Shiny')]) }],
+    ['oversized', { [asset]: 'setup', 'changelog.json': good + ' '.repeat(limits.bytes) }],
+  ]
+  for (const [name, files, sums] of cases) {
+    const { base, served } = releases('v0.3.0', files, sums)
+    const { instance, events, notes, staged } = updater(base, '0.2.9')
+    await instance.check()
+    expect([name, notes]).toEqual([name, []])
+    expect([name, events.at(-1)]).toEqual([name, { version: '0.3.0', state: 'ready', progress: 1, message: '' }])
+    expect(staged).toHaveLength(1)
+    if (name === 'absent' || name === 'unlisted')
+      expect(served.some((line) => line.endsWith('changelog.json'))).toBe(false)
+  }
+})
+
+test('notes are withdrawn when the update they describe is', async () => {
+  const asset = 'Torque-Windows-x64-Setup.exe'
+  const files = { [asset]: 'setup', 'changelog.json': JSON.stringify({ releases: [entry('0.3.0', 'Shiny')] }) }
+  const { base, retag } = releases('v0.3.0', files)
+  const { instance, events, notes } = updater(base, '0.2.9')
+  await instance.check()
+  expect(notes).toHaveLength(1)
+  // The release was pulled: downloads point at the installed version again.
+  retag('v0.2.9')
+  await instance.check()
+  expect(events.at(-1)?.state).toBe('current')
+  expect(notes).toEqual([[entry('0.3.0', 'Shiny')], []])
+  // Nothing more to withdraw.
+  await instance.check(true)
+  expect(notes).toHaveLength(2)
+})
 
 test('a newer release is downloaded once, verified against its checksums and kept ready', async () => {
   const asset = 'Torque-Windows-x64-Setup.exe'

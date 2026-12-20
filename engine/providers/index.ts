@@ -6,9 +6,9 @@ import type { DirectRequest } from '../agent/contracts.ts'
 import { listModels, modelEfforts } from '../agent/models.ts'
 import { runAgent } from '../agent/run.ts'
 import { acp } from './acp.ts'
-import { claude } from './claude.ts'
-import { codex } from './codex.ts'
-import { command, communicate, harnessEnv, redact, setup } from './process.ts'
+import { claude, claudeUsage } from './claude.ts'
+import { codex, codexLimits } from './codex.ts'
+import { command, communicate, harnessEnv, redact, setup, type Frame } from './process.ts'
 import { sawAccount } from './harness.ts'
 
 export async function providers(): Promise<Provider[]> {
@@ -16,7 +16,9 @@ export async function providers(): Promise<Provider[]> {
   return ['omp', ...(['codex', 'claude', 'agy'] as const).filter((p) => command(p))]
 }
 
-async function invoke(provider: HarnessId, cmd: string[], req?: HarnessRequest) {
+// Without a request this lists the harness's models, or with `limits` asks it
+// for the subscription's limits instead.
+async function invoke(provider: HarnessId, cmd: string[], req?: HarnessRequest, limits?: (answer: Frame) => void) {
   const temp = !req ? await mkdtemp(join(tmpdir(), 'torque-agent-')) : undefined
   const cwd = req?.cwd ?? temp!
   const model = req?.model && req.model !== 'default' ? [`--model=${req.model}`] : []
@@ -26,7 +28,7 @@ async function invoke(provider: HarnessId, cmd: string[], req?: HarnessRequest) 
   try {
     switch (provider) {
       case 'codex':
-        return await communicate([...cmd, 'app-server'], cwd, codex(req), req, env)
+        return await communicate([...cmd, 'app-server'], cwd, limits ? codexLimits(limits) : codex(req), req, env)
       case 'claude':
         return await communicate(
           [
@@ -50,7 +52,7 @@ async function invoke(provider: HarnessId, cmd: string[], req?: HarnessRequest) 
             ...effort,
           ],
           cwd,
-          claude(req, (name) => sawAccount('claude', name)),
+          limits ? claudeUsage(limits) : claude(req, (name) => sawAccount('claude', name)),
           req,
           env
         )
@@ -60,6 +62,16 @@ async function invoke(provider: HarnessId, cmd: string[], req?: HarnessRequest) 
   } finally {
     if (temp) await rm(temp, { recursive: true, force: true, maxRetries: 3 })
   }
+}
+
+/** What the signed-in CLI answers about its subscription's limits, in its own
+ * shape; nothing when it is not installed. Antigravity's protocol has no such
+ * reading. */
+export async function limits(provider: 'codex' | 'claude'): Promise<Frame | undefined> {
+  const cmd = command(provider)
+  let answer: Frame | undefined
+  if (cmd) await invoke(provider, cmd, undefined, (found) => (answer = found))
+  return answer
 }
 
 export async function models(provider: Provider, env: Record<string, string> = {}): Promise<ModelRow[]> {

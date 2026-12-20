@@ -75,7 +75,7 @@ impl Torque {
         }
         result
     }
-    fn groups(&self) -> Vec<&str> {
+    pub(super) fn groups(&self) -> Vec<&str> {
         let mut groups = self
             .projects
             .iter()
@@ -86,14 +86,19 @@ impl Torque {
         groups.dedup();
         groups
     }
-    fn group_color(&self, group: &str) -> Option<u32> {
+    pub(super) fn group_color(&self, group: &str) -> Option<u32> {
         self.prefs().colors.get(group).and_then(|name| swatch(name))
     }
     pub(super) fn set_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let group = self.fields.get("group", cx);
         self.assign_group(group.trim().to_owned(), window, cx);
     }
-    fn assign_group(&mut self, group: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn assign_group(
+        &mut self,
+        group: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.projects.iter().any(|p| p.id == self.menu) {
             self.issue(
                 json!({"op":"layout","id":self.menu,"group":group,"hidden":false}),
@@ -138,7 +143,7 @@ impl Torque {
                 self.fields.set("repo", "", w, cx);
                 self.fields.focus("repo", w, cx)
             }
-            Popup::Project => self.fields.set("group", "", w, cx),
+            Popup::Project => self.prepare_project_menu(w, cx),
             _ => {}
         }
         self.set_popup(popup, cx);
@@ -261,115 +266,27 @@ impl Torque {
                 )
             })
     }
-    /// Group, ring color and removal for one project, opened in place.
-    fn project_editor(&self, project: &Project, cx: &mut Context<Self>) -> Div {
-        let id = project.id.clone();
-        let local = project.local;
-        let mut groups = row().gap(px(4.)).flex_wrap();
-        for group in self.groups() {
-            let name = group.to_owned();
-            groups = groups.child(
-                control(format!("group-{id}-{group}"), name.clone())
-                    .h(px(26.))
-                    .px(px(9.))
-                    .rounded_full()
-                    .gap(px(6.))
-                    .bg(rgba(TINT))
-                    .when(project.group == group, |el| {
-                        picked(el).text_color(rgb(ACCENT))
-                    })
-                    .child(dot(self.group_color(group).unwrap_or(FAINT)))
-                    .child(name.clone())
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| this.assign_group(name.clone(), w, cx)),
-                    ),
-            );
-        }
-        if !project.group.is_empty() {
-            groups = groups.child(
-                control(format!("ungroup-{id}"), "Remove from group")
-                    .h(px(26.))
-                    .px(px(9.))
-                    .rounded_full()
-                    .text_color(rgb(MUTED))
-                    .child("No group")
-                    .on_click(
-                        cx.listener(|this, _, w, cx| this.assign_group(String::new(), w, cx)),
-                    ),
-            );
-        }
-        inset()
-            .mx(px(4.))
-            .mb(px(6.))
-            .child(eyebrow("Group"))
-            .child(groups)
-            .child(
-                row()
-                    .gap(px(6.))
-                    .child(div().flex_1().child(self.fields.input("group")))
-                    .child(
-                        icon_button(format!("save-group-{id}"), "Move to this group", "check")
-                            .on_click(cx.listener(|this, _, w, cx| this.set_group(w, cx))),
-                    ),
-            )
-            .child(
-                button(
-                    format!("remove-project-{id}"),
-                    "Remove from sidebar",
-                    "trash",
-                )
-                .text_color(rgb(RED))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_popup(Popup::None, cx);
-                    this.prompt(
-                        "Remove this project from the sidebar?",
-                        if local {
-                            "Its folder, branches and conversations stay on disk. Open the folder again to bring it back."
-                        } else {
-                            "Its conversations and checkouts are kept. Add it again from the + menu at any time."
-                        },
-                        "Remove",
-                        json!({"op":"removeProject","id":id}),
-                        cx,
-                    )
-                })),
-            )
-    }
     fn swatches(&self, group: &str, cx: &mut Context<Self>) -> Div {
         let current = self.prefs().colors.get(group).cloned().unwrap_or_default();
-        let mut choices = row().gap(px(7.)).px(px(10.)).pb(px(8.)).pt(px(2.));
-        for (name, color) in SWATCHES.into_iter().chain([("", FAINT)]) {
-            let group = group.to_owned();
-            let title = if name.is_empty() { "No color" } else { name };
-            choices = choices.child(
-                control(format!("swatch-{group}-{name}"), title)
-                    .size(px(20.))
-                    .rounded_full()
-                    .justify_center()
-                    .border_2()
-                    .border_color(rgb(color))
-                    .when(current == name, |el| el.bg(rgba((color << 8) | 0x66)))
-                    .when(name.is_empty(), |el| {
-                        el.child(glyph("x", 10.).text_color(rgb(FAINT)))
-                    })
-                    .tooltip(move |w, c| Tooltip::new(title).build(w, c))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let group = group.clone();
-                        this.update_prefs(
-                            |prefs| {
-                                if name.is_empty() {
-                                    prefs.colors.remove(&group);
-                                } else {
-                                    prefs.colors.insert(group, name.into());
-                                }
-                            },
-                            cx,
-                        );
-                        this.set_popup(Popup::None, cx)
-                    })),
+        let target = group.to_owned();
+        let pick = move |this: &mut Self, name: &'static str, cx: &mut Context<Self>| {
+            let group = target.clone();
+            this.update_prefs(
+                |prefs| {
+                    if name.is_empty() {
+                        prefs.colors.remove(&group);
+                    } else {
+                        prefs.colors.insert(group, name.into());
+                    }
+                },
+                cx,
             );
-        }
-        choices
+            this.set_popup(Popup::None, cx)
+        };
+        project_menu::palette(group, &current, "No color", cx, pick)
+            .px(px(10.))
+            .pb(px(8.))
+            .pt(px(2.))
     }
     fn chat_row(&self, project: &str, thread: &Thread, cx: &mut Context<Self>) -> Div {
         let selected = project == self.workspace.project && thread.id == self.workspace.thread;
@@ -483,15 +400,13 @@ impl Torque {
         let folded = query.is_empty() && self.prefs().folded.contains(&p.id);
         let chats = self.chats(&p.id);
         let live = self.running(&p.id);
-        let tone = ring.unwrap_or(if active { ACCENT } else { MUTED });
+        // Its own color comes before its group's ring.
+        let tone = p
+            .tone()
+            .or(ring)
+            .unwrap_or(if active { ACCENT } else { MUTED });
         let key = SharedString::from(format!("project-{id}"));
-        let icon = if p.repo.as_ref().is_some_and(|r| r.private) {
-            "lock-keyhole"
-        } else if p.local {
-            "folder"
-        } else {
-            "github"
-        };
+        let icon = p.mark();
         let mut indicators = row().gap(px(4.)).flex_shrink_0();
         for provider in &live {
             indicators = indicators.child(pulse(
@@ -503,6 +418,7 @@ impl Torque {
         let fold = id.clone();
         let fresh = id.clone();
         let manage = id.clone();
+        let context = id.clone();
         let title = p.title().to_owned();
         let trigger =
             control(format!("open-{id}"), p.name.clone())
@@ -535,8 +451,9 @@ impl Torque {
         let repo = p.repo.clone();
         let role = p.role.clone();
         let local = p.local;
+        let (chosen, own) = (p.chosen_icon(), p.tone().unwrap_or(CYAN));
         let editing = self.popup == Popup::Project && self.menu == p.id;
-        // The card would cover the editor it shares a row with.
+        // The card would cover the menu that hangs from the same row.
         let card = if editing {
             div().flex_1().min_w_0().child(trigger).into_any_element()
         } else {
@@ -572,12 +489,12 @@ impl Torque {
                         .child(
                             row()
                                 .gap(px(10.))
-                                .child(tile(34., CYAN).child(glyph(
-                                    if local && repo.is_none() {
+                                .child(tile(34., own).child(glyph(
+                                    chosen.unwrap_or(if local && repo.is_none() {
                                         "folder"
                                     } else {
                                         "github"
-                                    },
+                                    }),
                                     17.,
                                 )))
                                 .child(
@@ -602,6 +519,10 @@ impl Torque {
             .w_full()
             .rounded(px(12.))
             .flex_shrink_0()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, w, cx| this.open_project_menu(&context, w, cx)),
+            )
             .child(
                 icon_button(
                     format!("fold-{id}"),
@@ -635,6 +556,8 @@ impl Torque {
             .child(
                 hover_actions(key)
                     .right(px(2.))
+                    // The menu hangs from these: they stay while it is open.
+                    .when(editing, |el| el.opacity(1.))
                     .when(p.role != "viewer", |el| {
                         el.child(
                             icon_button(format!("new-{id}"), "New conversation", "square-pen")
@@ -645,28 +568,17 @@ impl Torque {
                         )
                     })
                     .child(
-                        icon_button(format!("manage-{id}"), "Group and options", "ellipsis")
+                        icon_button(format!("manage-{id}"), "Icon, color and group", "ellipsis")
                             .size(px(26.))
+                            .relative()
+                            .when(editing, |el| el.text_color(rgb(ACCENT)))
+                            .children(self.project_anchor(&p.id, false))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.toggle_menu(Popup::Project, manage.clone(), w, cx)
                             })),
                     ),
             );
-        let mut block = col().w_full().flex_shrink_0().child(head);
-        let editing = reveal(
-            SharedString::from(format!("edit-{id}")),
-            editing,
-            260,
-            w,
-            cx,
-        );
-        if editing > 0.001 {
-            block = block.child(unfold(
-                SharedString::from(format!("editor-{id}")),
-                editing,
-                self.project_editor(p, cx),
-            ));
-        }
+        let block = col().w_full().flex_shrink_0().child(head);
         let shown = reveal(
             SharedString::from(format!("chats-{id}")),
             !folded,
@@ -903,6 +815,8 @@ impl Torque {
             .flex_1()
             .gap(px(6.))
             .overflow_y_scroll()
+            // A project's menu hangs from its row and would be left behind.
+            .on_scroll(cx.listener(|this, _, _, cx| this.close_project_menu(cx)))
             .px(px(8.))
             .pb(px(14.));
         if projects.is_empty() {
@@ -1284,15 +1198,21 @@ impl Torque {
             .items_center()
             .gap(px(7.))
             .py(px(4.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .on_scroll(cx.listener(|this, _, _, cx| this.close_project_menu(cx)));
         for p in self.sidebar_projects(cx) {
             let id = p.id.clone();
+            let context = p.id.clone();
             let active = p.id == self.workspace.project;
+            let editing = self.popup == Popup::Project && self.menu == p.id;
             let live = self.running(&p.id);
             let ring = (!p.group.is_empty())
                 .then(|| self.group_color(&p.group))
                 .flatten();
-            let tone = ring.unwrap_or(if active { ACCENT } else { MUTED });
+            let tone = p
+                .tone()
+                .or(ring)
+                .unwrap_or(if active { ACCENT } else { MUTED });
             let initials = p
                 .title()
                 .split(|c: char| !c.is_alphanumeric())
@@ -1314,11 +1234,18 @@ impl Torque {
                     .relative()
                     .aria_selected(active)
                     .when(active, picked)
-                    .child(
-                        tile(34., tone)
+                    .child(match p.chosen_icon() {
+                        Some(icon) => tile(34., tone).child(glyph(icon, 17.)),
+                        None => tile(34., tone)
                             .font_weight(FontWeight::BOLD)
                             .text_size(px(12.))
                             .child(initials),
+                    })
+                    .children(self.project_anchor(&p.id, true))
+                    // There is no row to hold a `…` here: the menu is a right-click away.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, w, cx| this.open_project_menu(&context, w, cx)),
                     )
                     .when_some(live.first(), |el, provider| {
                         el.child(div().absolute().top(px(2.)).right(px(2.)).child(pulse(
@@ -1326,7 +1253,10 @@ impl Torque {
                             row().child(dot(provider_tone(provider))),
                         )))
                     })
-                    .tooltip(move |w, c| Tooltip::new(name.clone()).build(w, c))
+                    // Its name would sit on the menu that opens beside it.
+                    .when(!editing, |el| {
+                        el.tooltip(move |w, c| Tooltip::new(name.clone()).build(w, c))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.issue(json!({"op":"project","id":id}), cx)
                     })),
@@ -1523,13 +1453,20 @@ impl Torque {
             .overflow_y_scroll();
         for (index, (id, title, detail, current, live)) in rows.iter().enumerate() {
             let target = id.clone();
+            let project = projects
+                .then(|| self.projects.iter().find(|p| &p.id == id))
+                .flatten();
             let icon = if projects {
-                "folder"
+                project.and_then(Project::chosen_icon).unwrap_or("folder")
             } else if id.is_empty() {
                 "square-pen"
             } else {
                 "message-square"
             };
+            let tone =
+                project
+                    .and_then(Project::tone)
+                    .unwrap_or(if *current { ACCENT } else { FAINT });
             list = list.child(
                 option(format!("switch-{index}"), title.clone(), "", index == pick)
                     .h(px(36.))
@@ -1539,9 +1476,7 @@ impl Torque {
                             row().child(provider_glyph(provider, 14.)),
                         )
                         .into_any_element(),
-                        None => glyph(icon, 14.)
-                            .text_color(rgb(if *current { ACCENT } else { FAINT }))
-                            .into_any_element(),
+                        None => glyph(icon, 14.).text_color(rgb(tone)).into_any_element(),
                     })
                     .child(
                         dim(detail.clone())
@@ -1621,6 +1556,15 @@ impl Torque {
                 self.crumb("crumb-project", "Switch project", Popup::Projects, true, cx)
                     .flex_shrink_0()
                     .max_w(px(if compact { 150. } else { 250. }))
+                    // The tile its user gave it, as in the sidebar.
+                    .when(p.dressed(), |el| {
+                        el.child(
+                            tile(20., p.tone().unwrap_or(ACCENT))
+                                .rounded(px(7.))
+                                .mr(px(2.))
+                                .child(glyph(p.mark(), 11.)),
+                        )
+                    })
                     .child(heading(p.title().to_owned()).truncate())
                     .child(glyph("chevrons-up-down", 12.).text_color(rgb(FAINT))),
             );
@@ -1860,6 +1804,9 @@ impl Torque {
                     ),
             ));
         }
+        if self.confirm.is_none() && self.changelog.open {
+            return Some(("changelog".into(), self.changelog_dialog(cx)));
+        }
         let c = self.confirm.as_ref()?;
         Some((
             SharedString::from(format!("confirm-{}", c.title)),
@@ -2040,7 +1987,8 @@ impl Torque {
                 )
             })
             .child(glyph(icon, 16.).text_color(rgb(ACCENT)))
-            .child(label(text).text_color(rgb(FG)).truncate().flex_1())
+            .child(self.banner_text(label(text).text_color(rgb(FG)).truncate()))
+            .child(self.banner_notes(release, cx))
             .when(ready, |el| {
                 el.child(
                     primary("install-update", "Restart to update", "rotate-cw")
@@ -2072,11 +2020,16 @@ impl Torque {
         ev.position.x.as_f32() > self.edge
             && ev.position.y.as_f32() > TOP + GAP
             && self.popup == Popup::None
+            && !self.on_prompt_popover(ev.position)
             && self.zoom.is_none()
             && self.dialog(cx).is_none()
     }
     fn escape(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.zoom.take().is_some() || self.confirm.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.close_changelog() {
             cx.notify();
             return;
         }
@@ -2113,6 +2066,9 @@ impl Render for Torque {
         }
         if matches!(self.popup, Popup::Projects | Popup::Chats) {
             self.shown_switch = self.popup;
+        }
+        if self.popup == Popup::Project {
+            self.project_menu.shown.clone_from(&self.menu);
         }
         let viewport = w.viewport_size();
         let width = viewport.width.as_f32();
@@ -2381,6 +2337,7 @@ impl Render for Torque {
                     this.toggle_panel(Panel::Settings, w, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &crate::WhatsNew, _, cx| this.show_changelog("", cx)))
             .on_action(cx.listener(|this, _: &Terminal, w, cx| {
                 if this.project().is_some() {
                     this.toggle_dock(w, cx)
@@ -2436,6 +2393,8 @@ impl Render for Torque {
             .child(haze(0.04, 0.94, 0xb400ff, 0x42))
             .child(body)
             .children(slideover)
+            .children(self.project_menu(w, cx))
+            .children(self.changelog_card(side, w, cx))
             .children(self.overlay(w, cx))
             .children(self.caret_layer(w, cx))
     }

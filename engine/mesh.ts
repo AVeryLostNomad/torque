@@ -4,6 +4,7 @@ import { Connection } from './hub/client.ts'
 import { localUser, profileKey, type Profile } from './profile.ts'
 import { Store } from './storage.ts'
 import { Room } from './room.ts'
+import { checked, Looks, type Look, type Tile } from './look.ts'
 import {
   emptyDraft,
   id,
@@ -37,6 +38,7 @@ export class Mesh {
   active?: Room
   watching = false
   connected = false
+  private looks: Looks
   private rooms = new Map<string, Room>()
   private closed = false
   private ack: string[] = []
@@ -55,6 +57,7 @@ export class Mesh {
     const { hardware, settings } = profile
     this.actor = { user: settings.identity || localUser, deviceId: hardware.id }
     this.namespace = profileKey(`${this.actor.user.id}:${settings.hub}`)
+    this.looks = new Looks(profile.store, `look:${this.actor.user.id}`)
     this.local = new Ledger(new Store(join(profile.directory, `local-${this.actor.user.id}.sqlite`), profile.key))
     this.local.register(this.actor, hardware)
     this.shareFolders()
@@ -90,7 +93,7 @@ export class Mesh {
     }
   }
   private merge(shared: Project[], local: Project[]) {
-    const next = this.online ? [...local.filter((p) => p.local), ...shared] : local
+    const next = (this.online ? [...local.filter((p) => p.local), ...shared] : local).map((p) => this.looks.dress(p))
     this.catalog = next
     const ids = new Set(next.map((p) => p.id))
     for (const p of next) {
@@ -179,9 +182,10 @@ export class Mesh {
     this.watch(false)
     this.hooks.state()
   }
-  async layout(key: string, group: string, hidden: boolean) {
+  // Without `look` the tile the user chose stays as it is.
+  async layout(key: string, group: string, hidden: boolean, look: Look = {}) {
     const room = this.room(key)
-    const { catalog = [] } = await room.channel.call({ op: 'layout', project: key, group, hidden })
+    const { catalog = [] } = await room.channel.call({ op: 'layout', project: key, group, hidden, ...look })
     if (this.online && room.project.local)
       this.merge(
         this.catalog.filter((p) => !p.local),
@@ -189,6 +193,30 @@ export class Mesh {
       )
     else this.merge(catalog, this.online ? this.catalog.filter((p) => p.local) : catalog)
     this.hooks.state()
+  }
+  /** The signed-in user's own icon and color for a project. They show at once,
+   * travel with the user's layout, and stay on this device when the hub is too
+   * old to keep them. */
+  async look(key: string, change: Tile) {
+    const room = this.room(key)
+    const asked = checked(change)
+    const kept = this.looks.get(key)
+    const next = { icon: asked.icon ?? kept.icon, color: asked.color ?? kept.color }
+    const before = this.looks.send(key, next)
+    const show = () => {
+      room.project = this.looks.worn(room.project)
+      this.catalog = this.catalog.map((p) => (p.id === key ? room.project : p))
+      this.hooks.state()
+    }
+    show()
+    try {
+      await this.layout(key, room.project.group || '', room.project.hidden === true, asked)
+      this.looks.sent(key, next)
+    } catch (err) {
+      this.looks.failed(key, next, before)
+      show()
+      throw err
+    }
   }
   // Aborting `signal` only stops waiting: the other device is not told.
   async ask<T>(

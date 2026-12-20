@@ -129,6 +129,7 @@ pub fn hide(window: &mut Window, cx: &mut App) {
 pub fn reveal(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.set_activation_policy(ActivationPolicy::Regular);
+    crate::dock::show_icon();
     cx.activate(true);
     for handle in cx.windows() {
         let _ = handle.update(cx, |_, window, _| {

@@ -15,7 +15,8 @@ import { Outputs } from './output.ts'
 import type { Profile } from './profile.ts'
 import { id, text, type Hardware, type Identity } from './protocol.ts'
 import { Store } from './storage.ts'
-import type { Effort, GitView, HarnessRequest, ModelRow, Repo } from './types.ts'
+import type { PeerRow } from './providers/process.ts'
+import type { GitView, HarnessRequest, Repo } from './types.ts'
 import { Worktrees } from './worktrees.ts'
 import * as vault from './vault/index.ts'
 
@@ -48,11 +49,23 @@ const cleanup: Array<() => Promise<unknown> | void> = []
 afterEach(async () => {
   while (cleanup.length) await cleanup.pop()!()
 })
-function hub() {
+// A hub from before ways of working and fast tiers: it refuses a turn whose
+// effort is not one of the six levels, and drops the field it does not know.
+function earlier(fetch: (req: Request) => Response | Promise<Response>) {
+  return async (req: Request) => {
+    if (new URL(req.url).pathname !== '/v1/call') return fetch(req)
+    const { fast: _, ...call } = await req.json()
+    if (call.op === 'begin' && !['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(call.effort ?? ''))
+      return Response.json({ error: 'Invalid request. Check field lengths and file size.' }, { status: 400 })
+    return fetch(new Request(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(call) }))
+  }
+}
+function hub(old = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'torque-integration-')))
   const store = new Store(join(root, 'hub.sqlite'), randomBytes(32))
   const api = service(new Ledger(store), directory, new Set())
-  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: api.fetch, development: false })
+  const fetch = old ? earlier(api.fetch) : api.fetch
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch, development: false })
   cleanup.push(async () => {
     await server.stop(true)
     api.close()
@@ -542,13 +555,15 @@ test('remote model discovery and live steering use the target computer and never
   const t = await a.room.create()
   a.room.select(t.id)
   await until(() => a.mesh.devices.length === 2, 'target machine')
-  const models = await a.mesh.ask<ModelRow[]>(a.room, b.hardware.id, 'models', 'omp')
-  expect(models[0]).toEqual({ id: 'default', name: 'Default', detail: '', efforts: [], effort: '' })
+  const models = await a.mesh.ask<PeerRow[]>(a.room, b.hardware.id, 'models', 'omp')
+  // Between devices a row's ways of working travel beside its levels.
+  expect(models[0]).toEqual({ id: 'default', name: 'Default', detail: '', efforts: [], modes: [], effort: '' })
   expect(models).toContainEqual({
     id: 'openai/studio-model',
     name: 'openai/studio-model',
     detail: '',
     efforts: [],
+    modes: [],
     effort: '',
   })
   expect(JSON.stringify(models)).not.toContain(key)
@@ -1206,13 +1221,13 @@ test('a turn that never got a checkout does not make the next one warn again', a
 test('a turn records the level it was asked to think at and the device it was sent from', async () => {
   const { root, url } = hub()
   const { left, right } = clones(root)
-  const seen: Array<{ on: string; effort: unknown }> = []
+  const seen: Array<{ on: string; effort: unknown; fast?: string }> = []
   const a = await session(root, url, 'Laptop', async (req) => {
-    seen.push({ on: 'Laptop', effort: req.effort })
+    seen.push({ on: 'Laptop', effort: req.effort, fast: req.fast })
     req.emit({ kind: 'text', text: 'ok' })
   })
   const b = await session(root, url, 'Studio', async (req) => {
-    seen.push({ on: 'Studio', effort: req.effort })
+    seen.push({ on: 'Studio', effort: req.effort, fast: req.fast })
     req.emit({ kind: 'text', text: 'ok' })
   })
   a.room.setPath(left, '')
@@ -1220,13 +1235,14 @@ test('a turn records the level it was asked to think at and the device it was se
   const thread = await a.room.create()
   a.room.select(thread.id)
   await until(() => a.mesh.devices.length === 2, 'target machine')
-  const turn = async (device: Hardware, effort?: Effort) => {
+  const turn = async (device: Hardware, effort?: string, fast?: string) => {
     const mid = await a.agents.submit(a.room, a.room.thread!, {
       prompt: 'Think about it.',
       images: [],
       provider: 'codex',
       model: 'default',
       effort,
+      fast,
       device: device.id,
     })
     await until(() => a.room.messages.get(mid)?.state !== 'running', 'reply')
@@ -1243,23 +1259,69 @@ test('a turn records the level it was asked to think at and the device it was se
   expect(remote).toMatchObject({ effort: 'xhigh', device: b.hardware.id, deviceName: 'Studio', ...here })
   const [plain] = await turn(b.hardware)
   expect(plain.effort).toBe('')
+  expect(plain.fast).toBeUndefined()
+  // A harness's own way of working and its faster tier go with a turn handed
+  // to another device, and both messages say so.
+  const [kept, quick] = await turn(b.hardware, 'persistent', 'priority')
+  expect(kept).toMatchObject({ role: 'user', effort: 'persistent', fast: true })
+  expect(quick).toMatchObject({ role: 'assistant', effort: 'persistent', fast: true })
   expect(seen).toEqual([
-    { on: 'Laptop', effort: 'high' },
-    { on: 'Studio', effort: 'xhigh' },
-    { on: 'Studio', effort: '' },
+    { on: 'Laptop', effort: 'high', fast: undefined },
+    { on: 'Studio', effort: 'xhigh', fast: undefined },
+    { on: 'Studio', effort: '', fast: undefined },
+    { on: 'Studio', effort: 'persistent', fast: 'priority' },
   ])
-  // Only a level from the list is a level.
-  await expect(
-    a.agents.submit(a.room, a.room.thread!, {
-      prompt: 'Think harder.',
+  // Only a word is a level: anything else stops before a turn is recorded.
+  const turns = a.room.messages.size
+  await expect(turn(a.hardware, 'Think Harder!')).rejects.toThrow()
+  expect(a.room.messages.size).toBe(turns)
+  expect(seen).toHaveLength(4)
+  expect([...a.errors, ...b.errors]).toEqual([])
+}, 20_000)
+
+test('a hub from before ways of working still takes the turn, which runs as asked', async () => {
+  const { root, url } = hub(true)
+  const { left, right } = clones(root)
+  const seen: Array<{ on: string; effort: unknown; fast?: string }> = []
+  const a = await session(root, url, 'Laptop', async (req) => {
+    seen.push({ on: 'Laptop', effort: req.effort, fast: req.fast })
+    req.emit({ kind: 'text', text: 'ok' })
+  })
+  const b = await session(root, url, 'Studio', async (req) => {
+    seen.push({ on: 'Studio', effort: req.effort, fast: req.fast })
+    req.emit({ kind: 'text', text: 'ok' })
+  })
+  a.room.setPath(left, '')
+  b.room.setPath(right, '')
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  await until(() => a.mesh.devices.length === 2, 'target machine')
+  const turn = async (device: Hardware, effort: string, fast?: string) => {
+    const mid = await a.agents.submit(a.room, a.room.thread!, {
+      prompt: 'Keep at it.',
       images: [],
       provider: 'codex',
       model: 'default',
-      effort: 'ultra' as Effort,
-      device: a.hardware.id,
+      effort,
+      fast,
+      device: device.id,
     })
-  ).rejects.toThrow()
-  expect(seen).toHaveLength(3)
+    await until(() => a.room.messages.get(mid)?.state !== 'running', 'reply')
+    return a.room.messages.get(mid)!
+  }
+  // That hub cannot record the word, so the message reads as the harness
+  // default; the turn itself is started with it, here and on another device.
+  const local = await turn(a.hardware, 'persistent', 'priority')
+  expect(local).toMatchObject({ state: 'done', effort: '' })
+  expect(local.fast).toBeUndefined()
+  expect((await turn(b.hardware, 'ultra')).state).toBe('done')
+  // A level it knows is recorded as before.
+  expect(await turn(a.hardware, 'high')).toMatchObject({ state: 'done', effort: 'high' })
+  expect(seen).toEqual([
+    { on: 'Laptop', effort: 'persistent', fast: 'priority' },
+    { on: 'Studio', effort: 'ultra', fast: undefined },
+    { on: 'Laptop', effort: 'high', fast: undefined },
+  ])
   expect([...a.errors, ...b.errors]).toEqual([])
 }, 20_000)
 

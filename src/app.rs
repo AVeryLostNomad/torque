@@ -1,5 +1,6 @@
 mod boards;
 mod caret;
+mod changelog;
 mod chat;
 mod chrome;
 mod composer;
@@ -7,10 +8,14 @@ mod editor;
 mod fields;
 mod fuzzy;
 mod inspector;
+mod notifications;
 mod preview;
+mod project_menu;
+mod runnables;
 mod settings;
 mod syntax;
 mod terminal;
+mod usage;
 
 use crate::{
     NewConversation, OpenProject, Preferences, SearchProjects, Terminal, ToggleRail,
@@ -95,6 +100,8 @@ enum Popup {
     Chats,
     // Where an Executable Block or the terminal runs. `Torque::menu` names the block.
     Runner,
+    // What the open checkout can run, over the terminal's Run button.
+    Runnables,
     // The signed-in accounts, over the sidebar's account row.
     Accounts,
     // The composer's effort slider.
@@ -119,6 +126,8 @@ struct Prefs {
     slim: bool,
     /// Closing the window quits instead of leaving Torque in the tray.
     quit_on_close: bool,
+    /// The version whose changes this device was last told about.
+    seen_version: String,
     terminal_height: f32,
     /// Tool panels stay open beside the conversation instead of sliding over it.
     pinned: bool,
@@ -130,6 +139,8 @@ struct Prefs {
     folded_models: Vec<String>,
     /// The effort level chosen for a model, by `provider:model`. Absent: its default.
     efforts: HashMap<String, String>,
+    /// Models whose turns run on their faster service tier, as `provider:model`.
+    fast: Vec<String>,
 }
 /// A sent turn shown before the engine has stored it.
 struct Outgoing {
@@ -179,6 +190,10 @@ struct Account {
     harness: Option<String>,
     /// The model role being assigned.
     routing: Option<String>,
+    /// The list of models for names and suggestions is open.
+    assisting: bool,
+    /// This device's models, kept here while the composer lists another device's.
+    catalog: HashMap<String, Vec<ModelRow>>,
     /// The sign-in options are shown to add a second account.
     joining: bool,
 }
@@ -193,6 +208,8 @@ struct Console {
     device: String,
     /// The prompt's next change comes from recalling history, not from typing.
     recalled: bool,
+    /// Completions, the model's sentence and "Draft a command" for the prompt.
+    assist: terminal::Assist,
     saving: bool,
     resizing: bool,
     scroll: ScrollHandle,
@@ -260,11 +277,13 @@ pub struct Torque {
     pick: usize,
     // Outlives `release` so the banner can fold away.
     last_release: Option<Release>,
+    changelog: changelog::Changelog,
     // Read by the window's close handler, which outlives any borrow of this view.
     stay: Rc<Cell<bool>>,
     caret: Rc<caret::Caret>,
     more: HashSet<String>,
     menu: String,
+    project_menu: project_menu::ProjectMenu,
     panel: Panel,
     // The last panel and composer menu stay drawn while they animate out.
     shown_panel: Panel,
@@ -279,7 +298,9 @@ pub struct Torque {
     preview: PreviewView,
     account: Account,
     console: Console,
+    runnables: runnables::Runnables,
     composer: Composer,
+    usage: usage::Meter,
     chat_scroll: ScrollHandle,
     expanded: HashSet<String>,
     confirm: Option<Confirmation>,
@@ -342,6 +363,8 @@ impl Torque {
             }
         })
         .detach();
+        cx.observe_window_activation(window, |this, window, _| this.report_focus(window))
+            .detach();
         Self {
             bridge,
             fatal,
@@ -365,10 +388,12 @@ impl Torque {
             shown_switch: Popup::None,
             pick: 0,
             last_release: None,
+            changelog: Default::default(),
             stay,
             caret: Rc::default(),
             more: HashSet::new(),
             menu: String::new(),
+            project_menu: Default::default(),
             panel: Panel::Closed,
             shown_panel: Panel::Closed,
             shown_popup: Popup::None,
@@ -382,6 +407,8 @@ impl Torque {
             preview: PreviewView::default(),
             account: Account::default(),
             console: Console::default(),
+            runnables: Default::default(),
+            usage: usage::Meter::default(),
             chat_scroll: ScrollHandle::new(),
             expanded: HashSet::new(),
             confirm: None,
@@ -506,6 +533,8 @@ impl Torque {
             }
             Event::Notice { message } => self.notify(message, false, cx),
             Event::Boot => {
+                // A new engine does not know whether the window is in front.
+                self.report_focus(window);
                 if self.ready {
                     // Nothing asked of the old engine will be answered now.
                     self.pending.clear();
@@ -515,6 +544,7 @@ impl Torque {
                     for job in &mut self.console.jobs {
                         job.exit.get_or_insert(130);
                     }
+                    self.console.assist.engine_restarted();
                     // Said once the new engine has sent its state, which
                     // clears whatever notice is showing as it arrives.
                     cx.spawn(async move |this, cx| {
@@ -583,6 +613,7 @@ impl Torque {
                     self.stay
                         .set(crate::tray::available() && !prefs.quit_on_close);
                     self.prefs = Some(prefs);
+                    self.greet_version(state.ui.is_null(), &state.version, cx);
                 }
                 self.workspace = state;
                 self.ready = true;
@@ -711,6 +742,12 @@ impl Torque {
                 project: p,
                 targets,
             } if &p == project => self.preview.targets = targets,
+            Event::Runnables {
+                project: p,
+                cwd,
+                items,
+                suggesting,
+            } if &p == project => self.on_runnables(cwd, items, suggesting),
             Event::Frame {
                 image,
                 label,
@@ -739,6 +776,15 @@ impl Torque {
             } if self.composer.catalog_device == device => {
                 self.composer.catalog.insert(provider, models);
             }
+            Event::Models {
+                provider,
+                device,
+                models,
+            } if self.workspace.hardware.id == device => {
+                self.account.catalog.insert(provider, models);
+            }
+            Event::Usage { harnesses } => self.usage_changed(harnesses, cx),
+            Event::Changelog { releases, pending } => self.changelog.replace(releases, pending),
             Event::Update { release } => {
                 if release.state == "failed" && self.release.is_some() {
                     self.notify(
@@ -806,6 +852,24 @@ impl Torque {
                     job.exit = Some(code)
                 }
             }
+            Event::Completions {
+                kind,
+                cwd,
+                dir,
+                items,
+            } => self.completions(kind, cwd, dir, items, cx),
+            Event::Explained {
+                line,
+                device,
+                summary,
+                destructive,
+            } => self.explained(line, device, summary, destructive),
+            Event::Drafted {
+                request,
+                command,
+                explanation,
+                error,
+            } => self.drafted(request, command, explanation, error, window, cx),
             Event::Approval {
                 id,
                 title,
@@ -957,6 +1021,8 @@ impl Torque {
             "f0" | "f1" | "f2" | "f3" | "f4" | "f5" => self.save_integration(window, cx),
             "integration" => self.first_integration(window, cx),
             "roleModel" => self.save_role(window, cx),
+            "assistModel" => self.first_assist_model(window, cx),
+            "runnable" => self.run_picked(window, cx),
             "harnessBinary" | "harnessProfile" => self.save_harness(window, cx),
             "switch" => self.switch_first(window, cx),
             "action" => self.save_action(window, cx),
@@ -969,6 +1035,7 @@ impl Torque {
                 self.picker_key("enter", window, cx);
             }
             "group" => self.set_group(window, cx),
+            "icon" => self.pick_first_icon(cx),
             "repo" => self.add_first_repo(cx),
             "fileFilter" => self.filter_files(cx),
             "commit" => self.commit_changes(window, cx),

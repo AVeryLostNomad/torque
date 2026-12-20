@@ -14,6 +14,30 @@ export function claudeModels(listed: unknown): ModelRow[] {
   return [...rows.values()]
 }
 
+// What `/usage` shows, asked of the CLI itself, without the reading of its
+// logs that `/usage` also does (`skip_behaviors`).
+export function claudeUsage(found: (answer: Frame) => void): Protocol {
+  return {
+    start(send) {
+      send({ type: 'control_request', request_id: 'init', request: { subtype: 'initialize' } })
+    },
+    async receive(frame, send) {
+      if (frame.type !== 'control_response') return
+      const { subtype, request_id, error, response } = frame.response
+      if (subtype === 'error') throw new Error(error)
+      if (request_id === 'init')
+        send({
+          type: 'control_request',
+          request_id: 'usage',
+          request: { subtype: 'get_usage', skip_behaviors: true },
+        })
+      if (request_id !== 'usage') return
+      found(response)
+      return []
+    },
+  }
+}
+
 export function claude(req?: HarnessRequest, account?: (name: string) => void): Protocol {
   const events = req && new Activities(req)
   const streamed = new Set<string>()

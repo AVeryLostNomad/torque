@@ -378,6 +378,10 @@ impl Torque {
                         ),
                 )
             }
+            // So does one that ran on the model's faster tier.
+            if width > 620. && msg.fast {
+                meta = meta.child(glyph("zap", 12.).flex_shrink_0().text_color(rgb(FAINT)))
+            }
         }
         // An answer names the machine that ran it, a prompt the one it was typed on.
         let machine = if user {

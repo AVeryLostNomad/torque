@@ -17,8 +17,9 @@ type Feed = {
   timer?: ReturnType<typeof setInterval>
 }
 type Job = { room: Room; thread: string; abort: AbortController; source: string; output: string; exit?: number }
-// `tag` is the caller's own label for the job, sent back with it.
-type RunOptions = { shell?: actions.Shell; signal?: AbortSignal; tag?: string }
+// `tag` is the caller's own label for the job, sent back with it. `exited`
+// hears the exit code once the job has ended.
+type RunOptions = { shell?: actions.Shell; signal?: AbortSignal; tag?: string; exited?: (code: number) => void }
 export class Outputs {
   private feeds = new Map<string, Feed>()
   private remote?: Frame
@@ -192,6 +193,7 @@ export class Outputs {
       .then((code): ScriptResult => {
         job.exit = code
         this.send('jobExit', { id: key, code })
+        options.exited?.(code)
         return { code, output: job.output.slice(-40_000) }
       })
     return { key, done }
@@ -245,6 +247,7 @@ export class Outputs {
       }
     } finally {
       this.send('jobExit', { id: key, code: job.exit })
+      options.exited?.(job.exit ?? 1)
     }
   }
   async close() {

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { Activity, Device, Member, Picture, Provider, Repo, Role, VaultVersion } from './types.ts'
+import { color, icon } from './look.ts'
 
 export const id = () => crypto.randomUUID() as string
 export const repoId = (repo: Repo) => {
@@ -24,6 +25,9 @@ export type Project = {
   role: Role
   group?: string
   hidden?: boolean
+  // The tile this user gave the project: a Lucide icon name and a palette color.
+  icon?: string
+  color?: string
   local?: boolean
 }
 export type Thread = {
@@ -57,6 +61,8 @@ export type Message = {
   model: string
   // The reasoning level asked for, '' for the harness's own default.
   effort?: string
+  // The turn opted into the model's faster service tier.
+  fast?: boolean
   // The executing device's checkout when its turn ended: the commit it was on
   // and whether anything was left uncommitted.
   tree?: { head: string; dirty: boolean }
@@ -104,7 +110,11 @@ const parent = z.union([identifier, z.literal('')])
 export const provider = z.enum(['codex', 'claude', 'agy', 'omp'])
 // Every reasoning level a model picker can offer, lowest first.
 export const efforts = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
-export const effort = z.union([z.enum(efforts), z.literal('')])
+export const level = z.enum(efforts)
+// A harness can list ways of working beside these levels (Codex: `ultra`,
+// `persistent`). They are its own words, so a turn may ask for any short one
+// its model lists.
+export const effort = z.union([z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/), z.literal('')])
 export function requiresExecution(kind: string) {
   return ['run', 'snapshot', 'delegate', 'interact', 'steer', 'models', 'script'].includes(kind)
 }
@@ -156,7 +166,14 @@ export const operation = z.discriminatedUnion('op', [
   }),
   z.object({ op: z.literal('pull'), project, after: cursor }),
   z.object({ op: z.literal('list') }),
-  z.object({ op: z.literal('layout'), project, group: short, hidden: z.boolean() }),
+  z.object({
+    op: z.literal('layout'),
+    project,
+    group: short,
+    hidden: z.boolean(),
+    icon: icon.optional(),
+    color: color.optional(),
+  }),
   z.object({ op: z.literal('members'), project }),
   z.object({
     op: z.literal('grant'),
@@ -173,6 +190,8 @@ export const operation = z.discriminatedUnion('op', [
     head: parent,
     card: short.optional(),
   }),
+  // A conversation is named after its first message once a small model has read it.
+  z.object({ op: z.literal('title'), project, thread, title: short }),
   z.object({ op: z.literal('rewind'), project, thread, head: parent, expected: identifier }),
   z.object({ op: z.literal('discard'), project, thread, expected: parent }),
   z.object({
@@ -186,6 +205,7 @@ export const operation = z.discriminatedUnion('op', [
     model: short,
     device: identifier,
     effort: effort.optional(),
+    fast: z.boolean().optional(),
     // What the sending device calls itself: the hub knows no other name for it.
     senderName: z.string().trim().max(80).optional(),
   }),

@@ -1683,6 +1683,13 @@ impl RichEditor {
         self
     }
 
+    /// Replaces the hint shown while the editor is empty.
+    pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = text.into();
+        self.placeholder_line = None;
+        cx.notify();
+    }
+
     /// What assistive tools call the field.
     pub fn name(mut self, text: impl Into<SharedString>) -> Self {
         self.name = text.into();
@@ -1858,6 +1865,20 @@ impl RichEditor {
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus, cx);
+    }
+
+    /// Where the caret would stand before the character at `offset`, in window coordinates, as
+    /// of the last layout. A host hangs a popover from its text with this.
+    pub fn spot(&self, offset: usize) -> Option<Bounds<Pixels>> {
+        let place = self.place(offset.min(self.buffer.text.len()), false)?;
+        let origin = self.bounds.origin;
+        Some(Bounds::new(
+            point(
+                origin.x + px(place.x),
+                origin.y + px(place.caret_top - self.scroll),
+            ),
+            size(px(1.), px(place.caret_height)),
+        ))
     }
 
     /// The current (animated) outer height.

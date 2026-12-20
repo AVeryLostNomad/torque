@@ -45,6 +45,15 @@ export function modelRow(
   }
 }
 
+/** A row as another device is told it. A version from before ways of working
+ * refuses a whole list that names an effort it does not know, so those travel
+ * beside the levels, in `modes`. */
+export type PeerRow = ModelRow & { modes: string[] }
+export function peerRow({ efforts: all, ...row }: ModelRow): PeerRow {
+  const levels = all.filter((word) => effortLevel(word) === word)
+  return { ...row, efforts: levels, modes: all.filter((word) => !levels.includes(word)) }
+}
+
 const windows = process.platform === 'win32'
 const home = homedir()
 const local = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local')

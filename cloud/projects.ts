@@ -1,5 +1,6 @@
 import { type Actor, type Identity, type Project, repoId, type Request } from '../engine/protocol.ts'
 import type { Member, Repo, Role } from '../engine/types.ts'
+import { arrange, type Layout } from '../engine/look.ts'
 import { Database, Fault } from './database.ts'
 import { github } from './github.ts'
 
@@ -94,13 +95,23 @@ export async function members(db: Database, project: string): Promise<Member[]> 
   return rows.map((r) => ({ id: Number(r.uid), login: r.login, role: r.role }))
 }
 export async function layout(db: Database, uid: number, req: Extract<Request, { op: 'layout' }>) {
-  const sealed = db.records.seal(`layout:${uid}`, req.project, { group: req.group.trim(), hidden: req.hidden })
-  await db.rows(
-    `UPDATE torque.access SET layout=$1 WHERE uid=$2 AND project=$3 AND ${visible}`,
-    sealed,
-    uid,
-    req.project
-  )
+  const scope = `layout:${uid}`
+  // Moving or hiding a project keeps the tile its user chose: read the record under a lock.
+  await db.transaction(async () => {
+    const [row] = await db.rows<{ layout: Uint8Array | null }>(
+      `SELECT layout FROM torque.access WHERE uid=$1 AND project=$2 AND ${visible} FOR UPDATE`,
+      uid,
+      req.project
+    )
+    if (!row) return
+    const kept = row.layout ? db.records.open<Layout>(scope, req.project, row.layout) : undefined
+    await db.rows(
+      `UPDATE torque.access SET layout=$1 WHERE uid=$2 AND project=$3`,
+      db.records.seal(scope, req.project, arrange(kept, req)),
+      uid,
+      req.project
+    )
+  })
   return { catalog: await catalog(db, uid) }
 }
 

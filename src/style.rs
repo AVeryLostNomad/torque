@@ -87,6 +87,11 @@ pub fn install(cx: &mut App) {
 pub fn ease(ms: u64) -> Transition {
     Transition::new(Duration::from_millis(ms)).ease(cubic_bezier(0.2, 0.8, 0.2, 1.))
 }
+/// The layout curve itself, for motion that keeps its own clock and so
+/// cannot be a `Transition`: `t` and the result run from 0 to 1.
+pub fn eased(t: f32) -> f32 {
+    cubic_bezier(0.2, 0.8, 0.2, 1.)(t)
+}
 pub fn spring(ms: u64) -> Transition {
     Transition::new(Duration::from_millis(ms)).ease(cubic_bezier(0.3, 1.45, 0.5, 1.))
 }
@@ -281,11 +286,49 @@ pub fn glyph(name: &'static str, size: f32) -> Icon {
         .path(format!("icons/{name}.svg"))
         .size(px(size))
 }
-pub fn mark(size: f32) -> Icon {
-    Icon::default()
-        .data(include_bytes!("../assets/torque.svg"))
-        .size(px(size))
-        .text_color(rgb(ACCENT))
+/// Torque's mark in its own three colours, on the light tile of the app icon:
+/// its grey would sink into the dark interface. The toolkit tints an SVG in
+/// one colour, so each path of `assets/torque.svg` is a mask of its own, drawn
+/// in that path's fill.
+pub fn mark(size: f32) -> Div {
+    thread_local! {
+        static PARTS: Vec<(Icon, u32)> = {
+            let (open, paths) = include_str!("../assets/torque.svg")
+                .trim_end()
+                .trim_end_matches("</svg>")
+                .split_once("<path")
+                .expect("the mark has paths");
+            paths
+                .split("<path")
+                .map(|path| {
+                    let fill = path
+                        .split_once("fill=\"#")
+                        .and_then(|(_, hex)| u32::from_str_radix(hex.get(..6)?, 16).ok())
+                        .expect("each path of the mark names its fill");
+                    let part = format!("{open}<path{path}</svg>");
+                    (Icon::default().data(part.as_bytes()), fill)
+                })
+                .collect()
+        };
+    }
+    PARTS.with(|parts| {
+        parts.iter().fold(
+            div()
+                .relative()
+                .size(px(size))
+                .flex_shrink_0()
+                .rounded(px(size * 0.23))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgb(0xffffff), 0.),
+                    linear_color_stop(rgb(0xe9ecf0), 1.),
+                )),
+            |mark, (part, fill)| {
+                let part = part.clone().absolute().top_0().left_0();
+                mark.child(part.size(px(size)).text_color(rgb(*fill)))
+            },
+        )
+    })
 }
 /// Thin glass: the sidebar, the chat header, the composer, the inspector.
 pub fn pane() -> Div {
@@ -432,6 +475,8 @@ pub struct Control {
     lift: bool,
     /// Scale and tilt handed to the icons made by `Control::icon`.
     pop: Rc<Cell<(f32, f32)>>,
+    /// Scales those icons on top of their hover swell.
+    swell: f32,
     shown: (f32, f32),
     tilt: f32,
 }
@@ -442,6 +487,7 @@ impl Control {
             feel,
             lift,
             pop: Rc::new(Cell::new((1., 0.))),
+            swell: 1.,
             shown: (0., 0.),
             tilt: 0.,
         }
@@ -450,6 +496,12 @@ impl Control {
     pub fn icon(self, icon: Icon) -> Self {
         let pose = self.pop.clone();
         self.child(Pop { icon, pose })
+    }
+    /// Scales the control's icons by `by`: animated through a change of
+    /// state, it makes the icon pop.
+    pub fn swell(mut self, by: f32) -> Self {
+        self.swell = by;
+        self
     }
     /// Turns the feedback off, for a control that is shown but unavailable.
     pub fn still(mut self) -> Self {
@@ -542,7 +594,8 @@ impl Element for Control {
             self.tilt = since.map_or(0., wiggle);
         }
         let (hover, press) = self.shown;
-        self.pop.set((1. + 0.14 * hover - 0.22 * press, self.tilt));
+        let scale = (1. + 0.14 * hover - 0.22 * press) * self.swell;
+        self.pop.set((scale, self.tilt));
         if let Feel::Fill { rest, lit } = self.feel {
             let color = mix(rgb(rest).into(), rgb(lit).into(), hover - 0.6 * press);
             self.inner.style().background = Some(color.into());

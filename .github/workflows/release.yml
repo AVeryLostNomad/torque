@@ -46,7 +46,22 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
+      - name: Refuse a version the changelog does not describe
+        run: bun --no-env-file tools/changelog.ts check
       - run: npm run typecheck
+      - name: Write this version's notes and the changelog the app reads
+        run: |
+          mkdir notes
+          bun --no-env-file tools/changelog.ts notes > notes/RELEASE_NOTES.md
+          bun --no-env-file tools/changelog.ts json > notes/changelog.json
+          test -s notes/RELEASE_NOTES.md
+          test -s notes/changelog.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: notes/*
+          if-no-files-found: error
+          retention-days: 3
 
   desktop:
     needs: prepare
@@ -166,8 +181,10 @@ jobs:
           (( ${#files[@]} > 0 ))
           for file in "${files[@]}"; do test -s "$file"; done
           sha256sum "${files[@]}" > SHA256SUMS
-          gh release create "$TAG" --target "$GITHUB_SHA" --latest --title "Torque $TAG" \
-            "${files[@]}" SHA256SUMS --notes-file - <<'NOTES'
+          # What changed comes first, then how to install it.
+          test -s RELEASE_NOTES.md
+          cat RELEASE_NOTES.md - > "$RUNNER_TEMP/notes.md" <<'NOTES'
+
           [Download Torque and connect a computer](https://trytorque.dev/download)
           
           - **macOS:** Open the DMG for Apple silicon (`arm64`) or Intel (`x64`) and drag Torque to Applications.
@@ -175,6 +192,8 @@ jobs:
           
           The desktop downloads include the engine. The `torque-hub` binaries are only for self-hosting. Verify downloads against `SHA256SUMS`. These macOS builds are not notarized and the Windows installer is unsigned.
           NOTES
+          gh release create "$TAG" --target "$GITHUB_SHA" --latest --title "Torque $TAG" \
+            "${files[@]}" SHA256SUMS --notes-file "$RUNNER_TEMP/notes.md"
 
   tigris:
     needs: [prepare, publish]

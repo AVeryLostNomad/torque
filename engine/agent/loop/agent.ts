@@ -7,6 +7,7 @@ import { nativeTools } from './native.ts'
 import { bindResources } from '../resources.ts'
 import { selectModel } from '../roles.ts'
 import { RateLimit } from '../models/http.ts'
+import { level } from '../../protocol.ts'
 import { type Clean, guarded, interruptible, reason, redactor, stream, visible } from './safety.ts'
 
 type Resolve = (selector: string, env: Record<string, string>) => Promise<Model>
@@ -358,7 +359,9 @@ export async function drive(request: DirectRequest, resolve: Resolve, loaders: L
     }
     const env = req.env || {}
     const selector = selectModel(req, turn)
-    if (req.effort) turn.effort = req.effort
+    // A harness's other ways of working are not levels of this agent.
+    const asked = level.safeParse(req.effort).data
+    if (asked) turn.effort = asked
     const reviewer = turn.advisor === undefined ? undefined : turn.advisor || env.MODEL_ADVISOR || selector
     if (!modelId(selector) || (reviewer && !modelId(reviewer)))
       throw Error('Use a configured model ID, not an endpoint URL.')

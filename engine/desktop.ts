@@ -19,9 +19,17 @@ import {
   saveSetting,
   type Connecting,
 } from './integrations.ts'
-import { Updater, version } from './updater.ts'
+import { shipped, Updater, version } from './updater.ts'
+import type { Release } from './changelog.ts'
 import { Guard } from './guard.ts'
-import { effort, efforts, emptyDraft, id, picture, provider, type Edit, type Project } from './protocol.ts'
+import { Assist, assistHarnesses, namingInstructions, titleFrom, type Choice } from './assist.ts'
+import { Notifier, notificationKeys, preferences, type Outlets, type Place } from './notify.ts'
+import { sounds } from './chime.ts'
+import { Runnables, type Runnable, type Survey } from './runnables.ts'
+import { effort, efforts, emptyDraft, id, identifier, picture, provider, type Edit, type Project } from './protocol.ts'
+import type { Message } from './protocol.ts'
+import { Usage } from './usage.ts'
+import { Completer } from './complete.ts'
 import type { Room } from './room.ts'
 import type { Harness, Integration, Interaction, ModelRow, Picture, PreviewTarget, Provider, Repo } from './types.ts'
 import * as git from './git/index.ts'
@@ -47,6 +55,10 @@ const modelList = z.union([
         detail: z.string().max(2000),
         efforts: z.array(z.enum(efforts)).max(efforts.length).default([]),
         effort: effort.default(''),
+        // Beside the levels, where a version from before them never looks: see `peerRow`.
+        modes: z.array(effort).max(16).default([]),
+        hints: z.record(z.string().max(32), z.string().max(200)).optional(),
+        fast: z.object({ id: identifier, detail: z.string().max(200) }).optional(),
       })
     )
     .max(20_000),
@@ -62,7 +74,7 @@ const mimeTypes: Record<string, string> = {
 export type Command = { op: string; [key: string]: unknown }
 /** What a test replaces: the approvals reviewer, and whether this device asks
  * its installed CLIs, local runtimes and the release server about themselves. */
-export type Services = { guard?: Guard; offline?: boolean }
+export type Services = { guard?: Guard; assist?: Assist; offline?: boolean; outlets?: Outlets }
 const str = (x: unknown) => (typeof x === 'string' ? x : '')
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
 // Repositories an account can reach are only sources. The sidebar holds local
@@ -129,6 +141,8 @@ export class Desktop {
   private lists = new Map<string, string>()
   private ui: unknown
   private updater: Updater
+  // What an update on its way changes, once its release has said.
+  private incoming: Release[] = []
   private harnesses: Harness[]
   // The integration catalogue, rebuilt only after a setting changed.
   private catalogue?: Integration[]
@@ -138,10 +152,25 @@ export class Desktop {
   private guard: Guard
   private guardModel = ''
   private guardTurn = 0
+  // The small model behind names and suggestions, and the one it resolved to.
+  private assist: Assist
+  private assistModel?: Choice
+  private assistTurn = 0
+  // Sounds and banners for what needs the user, across account switches.
+  private notifier: Notifier
+  // What the open checkout can run, as last sent to the window, and whether
+  // the model is still being asked what else there is.
+  private runnables: Runnables
+  private surveyed?: Survey
+  private suggesting = false
+  // What the terminal prompt offers and explains while a line is typed.
+  private completer: Completer
   // The spellings of the open conversation's root, kept while it is the same folder.
   private rooted = { path: '', roots: [] as string[] }
   // The model rows last listed per device and harness, to check a chosen effort against.
   private listed = new Map<string, ModelRow[]>()
+  // What the signed-in CLIs say is used of their subscriptions. Not read under test.
+  private usage?: Usage
   constructor(
     private profile: Profile,
     private send: Broadcast,
@@ -149,12 +178,45 @@ export class Desktop {
   ) {
     this.ui = profile.store.get('desktop', 'ui') ?? null
     this.harnesses = harnesses(profile.settings.harness)
-    this.updater = new Updater({ directory: profile.directory, send: (event) => send('update', event) })
+    this.updater = new Updater({
+      directory: profile.directory,
+      send: (event) => send('update', event),
+      notes: (releases) => {
+        this.incoming = releases
+        this.changelog()
+      },
+    })
     this.guard = services.guard ?? new Guard(() => this.profile.settings.apiKeys)
+    this.assist =
+      services.assist ??
+      new Assist(
+        () => this.profile.settings.apiKeys,
+        () => this.profile.settings.assist,
+        {
+          harness: (id) => this.listed.get(`${this.profile.hardware.id}:${id}`) ?? [],
+          ...(services.offline && { openRouter: async () => [], standard: async () => '' }),
+        }
+      )
+    this.runnables = new Runnables(this.assist)
+    this.completer = new Completer(this.assist, send)
+    void this.chooseAssist()
+    this.notifier = new Notifier(
+      profile.directory,
+      () => preferences(this.profile.settings.notifications),
+      () => ({
+        user: this.mesh.actor.user.id,
+        device: this.mesh.actor.deviceId,
+        project: this.mesh.active?.project.id ?? '',
+        thread: this.mesh.active?.selected ?? '',
+      }),
+      services.outlets
+    )
     // A profile from before several accounts gets its one account listed.
     if (profile.settings.identity && !profile.settings.accounts) this.save()
     void this.chooseGuard()
     if (services.offline) return
+    this.usage = new Usage((harnesses) => send('usage', { harnesses }))
+    this.usage.start()
     this.updater.start()
     void Promise.all(harnessIds.map(probe))
       .then(() => this.rescan())
@@ -177,6 +239,50 @@ export class Desktop {
     this.guardModel = model
     this.state()
   }
+  // The same for names and suggestions, which a native CLI's small model can
+  // also answer: asked again when a CLI lists its models.
+  private async chooseAssist() {
+    const turn = ++this.assistTurn
+    this.assist.forget()
+    const model = await this.assist.model()
+    if (turn !== this.assistTurn || JSON.stringify(model) === JSON.stringify(this.assistModel)) return
+    this.assistModel = model
+    this.state()
+  }
+  // Replaces the first line of a new conversation's first message with a name
+  // for it. Best effort: without a model, or on a hub from before names, the
+  // first line stays.
+  private async name(room: Room, thread: string, prompt: string) {
+    const first = prompt.split('\n')[0].trim()
+    if (first === prompt && first.split(/\s+/).length <= 4) return
+    const title = titleFrom(
+      await this.assist.ask({ system: namingInstructions, prompt: prompt.slice(0, 4000), maxOutput: 200 })
+    )
+    const current = room.threads.get(thread)
+    if (!title || !current || current.deleted || this.closing) return
+    await room.write({ op: 'title', project: room.project.id, thread, title })
+  }
+  // What the open conversation's folder can run. What its files declare is sent
+  // at once; the model's suggestions follow in a second event, and are asked for
+  // only when the window wants them and the files are not the ones it last saw.
+  private async listRunnables(room: Room, suggest: boolean) {
+    const cwd = room.path()
+    const survey = await this.runnables.survey(cwd)
+    const { ideas, current } = await this.runnables.recalled(survey)
+    const asking = suggest && !current && !!survey.key && !!(await this.assist.model())
+    const send = (suggested: Runnable[], suggesting: boolean) => {
+      if (this.closing || room !== this.mesh.active || room.path() !== cwd) return
+      this.surveyed = survey
+      this.suggesting = suggesting
+      this.send('runnables', { project: room.project.id, cwd, items: [...survey.items, ...suggested], suggesting })
+    }
+    send(ideas, asking)
+    if (!asking) return
+    void this.runnables.suggest(survey).then((fresh) => {
+      // A later reading of the folder answers for itself.
+      if (this.surveyed === survey) send(fresh, false)
+    })
+  }
   // What is installed, chosen and signed in changes outside Torque as well.
   private rescan(always = false) {
     const next = harnesses(this.profile.settings.harness)
@@ -192,6 +298,11 @@ export class Desktop {
     this.state()
     // A local runtime may be the only model there is to review with.
     void this.chooseGuard()
+  }
+  /** What changed, for the window to show: in this version and the ones before
+   * it, and in the versions an update on its way brings. */
+  private changelog() {
+    this.send('changelog', { releases: shipped, pending: this.incoming })
   }
   private state() {
     if (this.closing || !this.mesh) return
@@ -232,6 +343,12 @@ export class Desktop {
       version,
       approvals: settings.approvals ?? 'auto',
       guardModel: this.guardModel,
+      assist: {
+        provider: this.assistModel?.provider ?? '',
+        model: this.assistModel?.model ?? '',
+        chosen: !!settings.assist?.model,
+      },
+      notifications: preferences(settings.notifications),
       clientId: settings.clientId,
       provider: settings.provider,
       model: settings.model,
@@ -284,6 +401,33 @@ export class Desktop {
     this.lists.set(project, list)
     this.send('threads', { project, threads })
   }
+  // The conversation an alert is about, headed the way the window names it.
+  private place(room: Room, thread: string): Place {
+    const project = room.project.name.split('/').at(-1)!
+    const title = room.threads.get(thread)?.title
+    return { project: room.project.id, thread, title: title ? `${project} · ${title}` : project }
+  }
+  // A turn is the head of its conversation when it ends. A subagent's turn
+  // is part of the turn that delegated it, which is still running: no news.
+  private turnPlace(room: Room, message: Message) {
+    for (const thread of room.threads.values()) {
+      if (thread.head !== message.id || thread.deleted) continue
+      const origin = thread.title.startsWith('Subagent · ') && room.threads.get(thread.origin ?? '')
+      if (origin && room.messages.get(origin.head)?.state === 'running') return
+      return this.place(room, thread.id)
+    }
+  }
+  // Agents report to the window through here: a request is also an alert.
+  private fromAgents: Broadcast = (event, fields) => {
+    this.send(event, fields)
+    if (event !== 'approval') return
+    const project = str(fields.project)
+    const known = this.mesh.catalog.some((p) => p.id === project)
+    const nowhere = { project, thread: '', title: 'Torque' }
+    const place = known ? this.place(this.mesh.room(project), str(fields.thread)) : nowhere
+    // Every question has the same title; what it asks is its detail.
+    this.notifier.request(place, str(fields.options ? fields.detail : fields.title))
+  }
   private history(room: Room) {
     if (room !== this.mesh.active) return
     this.send('history', { project: room.project.id, thread: room.selected, messages: room.conversation })
@@ -309,6 +453,8 @@ export class Desktop {
       // Begin advances the thread head, but completion, failure, and stop
       // only update the message. Streaming deltas stay out of the lists.
       if (value.kind === 'message' && value.role === 'assistant' && value.state !== 'running') list = true
+      if (value.kind === 'message' && value.role === 'assistant')
+        this.notifier.turn(value, () => this.turnPlace(room, value))
       if (!active) continue
       if (value.kind === 'action') state = true
       if (value.kind === 'env') this.send('environmentChanged', { file: value.file, project: room.project.id })
@@ -401,12 +547,14 @@ export class Desktop {
     this.mesh = mesh
     this.trees = new Worktrees(mesh, this.send)
     this.output = new Outputs(mesh, this.send)
-    this.agents = new Agents(mesh, this.trees, this.output, this.send, undefined, this.guard)
+    this.agents = new Agents(mesh, this.trees, this.output, this.fromAgents, undefined, this.guard)
+    this.agents.usage = this.usage
     this.boards = new Boards(mesh, this.trees, this.agents, this.send)
     this.loaded = false
     this.lists.clear()
     this.unreachable.clear()
     this.state()
+    this.changelog()
     const { settings, hardware } = this.profile
     if (!hardware.gpu)
       void gpuName()
@@ -441,6 +589,9 @@ export class Desktop {
     try {
       await this.trees.refresh(room)
       await this.trees.env.sync(room, room.path())
+      // A manifest edited since the window last listed what runs here.
+      if (this.surveyed?.cwd === room.path() && (await this.runnables.changed(this.surveyed)))
+        await this.listRunnables(room, this.suggesting)
       this.lastProblem = ''
     } catch (err) {
       this.background(err)
@@ -460,6 +611,7 @@ export class Desktop {
     this.closing = true
     this.auth?.abort()
     this.connecting?.cancel()
+    this.usage?.stop()
     stopSignIns()
     await this.disconnect()
     // Quitting installs an update that is ready.
@@ -617,6 +769,7 @@ export class Desktop {
         await this.selectThread(room, fork.id)
       }
       const thread = room.thread!
+      const unnamed = !thread.head && thread.title === 'New conversation'
       if (room.project.repo && (thread.card || /@(?:board:|(?:[\w.-]+\/[\w.-]+)?#\d+)/.test(prompt)))
         await this.boards.refresh(room, true)
       const context = this.boards.references(room, prompt, thread.card)
@@ -625,6 +778,9 @@ export class Desktop {
       const level = effort.parse(str(q.effort))
       const row = this.listed.get(`${chosen}:${engine}`)?.find((item) => item.id === model)
       if (level && row && !row.efforts.includes(level)) throw Error(`${row.name} does not accept ${level} effort.`)
+      // The faster tier is the model's own: the window sends back the id it was listed with.
+      const fast = q.fast == null ? undefined : identifier.parse(q.fast)
+      if (fast && row && row.fast?.id !== fast) throw Error(`${row.name} has no fast mode.`)
       this.profile.settings.provider = engine
       this.profile.settings.model = model
       this.save()
@@ -635,10 +791,12 @@ export class Desktop {
         provider: engine,
         model,
         effort: level,
+        fast,
         device: chosen,
         context,
         isolate,
       })
+      if (unnamed && prompt) void this.name(room, thread.id, prompt).catch(() => {})
     } finally {
       this.submitting = false
     }
@@ -701,6 +859,7 @@ export class Desktop {
         settings.harness = choice.binary || choice.profile ? { ...others, [which]: choice } : others
         configureHarnesses(settings.harness)
         // What was known belongs to the previous binary and profile.
+        this.usage?.forget(which)
         const learned = probe(which)
         hardware.providers = await providers.providers()
         this.save()
@@ -719,6 +878,8 @@ export class Desktop {
             this.send('notice', { message: ok ? `Signed in to ${title}.` : `${title} sign-in did not finish.` })
             await probe(which)
             this.rescan(true)
+            // Whoever signed in has limits of their own.
+            if (ok) this.usage?.forget(which)
           })
           .catch((err) => this.background(err))
         return
@@ -730,7 +891,20 @@ export class Desktop {
         this.save()
         this.state()
         void this.chooseGuard()
+        void this.chooseAssist()
         this.send('notice', { message: `${name} ${value ? 'saved on this device' : 'removed'}.` })
+        return
+      }
+      // The model for names and suggestions; no model goes back to Torque's pick.
+      case 'assist': {
+        const model = str(q.model).trim()
+        if (model.length > 640) throw Error('Invalid model ID.')
+        const engine = model ? provider.parse(q.provider) : undefined
+        if (engine === 'agy') throw Error('Choose a Claude, Codex or built-in model for suggestions.')
+        settings.assist = engine ? { provider: engine, model } : undefined
+        this.save()
+        void this.chooseAssist()
+        this.state()
         return
       }
       case 'connect': {
@@ -753,6 +927,7 @@ export class Desktop {
               this.save()
               this.state()
               void this.chooseGuard()
+              void this.chooseAssist()
               this.send('notice', { message: 'OpenRouter connected.' })
             },
             (err) => {
@@ -772,6 +947,7 @@ export class Desktop {
         this.save()
         this.state()
         void this.chooseGuard()
+        void this.chooseAssist()
         this.send('notice', { message: `${entry.title} disconnected.` })
         return
       }
@@ -779,6 +955,22 @@ export class Desktop {
         settings.approvals = z.enum(['auto', 'ask']).parse(q.mode)
         this.save()
         this.state()
+        return
+      case 'notifications':
+        settings.notifications = {
+          ...settings.notifications,
+          [z.enum(notificationKeys).parse(q.key)]: z.boolean().parse(q.value),
+        }
+        this.save()
+        this.state()
+        return
+      // A Play button beside a kind of alert.
+      case 'chime':
+        this.notifier.preview(z.enum(sounds).parse(q.sound))
+        return
+      // The window says when it comes to the front and when it leaves.
+      case 'focus':
+        this.notifier.active = q.active === true
         return
       case 'checkUpdate':
         return this.updater.check(true)
@@ -792,11 +984,11 @@ export class Desktop {
         if (!local && (!room || room.project.local)) throw Error('Choose a shared project to discover remote models.')
         const list = async (engine: Provider): Promise<ModelRow[]> => {
           if (!local)
-            return modelList
-              .parse(await this.mesh.ask(room!, device, 'models', engine, 30_000))
-              .map((model) =>
-                typeof model === 'string' ? { id: model, name: model, detail: '', efforts: [], effort: '' } : model
-              )
+            return modelList.parse(await this.mesh.ask(room!, device, 'models', engine, 30_000)).map((model) => {
+              if (typeof model === 'string') return { id: model, name: model, detail: '', efforts: [], effort: '' }
+              const { modes, ...row } = model
+              return { ...row, efforts: [...row.efforts, ...modes.filter(Boolean)] }
+            })
           const rows = await providers.models(engine, settings.apiKeys)
           // Discovery also learns the account, and whether a local runtime runs.
           if (engine === 'omp') void this.detectLocal()
@@ -806,6 +998,7 @@ export class Desktop {
         const discover = async (engine: Provider) => {
           const rows = await list(engine)
           this.listed.set(`${device}:${engine}`, rows)
+          if (local && (assistHarnesses as readonly string[]).includes(engine)) void this.chooseAssist()
           return rows
         }
         if (q.provider != null) {
@@ -871,6 +1064,11 @@ export class Desktop {
       }
       case 'layout':
         return this.mesh.layout(key, str(q.group), q.hidden === true)
+      case 'look':
+        return this.mesh.look(key, {
+          icon: typeof q.icon === 'string' ? q.icon : undefined,
+          color: typeof q.color === 'string' ? q.color : undefined,
+        })
       case 'approve':
         this.agents.approve(key, typeof q.answer === 'string' ? q.answer.slice(0, 8192) : q.allow === true)
         return
@@ -892,6 +1090,14 @@ export class Desktop {
       case 'compile':
         this.send('compiled', { script: actions.compile(source, str(q.shell) as actions.Shell) })
         return
+      case 'complete':
+      case 'explain':
+      case 'draft': {
+        // A line that runs elsewhere is explained and drafted for that device's system.
+        const runner = this.mesh.devices.find((device) => device.id === str(q.device)) ?? hardware
+        void this.completer.handle(q, room?.path() ?? '', runner.os)
+        return
+      }
       case 'watch':
         this.output.watch(q.enabled === true)
         return
@@ -954,6 +1160,8 @@ export class Desktop {
       case 'targets':
         this.send('targets', { project, targets: await preview.discover(await this.trees.ensure(room)) })
         return
+      case 'runnables':
+        return this.listRunnables(room, q.suggest === true)
     }
     if (q.op === 'interact') {
       const thread = room.selected
@@ -1021,14 +1229,18 @@ export class Desktop {
         if (q.op === 'run' && device && device !== hardware.id) {
           // Its checkout is prepared on the device that runs it.
           this.state()
-          void this.output.runRemote(room, thread, device, source, { shell, tag }).catch((err) => this.background(err))
+          const exited = this.notifier.job(this.place(room, thread), source)
+          void this.output
+            .runRemote(room, thread, device, source, { shell, tag, exited })
+            .catch((err) => this.background(err))
           return
         }
         const cwd = await this.trees.prepare(room, thread)
         this.state()
-        if (q.op === 'run')
-          void this.output.run(room, thread, cwd, source, { shell, tag }).catch((err) => this.background(err))
-        else await this.output.start(room, thread, q.target as PreviewTarget, cwd)
+        if (q.op === 'run') {
+          const exited = this.notifier.job(this.place(room, thread), source)
+          void this.output.run(room, thread, cwd, source, { shell, tag, exited }).catch((err) => this.background(err))
+        } else await this.output.start(room, thread, q.target as PreviewTarget, cwd)
         return
       }
       case 'stopPreview':
