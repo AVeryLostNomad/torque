@@ -1,11 +1,12 @@
-import type { Command, Word } from './parser.ts'
+import { flatten, type Statement, type Word } from './parser.ts'
 import { PowerShell } from './powershell.ts'
 
 /** A .cmd file, not a line to paste into an interactive prompt. Keep expansion
  * off in the parent, including when a child batch file (npm.cmd etc.) runs.
- * Complex filesystem operations use Windows' built-in PowerShell. Read those
- * instructions from the batch file itself, never from interpolated /c text. */
-export function cmd(commands: Command[]): string {
+ * Complex statements (pipes, redirections, wildcards, arithmetic, file
+ * operations) use Windows' built-in PowerShell. Read those instructions from
+ * the batch file itself, never from interpolated /c text. */
+export function cmd(statements: Statement[]): string {
   const lines = ['@echo off', 'setlocal EnableExtensions DisableDelayedExpansion', 'set "ERRORLEVEL="']
   const check = 'if not "%errorlevel%"=="0" exit /b %errorlevel%'
   const ps = new PowerShell()
@@ -13,12 +14,17 @@ export function cmd(commands: Command[]): string {
   function literal(word: Word) {
     // A hidden process has no console to switch code pages on. Keep all
     // non-ASCII bytes in the UTF-8 payload, out of the batch parser.
-    if (word.length !== 1 || typeof word[0] !== 'string' || /["^\x00-\x1f\x7f-\uffff]/.test(word[0])) return null
-    return word[0].replaceAll('%', '%%')
+    const parts = flatten(word, '\\')
+    const [text] = parts
+    if (parts.length !== 1 || typeof text !== 'string' || /["^\x00-\x1f\x7f-\uffff]/.test(text)) return null
+    return text.replaceAll('%', '%%')
   }
   let index = 0
-  for (; index < commands.length; index++) {
-    const command = commands[index]
+  for (; index < statements.length; index++) {
+    const { first, rest } = statements[index]
+    const [command] = first.stages
+    // Batch only takes the plainest lines: one command, nothing redirected.
+    if (rest.length || first.stages.length > 1 || first.in || first.out || command.err || command.merge) break
     const { op, args, key } = command
     const words = args.map(literal)
     if (op === 'exit') {
@@ -29,38 +35,41 @@ export function cmd(commands: Command[]): string {
       lines.push(`set "${key}="`)
       continue
     }
-    if (op === 'assign' || op === 'cd') {
-      const value = words[0]
-      if (value !== null) {
-        if (op === 'assign') lines.push(`set "${key}=${value}"`, check)
-        else if (value) lines.push(`cd /d "${value}"`, check)
-        else throw new SyntaxError('cd requires a nonempty directory')
-        continue
-      }
+    if (op === 'assign') {
+      const values = command.env!.map(([, value]) => literal(value))
+      if (values.some((value) => value === null)) break
+      command.env!.forEach(([name], i) => lines.push(`set "${name}=${values[i]}"`, check))
+      continue
     }
-    if (op === 'echo' && words.every((w) => w !== null && !/[&|^<>()]/.test(w))) {
+    if (op === 'cd' && words[0] !== null) {
+      if (!words[0]) throw new SyntaxError('cd requires a nonempty directory')
+      lines.push(`cd /d "${words[0]}"`, check)
+      continue
+    }
+    if (op === 'echo' && !command.flags && words.every((w) => w !== null && !/[&|^<>()]/.test(w))) {
       lines.push('echo(' + words.join(' '))
       continue
     }
-    if (op === 'exec' && words.every((w) => w !== null && !/[&|^<>()%!]/.test(w))) {
+    if (op === 'exec' && !command.env && words.every((w) => w !== null && !/[&|^<>()%!]/.test(w))) {
       // Another cmd, not CALL: .cmd launchers must return to this script,
       // without CALL's extra expansion pass. Double trailing CRT backslashes.
-      const argv = words.map((w, i) => '"' + (i ? w!.replace(/(\\+)$/, '$1$1') : w) + '"')
+      // cmd reads / in a program name as the start of a switch.
+      const argv = words.map((w, i) => '"' + (i ? w!.replace(/(\\+)$/, '$1$1') : w!.replaceAll('/', '\\')) + '"')
       lines.push(`"%ComSpec%" /d /v:off /s /c "${argv.join(' ')}"`, check)
       continue
     }
     break
   }
-  if (index < commands.length) {
+  if (index < statements.length) {
     // Keep the rest in one interpreter. FOR /F discards empty values and
     // status codes and re-parses command output as batch syntax.
     lines.push('set "__TORQUE_SCRIPT=%~f0"', helper, 'exit /b %errorlevel%')
   } else lines.push('exit /b 0')
   if (lines.some((line) => line.length > 8191)) throw new SyntaxError('Command too long for cmd.exe (8191 characters)')
-  if (index < commands.length) {
-    const body = commands
+  if (index < statements.length) {
+    const body = statements
       .slice(index)
-      .map((command) => ps.statement(command))
+      .map((statement) => ps.statement(statement))
       .join('\n')
     lines.push(':__TORQUE_POWERSHELL', ps.script(body))
   }

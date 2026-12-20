@@ -159,8 +159,13 @@ function googleMessages(req: ModelRequest, model: string) {
   return contents
 }
 
-export function payload(e: Endpoint, model: string, req: ModelRequest) {
+// Limits for a short side call, such as a review, that is no agent turn.
+// `zdr` asks OpenRouter to route only to zero-data-retention endpoints.
+export type CallOptions = { maxOutput?: number; temperature?: number; zdr?: boolean }
+
+export function payload(e: Endpoint, model: string, req: ModelRequest, options: CallOptions = {}) {
   const { system, effort } = req
+  const { maxOutput, temperature } = options
   const tools = req.tools.length ? req.tools : undefined
   if (e.api === 'google') {
     const functionDeclarations = tools?.map(({ name, description, inputSchema }) => ({
@@ -181,7 +186,11 @@ export function payload(e: Endpoint, model: string, req: ModelRequest) {
         systemInstruction: system ? { parts: [{ text: system }] } : undefined,
         contents: googleMessages(req, model),
         tools: functionDeclarations && [{ functionDeclarations }],
-        generationConfig: thinkingConfig && { thinkingConfig },
+        generationConfig: (thinkingConfig || maxOutput || temperature !== undefined) && {
+          thinkingConfig,
+          maxOutputTokens: maxOutput,
+          temperature,
+        },
       },
     }
   }
@@ -191,7 +200,8 @@ export function payload(e: Endpoint, model: string, req: ModelRequest) {
       path: '/messages',
       body: {
         model,
-        max_tokens: 16384,
+        max_tokens: maxOutput ?? 16384,
+        temperature,
         stream: true,
         system: system || undefined,
         messages: anthropicMessages(req),
@@ -214,9 +224,12 @@ export function payload(e: Endpoint, model: string, req: ModelRequest) {
         input: responsesInput(req),
         tools: functions?.map((tool) => ({ type: 'function', ...tool, strict: false })),
         reasoning: effort && { effort },
+        max_output_tokens: maxOutput,
       },
     }
   }
+  // OpenAI's reasoning models take their own output limit and no temperature.
+  const reasoning = /^(?:gpt-5|o[134])/.test(model)
   return {
     path: '/chat/completions',
     body: {
@@ -225,7 +238,11 @@ export function payload(e: Endpoint, model: string, req: ModelRequest) {
       stream_options: e.id === 'mistral' ? undefined : { include_usage: true },
       messages: chatMessages(req),
       tools: functions?.map((tool) => ({ type: 'function', function: tool })),
-      reasoning_effort: /^(?:gpt-5|o[134])/.test(model) ? effort : undefined,
+      reasoning_effort: reasoning ? effort : undefined,
+      max_tokens: reasoning ? undefined : maxOutput,
+      max_completion_tokens: reasoning ? maxOutput : undefined,
+      temperature: reasoning ? undefined : temperature,
+      provider: e.id === 'openrouter' && options.zdr ? { zdr: true } : undefined,
     },
   }
 }

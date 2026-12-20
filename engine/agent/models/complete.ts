@@ -1,6 +1,6 @@
 import type { Call, Completion, ModelRequest, Schema } from '../contracts.ts'
 import { array, events, json, ModelError, object, request, string, type Endpoint } from './http.ts'
-import { payload } from './messages.ts'
+import { payload, type CallOptions } from './messages.ts'
 
 type PartialCall = Call & { fragments: string }
 
@@ -233,9 +233,14 @@ class Turn {
   }
 }
 
-export async function complete(e: Endpoint, model: string, req: ModelRequest): Promise<Completion> {
+export async function complete(
+  e: Endpoint,
+  model: string,
+  req: ModelRequest,
+  options?: CallOptions
+): Promise<Completion> {
   req.signal.throwIfAborted()
-  const { path, body } = payload(e, model, req)
+  const { path, body } = payload(e, model, req, options)
   const response = await request(e, path, req.signal, body)
   const turn = new Turn(req)
   try {

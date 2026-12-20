@@ -34,7 +34,7 @@ const definitions = {
   },
   torque_action: {
     description:
-      'Run a portable Torque script. Use for project commands, builds, servers and tests. Background servers keep running and stream output to the workspace.',
+      'Run Torque Script: any shell line is accepted. Portable commands are translated for the device, and other syntax runs in its native shell. Use for project commands, builds, servers and tests. Background servers keep running and stream output to the workspace.',
     schema: z.object({ source: z.string().min(1).max(128_000), background: z.boolean().optional() }),
   },
   torque_preview: {

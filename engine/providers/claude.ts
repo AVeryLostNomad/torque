@@ -1,8 +1,20 @@
-import type { HarnessRequest } from '../types.ts'
+import type { HarnessRequest, ModelRow } from '../types.ts'
 import { Activities, approve } from './activity.ts'
-import { redact, type Protocol } from './process.ts'
+import { bounded, modelRow, redact, type Frame, type Protocol } from './process.ts'
 
-export function claude(req?: HarnessRequest): Protocol {
+// Aliases such as `opus` are listed with the version they resolve to. Send
+// that pinned ID back, so the picker names the model a turn really runs.
+export function claudeModels(listed: unknown): ModelRow[] {
+  const rows = new Map<string, ModelRow>()
+  for (const model of Array.isArray(listed) ? (listed as Frame[]) : []) {
+    const id = model?.value === 'default' ? 'default' : model?.resolvedModel || model?.value
+    const row = modelRow(id, model.displayName, model.description)
+    if (row && !rows.has(row.id)) rows.set(row.id, row)
+  }
+  return [...rows.values()]
+}
+
+export function claude(req?: HarnessRequest, account?: (name: string) => void): Protocol {
   const events = req && new Activities(req)
   const streamed = new Set<string>()
   let messageId = ''
@@ -20,7 +32,10 @@ export function claude(req?: HarnessRequest): Protocol {
         const { subtype, request_id, error, response } = frame.response
         if (subtype === 'error') throw new Error(error)
         if (request_id === 'init') {
-          if (!req) return response.models.map((model: { value: string }) => model.value)
+          if (!req) {
+            account?.(bounded(response.account?.email || response.account?.organization))
+            return claudeModels(response.models)
+          }
           // Dynamic process servers use stdin so env values never appear in argv or project config.
           send({
             type: 'control_request',

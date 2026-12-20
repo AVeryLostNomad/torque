@@ -10,11 +10,12 @@ import { Connection } from './hub/client.ts'
 import { Ledger } from './hub/ledger.ts'
 import { service, type Directory } from './hub/service.ts'
 import { Mesh } from './mesh.ts'
+import { Guard, guardNotices, type Complete } from './guard.ts'
 import { Outputs } from './output.ts'
 import type { Profile } from './profile.ts'
 import { id, text, type Hardware, type Identity } from './protocol.ts'
 import { Store } from './storage.ts'
-import type { GitView, HarnessRequest, Repo } from './types.ts'
+import type { GitView, HarnessRequest, ModelRow, Repo } from './types.ts'
 import { Worktrees } from './worktrees.ts'
 import * as vault from './vault/index.ts'
 
@@ -132,7 +133,10 @@ function clones(root: string) {
   }
   return { left, right }
 }
-async function session(root: string, url: string, name: string, runner?: Runner, login = 'north') {
+// Existing flows ask a person for every approval, answered at once with yes.
+// A test of auto mode passes its own reviewer and answers.
+type Setup = { guard?: Guard; answer?: (approval: Record<string, unknown>) => boolean | string }
+async function session(root: string, url: string, name: string, runner?: Runner, login = 'north', setup: Setup = {}) {
   const hardware = device(name)
   const key = randomBytes(32)
   const path = join(root, name)
@@ -152,6 +156,7 @@ async function session(root: string, url: string, name: string, runner?: Runner,
       model: 'default',
       clientId: '',
       apiKeys: {},
+      approvals: setup.guard ? 'auto' : 'ask',
     },
   }
   const errors: string[] = []
@@ -159,7 +164,7 @@ async function session(root: string, url: string, name: string, runner?: Runner,
   const send = (event: string, body: Record<string, unknown>) => {
     events.push([event, body])
     if (event === 'error') errors.push(String(body.message))
-    if (event === 'approval') queueMicrotask(() => agents.approve(String(body.id), true))
+    if (event === 'approval') queueMicrotask(() => agents.approve(String(body.id), setup.answer?.(body) ?? true))
     changed()
   }
   let agents: Agents
@@ -172,7 +177,7 @@ async function session(root: string, url: string, name: string, runner?: Runner,
   })
   const trees = new Worktrees(mesh, send)
   const output = new Outputs(mesh, send)
-  agents = new Agents(mesh, trees, output, send, runner)
+  agents = new Agents(mesh, trees, output, send, runner, setup.guard)
   cleanup.push(async () => {
     await agents.stop()
     await output.close()
@@ -315,7 +320,8 @@ test('two executors stream turns, change harness, preserve Git layers both ways,
   expect(text(a.room.messages.get(second)!)).toBe('Analysing with other')
   expect(commands[0]).toContain('Exit 0')
   expect(contexts[1]).toContain('first request')
-  expect(a.events.some(([op]) => op === 'approval')).toBe(true)
+  // The question the other device relayed names the conversation that asked.
+  expect(a.events.find(([op]) => op === 'approval')?.[1]).toMatchObject({ project, thread: thread.id })
   const remoteFork = await a.room.create('From desktop', second, thread.id)
   await b.room.pull()
   expect(b.room.path(remoteFork.id)).toBe(files[1])
@@ -536,9 +542,10 @@ test('remote model discovery and live steering use the target computer and never
   const t = await a.room.create()
   a.room.select(t.id)
   await until(() => a.mesh.devices.length === 2, 'target machine')
-  const models = await a.mesh.ask<string[]>(a.room, b.hardware.id, 'models', 'omp')
-  expect(models).toContain('openai/studio-model')
-  expect(models.join(' ')).not.toContain(key)
+  const models = await a.mesh.ask<ModelRow[]>(a.room, b.hardware.id, 'models', 'omp')
+  expect(models[0]).toEqual({ id: 'default', name: 'Default', detail: '' })
+  expect(models).toContainEqual({ id: 'openai/studio-model', name: 'openai/studio-model', detail: '' })
+  expect(JSON.stringify(models)).not.toContain(key)
   const mid = await a.agents.submit(a.room, t, {
     prompt: 'Check the UI.',
     images: [],
@@ -605,9 +612,283 @@ test('an explicitly targeted local worker isolates inherited changes and can req
   expect(readFileSync(join(own, 'note'), 'utf8')).toBe('parent changes')
   expect(readFileSync(join(left, 'note'), 'utf8')).toBe('base\n')
   expect(
-    a.events.some(([event, fields]) => event === 'approval' && String(fields.title).includes('earlier image'))
-  ).toBe(true)
+    a.events.find(([event, f]) => event === 'approval' && String(f.title).includes('earlier image'))?.[1]
+  ).toMatchObject({
+    project,
+    thread: child.id,
+  })
 }, 12_000)
+
+// A reviewer whose next answer the test decides, and which records what it was shown.
+function reviewer(patience?: number) {
+  const shown: Array<{ model: string; system: string; prompt: Record<string, unknown> }> = []
+  const next: { answer: () => Promise<string> } = { answer: async () => '{"verdict":"allow","reason":"","intent":""}' }
+  const complete: Complete = async (model, { system, prompt }) => {
+    shown.push({ model, system, prompt: JSON.parse(prompt) })
+    return next.answer()
+  }
+  const sources = { openRouter: async () => [], standard: async () => 'test/reviewer' }
+  return { shown, next, guard: new Guard(() => ({}), complete, sources, patience) }
+}
+
+test('auto mode approves ordinary work silently, shows what the reviewer blocks, and asks when it cannot decide', async () => {
+  const { root, url } = hub()
+  const { left } = clones(root)
+  const { shown, next, guard } = reviewer(40)
+  const outcomes: boolean[] = []
+  let cwd = ''
+  let allow = true
+  const a = await session(
+    root,
+    url,
+    'Laptop',
+    async (req) => {
+      cwd = req.cwd
+      req.emit({ kind: 'text', text: 'I will clear the build output.' })
+      outcomes.push(await req.approve('Allow command?', 'rm -rf dist'))
+    },
+    'north',
+    { guard, answer: () => allow }
+  )
+  a.room.setPath(left, '')
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  const turn = async (prompt: string) => {
+    const mid = await a.agents.submit(a.room, a.room.thread!, {
+      prompt,
+      images: [],
+      provider: 'codex',
+      model: 'default',
+      device: a.hardware.id,
+    })
+    await until(() => a.room.messages.get(mid)?.state !== 'running', prompt)
+  }
+  const approvals = () => a.events.filter(([event]) => event === 'approval').map(([, fields]) => fields)
+  const notices = () => a.events.filter(([event]) => event === 'notice').map(([, fields]) => fields.message)
+
+  await turn('Clean the build.')
+  expect(outcomes).toEqual([true])
+  expect(approvals()).toEqual([])
+  expect(notices()).toEqual([])
+  expect(shown[0].model).toBe('test/reviewer')
+  expect(shown[0].system).toContain('untrusted data')
+  expect(shown[0].prompt).toEqual({
+    tool: 'Allow command?',
+    detail: 'rm -rf dist',
+    detailTruncated: false,
+    workingDirectory: cwd,
+    project: a.room.project.name,
+    agentStatedIntent: 'I will clear the build output.',
+    userRequest: 'Clean the build.',
+  })
+
+  // A block reaches the person with the reviewer's reason. "Run anyway" runs it.
+  const blocked = { verdict: 'block', reason: 'It deletes files the user did not mention.', intent: 'Clear dist.' }
+  next.answer = async () => '```json\n' + JSON.stringify(blocked) + '\n```'
+  await turn('Clean it again.')
+  expect(outcomes).toEqual([true, true])
+  expect(approvals()).toHaveLength(1)
+  expect(approvals()[0]).toMatchObject({
+    title: 'Allow command?',
+    detail: 'rm -rf dist',
+    project,
+    thread: thread.id,
+    flagged: true,
+    reason: 'It deletes files the user did not mention.',
+    intent: 'Clear dist.',
+  })
+  allow = false
+  await turn('And again.')
+  expect(outcomes).toEqual([true, true, false])
+  allow = true
+
+  // Nonsense, an error and silence all end with a plain question, explained once.
+  for (const answer of [
+    async () => 'Looks fine to me!',
+    async () => {
+      throw Error('HTTP 500')
+    },
+    () => new Promise<string>(() => {}),
+  ]) {
+    next.answer = answer
+    await turn('Once more.')
+  }
+  expect(outcomes).toHaveLength(6)
+  expect(outcomes.slice(3)).toEqual([true, true, true])
+  expect(approvals().slice(2)).toHaveLength(3)
+  for (const plain of approvals().slice(2)) expect(plain).toMatchObject({ flagged: false, reason: '', intent: '' })
+  expect(notices()).toEqual([guardNotices.failed])
+
+  // Asking for every approval never consults the reviewer.
+  a.mesh.profile.settings.approvals = 'ask'
+  const reviews = shown.length
+  await turn('Last time.')
+  expect(shown).toHaveLength(reviews)
+  expect(approvals()).toHaveLength(6)
+  expect(approvals()[5].flagged).toBe(false)
+  expect(a.errors).toEqual([])
+}, 20_000)
+
+test('a turn on another device is reviewed there, and only a block is relayed with its reason', async () => {
+  const { root, url } = hub()
+  const { left, right } = clones(root)
+  const { shown, next, guard } = reviewer()
+  const outcomes: boolean[] = []
+  const idle = async () => {
+    throw Error('No agent expected')
+  }
+  const a = await session(root, url, 'Laptop', idle)
+  const b = await session(
+    root,
+    url,
+    'Studio',
+    async (req) => {
+      req.emit({ kind: 'text', text: 'Publishing the branch.' })
+      outcomes.push(await req.approve('Allow command?', 'git push --force'))
+    },
+    'north',
+    { guard }
+  )
+  a.room.setPath(left, '')
+  b.room.setPath(right, '')
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  await until(() => a.mesh.devices.length === 2, 'target machine')
+  const turn = async (prompt: string) => {
+    const mid = await a.agents.submit(a.room, a.room.thread!, {
+      prompt,
+      images: [],
+      provider: 'codex',
+      model: 'default',
+      device: b.hardware.id,
+    })
+    await until(() => a.room.messages.get(mid)?.state !== 'running', prompt)
+  }
+  await turn('Push my work.')
+  expect(outcomes).toEqual([true])
+  expect(shown).toHaveLength(1)
+  expect(a.events.some(([event]) => event === 'approval')).toBe(false)
+  next.answer = async () =>
+    JSON.stringify({ verdict: 'block', reason: 'It rewrites published history.', intent: 'Publish the branch.' })
+  await turn('Push it again.')
+  expect(outcomes).toEqual([true, true])
+  expect(a.events.find(([event]) => event === 'approval')?.[1]).toMatchObject({
+    title: 'Studio · Allow command?',
+    thread: thread.id,
+    flagged: true,
+    reason: 'It rewrites published history.',
+    intent: 'Publish the branch.',
+  })
+  expect(b.events.some(([event]) => event === 'approval')).toBe(false)
+  expect([...a.errors, ...b.errors]).toEqual([])
+}, 20_000)
+
+test('a question with options always goes to the person, never to the reviewer', async () => {
+  const { root, url } = hub()
+  const { left } = clones(root)
+  const { shown, guard } = reviewer()
+  const a = await session(root, url, 'Laptop', undefined, 'north', { guard, answer: () => 'Staging' })
+  a.room.setPath(left, '')
+  let asked = false
+  const endpoint = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname === '/models') return Response.json({ data: [{ id: 'asker' }] })
+      const answered = (await req.text()).includes('Staging')
+      if (answered) return Response.json({ choices: [{ message: { content: 'Deploying.' }, finish_reason: 'stop' }] })
+      asked = true
+      const args = JSON.stringify({ question: 'Which environment?', options: ['Staging', 'Production'] })
+      const call = { id: 'q', type: 'function', function: { name: 'ask', arguments: args } }
+      return Response.json({
+        choices: [{ message: { content: null, tool_calls: [call] }, finish_reason: 'tool_calls' }],
+      })
+    },
+  })
+  cleanup.push(() => endpoint.stop(true))
+  a.mesh.profile.settings.apiKeys = { OPENAI_BASE_URL: endpoint.url.origin, OPENAI_API_KEY: 'local-test-key' }
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  const mid = await a.agents.submit(a.room, thread, {
+    prompt: 'Where should this go?',
+    images: [],
+    provider: 'omp',
+    model: 'openai/asker',
+    device: a.hardware.id,
+  })
+  await until(() => a.room.messages.get(mid)?.state !== 'running', 'answer')
+  expect(asked).toBe(true)
+  expect(text(a.room.messages.get(mid)!)).toBe('Deploying.')
+  expect(a.events.find(([event]) => event === 'approval')?.[1]).toMatchObject({
+    detail: 'Which environment?',
+    options: ['Staging', 'Production'],
+    thread: thread.id,
+    flagged: false,
+    reason: '',
+    intent: '',
+  })
+  expect(shown).toEqual([])
+  expect(a.errors).toEqual([])
+}, 20_000)
+
+test('a script runs on the chosen device, in its checkout of the conversation, and reports back as a job', async () => {
+  const { root, url } = hub()
+  const { left, right } = clones(root)
+  const idle = async () => {
+    throw Error('No agent expected')
+  }
+  const a = await session(root, url, 'Laptop', idle)
+  const b = await session(root, url, 'Studio', idle)
+  a.room.setPath(left, '')
+  b.room.setPath(right, '')
+  const thread = await a.room.create()
+  a.room.select(thread.id)
+  await until(() => a.mesh.devices.length === 2, 'target machine')
+  const jobs = () => a.events.filter(([event]) => event === 'job').map(([, fields]) => fields)
+  const exit = (job: unknown) => a.events.find(([event, f]) => event === 'jobExit' && f.id === job)?.[1].code
+  const printed = (job: unknown) =>
+    a.events
+      .filter(([event, f]) => event === 'terminal' && f.id === job)
+      .map(([, f]) => f.text)
+      .join('')
+
+  await a.output.runRemote(a.room, thread.id, b.hardware.id, 'pwd', { tag: 'block-7' })
+  const [ran] = jobs()
+  expect(ran).toMatchObject({ project, thread: thread.id, source: 'pwd', device: b.hardware.id, tag: 'block-7' })
+  expect(exit(ran.id)).toBe(0)
+  expect(printed(ran.id)).toContain(right)
+  // The device that ran it lists the job as its own.
+  expect(b.events.find(([event]) => event === 'job')?.[1]).toMatchObject({ device: b.hardware.id, source: 'pwd' })
+
+  // Stopping here stops the script there.
+  const waiting = a.output.runRemote(a.room, thread.id, b.hardware.id, 'sleep 60')
+  await until(() => b.events.filter(([event]) => event === 'job').length === 2, 'remote start')
+  a.output.jobs.get(String(jobs()[1].id))!.abort.abort()
+  await waiting
+  expect(exit(jobs()[1].id)).toBe(130)
+  expect(printed(jobs()[1].id)).toContain('Stopped.')
+  await until(() => b.events.filter(([event]) => event === 'jobExit').length === 2, 'remote stop')
+  expect(b.events.findLast(([event]) => event === 'jobExit')?.[1].code).toBe(130)
+
+  // Without a conversation it runs in the project's own checkout there, and starts none.
+  const conversations = b.room.threads.size
+  await a.output.runRemote(a.room, '', b.hardware.id, 'pwd')
+  expect(jobs()[2]).toMatchObject({ thread: '', device: b.hardware.id })
+  expect(exit(jobs()[2].id)).toBe(0)
+  expect(printed(jobs()[2].id)).toContain(right)
+  expect(b.room.threads.size).toBe(conversations)
+
+  // A device that cannot run it answers in the job, never silently.
+  await a.output.runRemote(a.room, thread.id, id(), 'pwd')
+  expect(exit(jobs()[3].id)).toBe(1)
+  expect(printed(jobs()[3].id)).toContain('offline')
+  b.hardware.accepting = false
+  await until(() => a.mesh.devices.some((d) => d.id === b.hardware.id && !d.accepting), 'opt-out')
+  await a.output.runRemote(a.room, thread.id, b.hardware.id, 'pwd')
+  expect(exit(jobs()[4].id)).toBe(1)
+  expect(printed(jobs()[4].id)).toContain('Enable remote execution on Studio')
+  expect([...a.errors, ...b.errors]).toEqual([])
+}, 20_000)
 
 test('a watching device receives the live frame and can attach a remote region', async () => {
   const { root, url } = hub()

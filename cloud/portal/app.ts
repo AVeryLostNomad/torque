@@ -211,6 +211,14 @@ function lastSeen(time: HTMLTimeElement, stamp: number) {
   time.textContent = 'Last seen ' + ago
 }
 
+// The app's names for each harness; app.css gives each its light.
+const harnesses: Record<Hardware['providers'][number], string> = {
+  codex: 'ChatGPT',
+  claude: 'Claude',
+  agy: 'Antigravity',
+  omp: 'Torque',
+}
+
 function deviceCard(device: Hardware, existing?: HTMLElement) {
   const template = el<HTMLTemplateElement>('device-template')
   const card = existing ?? (template.content.firstElementChild!.cloneNode(true) as HTMLElement)
@@ -223,6 +231,15 @@ function deviceCard(device: Hardware, existing?: HTMLElement) {
     `${device.memoryGB} GB RAM`,
   ].filter(Boolean).join(' · ')
   card.querySelector('.gpu')!.textContent = device.gpu
+  card.querySelector('.harnesses')!.replaceChildren(
+    ...device.providers.map((provider) => {
+      const badge = document.createElement('span')
+      badge.className = 'harness'
+      badge.dataset.provider = provider
+      badge.textContent = harnesses[provider]
+      return badge
+    })
+  )
   const remote = card.querySelector('.remote')!
   remote.textContent = `Remote execution ${device.accepting ? 'allowed' : 'off'}`
   remote.classList.toggle('enabled', device.accepting)

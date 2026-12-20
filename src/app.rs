@@ -1,21 +1,25 @@
 mod boards;
+mod caret;
 mod chat;
 mod chrome;
 mod composer;
+mod editor;
 mod fields;
 mod fuzzy;
 mod inspector;
 mod preview;
 mod settings;
+mod terminal;
 
 use crate::{
     NewConversation, OpenProject, Preferences, SearchProjects, Terminal, ToggleRail,
     bridge::Bridge, model::*, style::*,
 };
+use editor::{AtomKind, Document, EditorEvent, RichEditor};
 use fields::Fields;
 use gpui::{
     component::{
-        input::{InlineToken, InputContent, InputEvent, Textarea, TextareaState},
+        input::{InputEvent, Textarea, TextareaState},
         text::TextView,
     },
     prelude::FluentBuilder as _,
@@ -25,7 +29,9 @@ use inspector::{Files, GitView, Vault};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
+    rc::Rc,
     time::Duration,
 };
 
@@ -36,7 +42,6 @@ enum Panel {
     Files,
     Source,
     Boards,
-    Terminal,
     Preview,
     Environment,
     People,
@@ -48,7 +53,6 @@ impl Panel {
             Self::Files => "Files",
             Self::Source => "Source control",
             Self::Boards => "GitHub Projects",
-            Self::Terminal => "Terminal",
             Self::Preview => "Live preview",
             Self::Environment => "Environment",
             Self::People => "Project access",
@@ -61,7 +65,6 @@ impl Panel {
             Self::Files => "files",
             Self::Source => "git-branch",
             Self::Boards => "columns-3",
-            Self::Terminal => "square-terminal",
             Self::Preview => "monitor-play",
             Self::Environment => "key-round",
             Self::People => "users",
@@ -86,6 +89,11 @@ enum Popup {
     Add,
     Project,
     Group,
+    // Header switchers.
+    Projects,
+    Chats,
+    // Where an Executable Block or the terminal runs. `Torque::menu` names the block.
+    Runner,
 }
 impl Popup {
     fn composer(self) -> bool {
@@ -100,6 +108,13 @@ struct Prefs {
     collapsed: Vec<String>,
     folded: Vec<String>,
     colors: HashMap<String, String>,
+    /// Starred models, as `provider:model`.
+    favorites: Vec<String>,
+    /// The sidebar shows only project tiles.
+    slim: bool,
+    /// Closing the window quits instead of leaving Torque in the tray.
+    quit_on_close: bool,
+    terminal_height: f32,
 }
 /// A sent turn shown before the engine has stored it.
 struct Outgoing {
@@ -141,30 +156,50 @@ struct Account {
     also_github: bool,
     login_code: Option<(String, String)>,
     tab: usize,
+    /// The list of integrations that can still be added is open.
+    adding: bool,
+    /// The integration whose fields are being filled in.
+    setup: Option<String>,
+    /// The native CLI whose binary and profile are being edited.
+    harness: Option<String>,
+    /// The model role being assigned.
+    routing: Option<String>,
 }
 #[derive(Default)]
 struct Console {
     jobs: Vec<Job>,
-    active: String,
     script_id: String,
-    shell: usize,
-    compiled: Option<String>,
+    /// Commands run from the prompt, oldest first, and the one recalled with ↑.
+    history: Vec<String>,
+    recall: Option<usize>,
+    /// Where the prompt runs; empty for this device.
+    device: String,
+    /// The prompt's next change comes from recalling history, not from typing.
+    recalled: bool,
+    saving: bool,
+    resizing: bool,
     scroll: ScrollHandle,
+}
+/// What an Executable Block in a message has been told to do.
+#[derive(Default)]
+struct Block {
+    device: String,
+    job: String,
 }
 #[derive(Default)]
 struct Draft {
-    content: Option<InputContent>,
+    document: Document,
     pictures: HashMap<String, Photo>,
 }
 struct Composer {
-    field: Entity<TextareaState>,
+    field: Entity<RichEditor>,
     drafts: HashMap<String, Draft>,
     pictures: HashMap<String, Photo>,
     next: u64,
     provider: String,
     model: String,
     // Every harness's models on `catalog_device`, loaded once and kept warm.
-    catalog: HashMap<String, Vec<String>>,
+    catalog: HashMap<String, Vec<ModelRow>>,
     catalog_device: String,
     device: String,
     choice: usize,
@@ -181,8 +216,24 @@ pub struct Torque {
     threads: HashMap<String, Vec<Thread>>,
     messages: Vec<Message>,
     ready: bool,
-    rail: bool,
     prefs: Option<Prefs>,
+    // The terminal docked under the conversation.
+    dock: bool,
+    dock_height: f32,
+    release: Option<Release>,
+    // The release whose banner was dismissed.
+    skipped: String,
+    blocks: HashMap<String, Block>,
+    // Where the header's breadcrumbs sit, so their menus open under them.
+    crumbs: Rc<Cell<(f32, f32)>>,
+    // The switcher being shown or fading out, and its highlighted row.
+    shown_switch: Popup,
+    pick: usize,
+    // Outlives `release` so the banner can fold away.
+    last_release: Option<Release>,
+    // Read by the window's close handler, which outlives any borrow of this view.
+    stay: Rc<Cell<bool>>,
+    caret: Rc<caret::Caret>,
     more: HashSet<String>,
     menu: String,
     panel: Panel,
@@ -246,6 +297,16 @@ impl Torque {
         window.focus(&focus, cx);
         let fields = Fields::new(window, cx);
         let composer = Composer::new(window, cx);
+        // Closing the window leaves Torque running, so this device stays
+        // reachable for delegated work. Quit ends it.
+        let stay = Rc::new(Cell::new(crate::tray::available()));
+        let keep = stay.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            if keep.get() {
+                crate::tray::hide(window, cx);
+            }
+            !keep.get()
+        });
         cx.on_release(|this, _| {
             if let Some(bridge) = &this.bridge {
                 bridge.send(json!({"op":"quit"}));
@@ -263,8 +324,18 @@ impl Torque {
             threads: HashMap::new(),
             messages: vec![],
             ready: false,
-            rail: true,
             prefs: None,
+            dock: false,
+            dock_height: 0.,
+            release: None,
+            skipped: String::new(),
+            blocks: HashMap::new(),
+            crumbs: Rc::new(Cell::new((0., 0.))),
+            shown_switch: Popup::None,
+            pick: 0,
+            last_release: None,
+            stay,
+            caret: Rc::default(),
             more: HashSet::new(),
             menu: String::new(),
             panel: Panel::Closed,
@@ -314,8 +385,18 @@ impl Torque {
     fn update_prefs(&mut self, change: impl FnOnce(&mut Prefs), cx: &mut Context<Self>) {
         let prefs = self.prefs.get_or_insert_default();
         change(prefs);
+        self.stay
+            .set(crate::tray::available() && !prefs.quit_on_close);
         let value = json!(prefs);
         self.issue(json!({"op":"ui","value":value}), cx);
+    }
+    /// The approval or question waiting on the open conversation, if any.
+    /// One the engine could not place counts as belonging here.
+    fn waiting(&self) -> Option<&Approval> {
+        self.approvals.iter().find(|a| {
+            a.thread.is_empty()
+                || a.thread == self.workspace.thread && a.project == self.workspace.project
+        })
     }
     fn set_popup(&mut self, popup: Popup, cx: &mut Context<Self>) {
         self.popup = popup;
@@ -331,7 +412,7 @@ impl Torque {
         let op = value["op"].as_str().unwrap_or_default().to_owned();
         if !matches!(
             op.as_str(),
-            "watch" | "interact" | "approve" | "stopJob" | "ui"
+            "watch" | "interact" | "approve" | "stopJob" | "ui" | "run"
         ) {
             self.sequence += 1;
             value["ticket"] = json!(self.sequence);
@@ -445,7 +526,10 @@ impl Torque {
                     self.fields.set("hub", state.hub.clone(), window, cx);
                 }
                 if self.prefs.is_none() {
-                    self.prefs = Some(serde_json::from_value(state.ui.clone()).unwrap_or_default());
+                    let prefs: Prefs = serde_json::from_value(state.ui.clone()).unwrap_or_default();
+                    self.stay
+                        .set(crate::tray::available() && !prefs.quit_on_close);
+                    self.prefs = Some(prefs);
                 }
                 self.workspace = state;
                 self.ready = true;
@@ -462,7 +546,11 @@ impl Torque {
                     self.issue(json!({"op":"models","device":executor}), cx);
                 }
                 if (moved || checkout_changed) && !self.workspace.project.is_empty() {
-                    if moved && self.panel == Panel::Closed {
+                    // Not while a command is being typed in the terminal.
+                    if moved
+                        && self.panel == Panel::Closed
+                        && !self.fields.script.focus_handle(cx).is_focused(window)
+                    {
                         self.composer.field.update(cx, |s, cx| s.focus(window, cx));
                     }
                     self.load_panel(self.panel, window, cx);
@@ -598,28 +686,58 @@ impl Torque {
             } if self.composer.catalog_device == device => {
                 self.composer.catalog.insert(provider, models);
             }
-            Event::Compiled { script } => self.console.compiled = Some(script),
+            Event::Update { release } => {
+                if release.state == "failed" && self.release.is_some() {
+                    self.notify(
+                        format!("Update to {} failed. {}", release.version, release.message),
+                        true,
+                        cx,
+                    );
+                }
+                self.release = (release.state != "current").then_some(release);
+            }
+            Event::Restart => cx.quit(),
+            // The language reference reads best where commands are typed.
+            Event::Compiled { script } => {
+                self.console.jobs.retain(|j| j.id != "reference");
+                self.console.jobs.push(Job {
+                    id: "reference".into(),
+                    project: self.workspace.project.clone(),
+                    thread: self.workspace.thread.clone(),
+                    source: "Torque Script reference".into(),
+                    device: String::new(),
+                    text: script,
+                    exit: Some(0),
+                });
+                self.dock = true;
+                self.console.scroll.scroll_to_bottom();
+            }
             Event::Job {
                 id,
                 project,
                 thread,
                 source,
+                device,
+                tag,
             } => {
-                if self.console.jobs.len() >= 12
+                if self.console.jobs.len() >= 24
                     && let Some(i) = self.console.jobs.iter().position(|j| j.exit.is_some())
                 {
                     self.console.jobs.remove(i);
                 }
-                self.console.active = id.clone();
-                self.console.compiled = None;
+                if let Some(block) = self.blocks.get_mut(&tag) {
+                    block.job.clone_from(&id);
+                }
                 self.console.jobs.push(Job {
                     id,
                     project,
                     thread,
                     source,
+                    device,
                     text: String::new(),
                     exit: None,
                 });
+                self.console.scroll.scroll_to_bottom();
             }
             Event::Terminal { id, text } => {
                 if let Some(job) = self.console.jobs.iter_mut().find(|j| j.id == id) {
@@ -628,9 +746,7 @@ impl Torque {
                         job.text
                             .drain(..job.text.ceil_char_boundary(job.text.len() - 200_000));
                     }
-                    if self.console.active == id {
-                        self.console.scroll.scroll_to_bottom()
-                    }
+                    self.console.scroll.scroll_to_bottom()
                 }
             }
             Event::JobExit { id, code } => {
@@ -643,16 +759,31 @@ impl Torque {
                 title,
                 detail,
                 options,
-            } => self.approvals.push_back(Approval {
-                id,
-                title,
-                detail,
-                options,
-            }),
+                project: p,
+                thread: t,
+                flagged,
+                reason,
+                intent,
+            } => {
+                self.approvals.push_back(Approval {
+                    id,
+                    title,
+                    detail,
+                    options,
+                    project: p,
+                    thread: t,
+                    flagged,
+                    reason,
+                    intent,
+                });
+                // The card is the last thing in the conversation it belongs to.
+                if self.waiting().is_some() {
+                    self.chat_scroll.scroll_to_bottom()
+                }
+            }
             Event::ApprovalClosed { id } => {
                 if self
-                    .approvals
-                    .front()
+                    .waiting()
                     .is_some_and(|a| a.id == id && a.options.is_some())
                 {
                     self.fields.set("answer", "", window, cx);
@@ -673,6 +804,8 @@ impl Torque {
                 self.composer.outgoing = None;
                 self.composer.drafts.clear();
                 self.console = Console::default();
+                self.blocks.clear();
+                self.account = Account::default();
                 self.fields = Fields::new(window, cx);
                 self.fields
                     .set("device", self.workspace.hardware.name.clone(), window, cx);
@@ -682,7 +815,7 @@ impl Torque {
                     .set("hub", self.workspace.hub.clone(), window, cx);
                 self.composer
                     .field
-                    .update(cx, |s, cx| s.set_value("", window, cx));
+                    .update(cx, |s, cx| s.set_text("", window, cx));
                 self.composer.pictures.clear();
                 self.composer.submitted = None;
                 self.reset_checkout(window, cx);
@@ -733,7 +866,6 @@ impl Torque {
             Panel::Boards if self.project().is_some_and(|p| p.repo.is_some()) => {
                 self.issue(json!({"op":"boards"}), cx)
             }
-            Panel::Terminal => self.fields.script.update(cx, |f, cx| f.focus(window, cx)),
             Panel::Preview => self.issue(json!({"op":"watch","enabled":true}), cx),
             Panel::People
                 if self.workspace.connected && self.project().is_some_and(|p| !p.local) =>
@@ -763,15 +895,19 @@ impl Torque {
             "folder" => self.issue(json!({"op":"add","path":self.fields.get("folder",cx)}), cx),
             "answer" => {
                 let answer = self.fields.get("answer", cx);
-                if let Some(a) = self.approvals.front()
+                if let Some(a) = self.waiting()
                     && a.options.is_some()
                     && !answer.trim().is_empty()
                 {
                     self.issue(json!({"op":"approve","id":a.id,"answer":answer}), cx)
                 }
             }
-            "apiKey" => self.save_provider_setting(window, cx),
-            "keyName" => self.fields.focus("apiKey", window, cx),
+            "f0" | "f1" | "f2" | "f3" | "f4" | "f5" => self.save_integration(window, cx),
+            "integration" => self.first_integration(window, cx),
+            "roleModel" => self.save_role(window, cx),
+            "harnessBinary" | "harnessProfile" => self.save_harness(window, cx),
+            "switch" => self.switch_first(window, cx),
+            "action" => self.save_action(window, cx),
             "search" => {
                 if let Some(p) = self.sidebar_projects(cx).first() {
                     self.issue(json!({"op":"project","id":p.id}), cx)

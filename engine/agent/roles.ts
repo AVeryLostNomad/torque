@@ -1,7 +1,8 @@
 import type { DirectRequest } from './contracts.ts'
 import type { Controls } from './loop/controls.ts'
 
-export const roleName = /^MODEL_(?:DEFAULT|CHAT|PLAN|REVIEW|VISION|ADVISOR|TASK|FAST|DEEP|COMPACT|FALLBACK)$/
+// GUARD reviews tool approvals in auto mode; it never runs a turn.
+export const roleName = /^MODEL_(?:DEFAULT|CHAT|PLAN|REVIEW|VISION|ADVISOR|TASK|FAST|DEEP|COMPACT|FALLBACK|GUARD)$/
 
 export function publicSetting(name: string) {
   return (

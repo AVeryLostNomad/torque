@@ -1,11 +1,11 @@
 use super::*;
-use gpui::component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
 
 #[derive(Clone, Copy)]
 enum Command {
     Prefix,
     Picker(Popup),
     Panel(Panel),
+    Terminal,
     New,
     Clear,
     Attach,
@@ -110,7 +110,7 @@ const COMMANDS: &[Shortcut] = &[
         "/terminal",
         "Open terminal",
         "square-terminal",
-        Command::Panel(Panel::Terminal),
+        Command::Terminal,
     ),
     (
         "/files",
@@ -163,8 +163,13 @@ enum Pick {
     Mention(Box<Suggestion>),
     Device(usize),
     Settings(usize),
-    // `model` is "default" for the harness's own choice.
-    Model { provider: String, model: String },
+    // `model` is "default" for the harness's own choice. `starred` rows are
+    // the copies listed under Favorites.
+    Model {
+        provider: String,
+        model: String,
+        starred: bool,
+    },
     CustomModel,
 }
 /// One row of a menu: a caption above a section, or a choice by index.
@@ -187,7 +192,7 @@ fn section(provider: &str, model: &str) -> String {
         _ => provider_label(provider).into(),
     }
 }
-/// What a model is called inside its section.
+/// What a model is called inside its section when the harness gave it no name.
 fn model_title(provider: &str, model: &str) -> String {
     if model == "default" {
         return format!("{} default", provider_label(provider));
@@ -196,6 +201,9 @@ fn model_title(provider: &str, model: &str) -> String {
         ("omp", Some((_, id))) => id.into(),
         _ => model.into(),
     }
+}
+fn favorite_key(provider: &str, model: &str) -> String {
+    format!("{provider}:{model}")
 }
 
 struct Suggestion {
@@ -207,29 +215,80 @@ struct Suggestion {
 impl Composer {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Torque>) -> Self {
         let field = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 9)
-                .submit_on_enter(true)
+            RichEditor::new(window, cx)
+                .rows(2, 9)
+                .font(".SystemUIFont", px(15.5), px(24.))
+                .mono_font(MONO)
+                .name("Message")
                 .placeholder("Ask anything · / for commands · @ for context")
+        });
+        // Both hooks run while the editor is mid-event: anything that edits
+        // it back is deferred to the end of that event.
+        let owner = cx.weak_entity();
+        let (viewer, menu) = (owner.clone(), owner.clone());
+        field.update(cx, |field, _| {
+            // While a menu is open, the arrows, Tab, Enter and Escape drive it.
+            field.intercept(move |key, window, cx| {
+                menu.update(cx, |this, cx| this.picker_key(key, window, cx))
+                    .unwrap_or(false)
+            });
+            field.on_paste(move |item, window, cx| {
+                let mut accepted = false;
+                for part in item.entries() {
+                    match part {
+                        ClipboardEntry::Image(image) => {
+                            let (bytes, owner) = (image.bytes.clone(), owner.clone());
+                            accepted = true;
+                            window.defer(cx, move |window, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    match Photo::from_bytes("Clipboard".into(), bytes) {
+                                        Ok(photo) => this.attach(photo, window, cx),
+                                        Err(error) => this.notify(error.to_string(), true, cx),
+                                    }
+                                });
+                            });
+                        }
+                        ClipboardEntry::ExternalPaths(paths) => {
+                            for path in paths.paths() {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.issue(json!({"op":"attach","path":path}), cx)
+                                });
+                            }
+                            accepted = true;
+                        }
+                        _ => {}
+                    }
+                }
+                accepted
+            });
+            field.on_atom_click(move |atom, _, cx| {
+                let id = atom.id.clone();
+                let _ = viewer.update(cx, |this, cx| {
+                    if let Some(photo) = this.composer.pictures.get(id.as_ref()) {
+                        this.zoom = Some(photo.clone());
+                        cx.notify()
+                    }
+                });
+            });
         });
         cx.subscribe_in(
             &field,
             window,
             |this, field, event, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => {
-                    if !this.picker_key("enter", window, cx) {
-                        this.submit(window, cx)
-                    }
-                }
-                InputEvent::Change => {
+                EditorEvent::Submit => this.submit(window, cx),
+                EditorEvent::Change => {
                     let field = field.read(cx);
+                    // A picture deleted from the text is no longer attached.
+                    let atoms = field.atoms();
+                    this.composer
+                        .pictures
+                        .retain(|id, _| atoms.iter().any(|atom| atom.id.as_ref() == id));
                     let mention = mention_range(field).is_some();
-                    let command =
-                        slash_query(&field.value(), field.cursor()).is_some_and(|query| {
-                            commands(query, this.composer.provider == "omp")
-                                .next()
-                                .is_some()
-                        });
+                    let command = slash_query(field.text(), field.cursor()).is_some_and(|query| {
+                        commands(query, this.composer.provider == "omp")
+                            .next()
+                            .is_some()
+                    });
                     if mention || command {
                         this.popup = Popup::Mention;
                         this.shown_popup = Popup::Mention;
@@ -266,14 +325,14 @@ impl Composer {
         }
     }
 }
-fn mention_range(field: &TextareaState) -> Option<std::ops::Range<usize>> {
-    let text = field.value();
+fn mention_range(field: &RichEditor) -> Option<std::ops::Range<usize>> {
+    let text = field.text();
     let end = field.cursor();
     let prefix = text.get(..end)?;
     let start = prefix.rfind('@')?;
     if start > 0 && !prefix[..start].ends_with(char::is_whitespace)
         || prefix[start..].contains(char::is_whitespace)
-        || field.tokens().iter().any(|t| t.range().contains(&start))
+        || field.atoms().iter().any(|a| a.range.contains(&start))
     {
         return None;
     }
@@ -302,22 +361,13 @@ impl Torque {
         {
             return;
         }
-        let content = self.composer.field.read(cx).content();
+        let document = self.composer.field.read(cx).document();
         let mut pictures = std::mem::take(&mut self.composer.pictures);
-        if !content.text().is_empty() {
-            pictures.retain(|id, _| {
-                content
-                    .tokens()
-                    .iter()
-                    .any(|t| t.token().id().as_ref() == id)
-            });
-            self.composer.drafts.insert(
-                current,
-                Draft {
-                    content: Some(content),
-                    pictures,
-                },
-            );
+        if !document.text.is_empty() {
+            pictures.retain(|id, _| document.atoms.iter().any(|a| a.id.as_ref() == id));
+            self.composer
+                .drafts
+                .insert(current, Draft { document, pictures });
         }
         let draft = self
             .composer
@@ -326,11 +376,7 @@ impl Torque {
             .unwrap_or_default();
         self.composer.pictures = draft.pictures;
         self.composer.field.update(cx, |field, cx| {
-            field.set_value(
-                draft.content.unwrap_or_else(|| InputContent::new("")),
-                window,
-                cx,
-            )
+            field.set_document(draft.document, window, cx)
         });
     }
     pub(super) fn sent(
@@ -345,11 +391,11 @@ impl Torque {
             self.composer.drafts.remove(&from);
             if project == self.workspace.project
                 && thread == self.workspace.thread
-                && self.composer.field.read(cx).value().as_ref() == prompt
+                && self.composer.field.read(cx).text() == prompt
             {
                 self.composer
                     .field
-                    .update(cx, |s, cx| s.set_value("", window, cx));
+                    .update(cx, |s, cx| s.set_text("", window, cx));
                 self.composer.pictures.clear();
             }
         }
@@ -362,9 +408,9 @@ impl Torque {
             .composer
             .field
             .read(cx)
-            .tokens()
+            .atoms()
             .iter()
-            .filter(|t| t.token().id().starts_with("photo-"))
+            .filter(|a| a.id.starts_with("photo-"))
             .count()
             >= 12
         {
@@ -374,17 +420,25 @@ impl Torque {
         self.composer.next += 1;
         let name = format!("Image {}", self.composer.next);
         let key = format!("photo-{}", self.composer.next);
-        let token = InlineToken::new(key.clone(), format!("[{name}]")).with_label(name);
-        let result = self.composer.field.update(cx, |field, cx| {
-            field.replace_with_token(token, window, cx)?;
-            field.insert(" ", window, cx);
+        // The picture itself is shown in the message box; `[Image N]` is what
+        // the prompt says in its place.
+        let kind = AtomKind::Image {
+            source: photo.source.clone(),
+            width: photo.width,
+            height: photo.height,
+        };
+        self.composer.field.update(cx, |field, cx| {
+            field.insert_atom(
+                None,
+                key.clone(),
+                &format!("[{name}]"),
+                name,
+                kind,
+                window,
+                cx,
+            );
             field.focus(window, cx);
-            Ok::<_, gpui::component::input::InlineTokenError>(())
         });
-        if let Err(err) = result {
-            self.notify(err.to_string(), true, cx);
-            return;
-        }
         self.composer.pictures.insert(key, photo);
         cx.notify();
     }
@@ -393,7 +447,7 @@ impl Torque {
         let Some(range) = mention_range(input) else {
             return vec![];
         };
-        let needle = input.value()[range.start + 1..range.end].to_lowercase();
+        let needle = input.text()[range.start + 1..range.end].to_lowercase();
         let mut choices = Vec::new();
         let mut add = |value: String, label: String, detail: String, icon: &'static str| {
             if choices.len() < 9
@@ -472,17 +526,20 @@ impl Torque {
         let Some(range) = mention_range(self.composer.field.read(cx)) else {
             return;
         };
-        let value = SharedString::from(s.value.clone());
-        let token = InlineToken::new(value.clone(), value).with_label(short(&s.label, 38));
-        let result = self.composer.field.update(cx, |field, cx| {
-            field.replace_range_with_token(range, token, window, cx)?;
+        let label = short(&s.label, 38);
+        self.composer.field.update(cx, |field, cx| {
+            field.insert_atom(
+                Some(range),
+                s.value.clone(),
+                &s.value,
+                label,
+                AtomKind::Chip,
+                window,
+                cx,
+            );
             field.insert(" ", window, cx);
             field.focus(window, cx);
-            Ok::<_, gpui::component::input::InlineTokenError>(())
         });
-        if let Err(e) = result {
-            self.notify(e.to_string(), true, cx)
-        }
         self.popup = Popup::None;
         cx.notify();
     }
@@ -495,12 +552,12 @@ impl Torque {
         self.popup = Popup::None;
         let clear = matches!(action, Command::Clear);
         self.composer.field.update(cx, |field, cx| {
-            let text = field.value();
+            let text = field.text().to_owned();
             let end = field.cursor();
             let typed = slash_query(&text, end).is_some_and(|query| name.starts_with(query));
             let prefix = matches!(action, Command::Prefix);
             if clear || !prefix && (text.trim() == name || typed && text[end..].trim().is_empty()) {
-                field.set_value("", w, cx);
+                field.set_text("", w, cx);
             } else if prefix || typed {
                 let end = if typed {
                     end + usize::from(text[end..].starts_with(' '))
@@ -508,7 +565,6 @@ impl Torque {
                     0
                 };
                 // Replace just the query. Reconstructing the value loses image and mention spans.
-                field.set_selected_range(0..end, cx);
                 if prefix {
                     let mut insert = name.to_owned();
                     if name != "/skill:" {
@@ -522,10 +578,10 @@ impl Torque {
                             _ => {}
                         }
                     }
-                    field.replace(insert, w, cx);
-                    field.set_selected_range(cursor..cursor, cx);
+                    field.replace_range(0..end, &insert, w, cx);
+                    field.select(cursor..cursor, cx);
                 } else {
-                    field.replace("", w, cx);
+                    field.replace_range(0..end, "", w, cx);
                 }
             }
             field.focus(w, cx);
@@ -534,10 +590,15 @@ impl Torque {
             Command::Prefix => {}
             Command::Picker(menu) => self.popup(menu, w, cx),
             Command::Panel(panel) => self.open_panel(panel, w, cx),
+            Command::Terminal => {
+                if !self.dock {
+                    self.toggle_dock(w, cx)
+                }
+            }
             Command::Clear => self.composer.pictures.clear(),
             Command::New => self.issue(json!({"op":"new"}), cx),
             Command::Attach => self.choose_path("attach", w, cx),
-            Command::Sidebar => self.rail = !self.rail,
+            Command::Sidebar => self.toggle_slim(cx),
         }
         cx.notify();
     }
@@ -557,7 +618,9 @@ impl Torque {
                 self.account.tab = *tab;
                 return self.open_panel(Panel::Settings, w, cx);
             }
-            Pick::Model { provider, model } => {
+            Pick::Model {
+                provider, model, ..
+            } => {
                 self.composer.provider.clone_from(provider);
                 self.composer.model.clone_from(model);
             }
@@ -610,7 +673,7 @@ impl Torque {
             } else if key == "enter"
                 && let Pick::Command(cmd) = &picks[index]
                 && matches!(cmd.0, "/review" | "/compact")
-                && self.composer.field.read(cx).value().trim() == cmd.0
+                && self.composer.field.read(cx).text().trim() == cmd.0
             {
                 self.submit(w, cx);
             } else {
@@ -624,7 +687,7 @@ impl Torque {
     }
 
     fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let text = self.composer.field.read(cx).value();
+        let text = self.composer.field.read(cx).text().to_owned();
         let command = text.trim();
         if let Some(shortcut) = COMMANDS.iter().find(|(name, _, _, action)| {
             !matches!(action, Command::Prefix)
@@ -640,15 +703,15 @@ impl Torque {
             return;
         }
         let prompt = text.to_string();
-        let images = field
-            .tokens()
+        // In the order they appear in the text, which is how the prompt refers to them.
+        let attached = field
+            .atoms()
             .iter()
-            .filter_map(|span| {
-                self.composer
-                    .pictures
-                    .get(span.token().id().as_ref())
-                    .map(Photo::wire)
-            })
+            .filter_map(|atom| self.composer.pictures.get(atom.id.as_ref()))
+            .collect::<Vec<_>>();
+        let images = attached
+            .iter()
+            .map(|photo| photo.wire())
             .collect::<Vec<_>>();
         if let Some(m) = self.messages.last().filter(|m| m.state == "running") {
             if !self
@@ -682,12 +745,7 @@ impl Torque {
             project: self.workspace.project.clone(),
             thread: self.workspace.thread.clone(),
             prompt: prompt.clone(),
-            pictures: field
-                .tokens()
-                .iter()
-                .filter_map(|span| self.composer.pictures.get(span.token().id().as_ref()))
-                .cloned()
-                .collect(),
+            pictures: attached.into_iter().cloned().collect(),
         });
         self.chat_scroll.scroll_to_bottom();
         self.popup = Popup::None;
@@ -720,7 +778,7 @@ impl Torque {
                 .picks(Popup::Model, cx)
                 .iter()
                 .position(|pick| {
-                    matches!(pick, Pick::Model { provider, model }
+                    matches!(pick, Pick::Model { provider, model, .. }
                         if *provider == self.composer.provider && *model == self.composer.model)
                 })
                 .unwrap_or(0);
@@ -743,16 +801,48 @@ impl Torque {
         }
         &self.workspace.hardware
     }
-    fn usable(&self, device: &Device) -> bool {
+    pub(super) fn usable(&self, device: &Device) -> bool {
         device.id == self.workspace.hardware.id
             || device.online && device.accepting && self.project().is_some_and(|p| !p.local)
+    }
+    /// The name and description a harness gave one of its models.
+    fn model_row(&self, provider: &str, model: &str) -> Option<&ModelRow> {
+        self.composer
+            .catalog
+            .get(provider)?
+            .iter()
+            .find(|row| row.id == model)
+    }
+    /// What the composer and the menu call a model: the harness's own name
+    /// for it ("Opus 5.5") when it has one.
+    fn model_name(&self, provider: &str, model: &str) -> String {
+        match self.model_row(provider, model) {
+            Some(row) if !row.name.is_empty() && row.name != row.id && model != "default" => {
+                row.name.clone()
+            }
+            _ => model_title(provider, model),
+        }
+    }
+    fn toggle_favorite(&mut self, key: String, cx: &mut Context<Self>) {
+        self.update_prefs(
+            |prefs| match prefs.favorites.iter().position(|k| k == &key) {
+                Some(index) => {
+                    prefs.favorites.remove(index);
+                }
+                None => prefs.favorites.push(key),
+            },
+            cx,
+        )
     }
     /// Every model of every installed harness, best match first when searching.
     fn models(&self, cx: &App) -> Vec<Pick> {
         let text = self.fields.get("model", cx);
         let query = fuzzy::query(&text);
         let installed = &self.executor().providers;
-        let fallback = ["default".to_owned()];
+        let fallback = [ModelRow {
+            id: "default".into(),
+            ..Default::default()
+        }];
         let mut found = Vec::new();
         for (rank, provider) in AGENTS.into_iter().enumerate() {
             if provider != "omp" && !installed.iter().any(|p| p == provider) {
@@ -763,14 +853,17 @@ impl Torque {
                 .catalog
                 .get(provider)
                 .map_or(&fallback[..], Vec::as_slice);
-            for (index, model) in models.iter().enumerate() {
+            for (index, row) in models.iter().enumerate() {
+                let model = &row.id;
                 let title = section(provider, model);
                 let key = if query.is_empty() {
                     (0, 0, 0)
                 } else {
-                    // Search what is displayed: the section name, then the id.
+                    // Search what is displayed: the section, the name, then the id.
                     let name = if model == "default" { "default" } else { model };
-                    let Some(score) = query.score(&format!("{title} {provider} {name}")) else {
+                    let Some(score) =
+                        query.score(&format!("{title} {provider} {} {name}", row.name))
+                    else {
                         continue;
                     };
                     (query.tier(model), (score / 10.).round() as i32, model.len())
@@ -789,11 +882,28 @@ impl Torque {
             }
         }
         let mut picks = Vec::with_capacity(found.len() + 2);
+        // Starred models lead the menu, in the order they were starred. While
+        // searching they stay in their sections, where the ranking put them.
+        if query.is_empty() {
+            for key in &self.prefs().favorites {
+                if let Some(entry) = found
+                    .iter()
+                    .find(|entry| &favorite_key(entry.4, entry.5) == key)
+                {
+                    picks.push(Pick::Model {
+                        provider: entry.4.to_owned(),
+                        model: entry.5.clone(),
+                        starred: true,
+                    })
+                }
+            }
+        }
         for name in sections {
             for entry in found.iter().filter(|entry| entry.3 == name) {
                 picks.push(Pick::Model {
                     provider: entry.4.to_owned(),
                     model: entry.5.clone(),
+                    starred: false,
                 })
             }
         }
@@ -819,7 +929,7 @@ impl Torque {
                         .map(|s| Pick::Mention(Box::new(s)))
                         .collect()
                 } else {
-                    let text = field.value();
+                    let text = field.text();
                     let query = if field.cursor() == 0 {
                         "/"
                     } else if let Some(query) = slash_query(&text, field.cursor()) {
@@ -845,10 +955,19 @@ impl Torque {
         let mut lines = Vec::with_capacity(picks.len() + 8);
         let mut last = String::new();
         for (index, pick) in picks.iter().enumerate() {
-            if let Pick::Model { provider, model } = pick {
-                let name = section(provider, model);
+            if let Pick::Model {
+                provider,
+                model,
+                starred,
+            } = pick
+            {
+                let (name, icon) = if *starred {
+                    ("Favorites".to_owned(), String::new())
+                } else {
+                    (section(provider, model), provider.clone())
+                };
                 if name != last {
-                    lines.push(Line::Caption(name.clone(), provider.clone()));
+                    lines.push(Line::Caption(name.clone(), icon));
                     last = name;
                 }
             } else if !last.is_empty() {
@@ -925,18 +1044,35 @@ impl Torque {
                     detail,
                 )
             }
-            Pick::Model { provider, model } => {
+            Pick::Model {
+                provider,
+                model,
+                starred,
+            } => {
                 checked = *provider == self.composer.provider && *model == self.composer.model;
                 tone = provider_tone(provider);
+                let name = self.model_name(provider, model);
+                let row = self.model_row(provider, model);
+                // Show the exact id beside a friendly name, then what it is for.
+                let mut detail = Vec::new();
+                if model != "default" && name != *model && !model.ends_with(&name) {
+                    detail.push(model.clone());
+                }
+                if *starred {
+                    detail.push(section(provider, model));
+                } else if let Some(text) = row.map(|r| &r.detail).filter(|d| !d.is_empty()) {
+                    detail.push(text.clone());
+                } else if model == "default" {
+                    detail.push("Let the harness choose".into());
+                }
                 (
-                    format!("model-{provider}-{model}"),
-                    model_title(provider, model),
+                    format!(
+                        "model-{}{provider}-{model}",
+                        if *starred { "fav-" } else { "" }
+                    ),
+                    name,
                     provider_icon(provider),
-                    if model == "default" {
-                        "Let the harness choose".to_owned()
-                    } else {
-                        String::new()
-                    },
+                    detail.join(" · "),
                 )
             }
             Pick::CustomModel => (
@@ -987,6 +1123,43 @@ impl Torque {
             .when(checked, |item| {
                 item.child(glyph("check", 14.).text_color(rgb(MINT)))
             })
+            .when_some(
+                match pick {
+                    Pick::Model {
+                        provider, model, ..
+                    } => Some(favorite_key(provider, model)),
+                    _ => None,
+                },
+                |item, key| {
+                    let starred = self.prefs().favorites.contains(&key);
+                    let group = SharedString::from(format!("star-{index}"));
+                    // A press on the star must not also choose the model.
+                    item.group(group.clone()).child(
+                        div()
+                            .flex_shrink_0()
+                            .when(!starred, |el| {
+                                el.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                icon_button(
+                                    format!("star-{index}"),
+                                    if starred {
+                                        "Remove from favorites"
+                                    } else {
+                                        "Add to favorites"
+                                    },
+                                    "star",
+                                )
+                                .size(px(26.))
+                                .when(starred, |el| el.text_color(rgb(ACCENT)))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.toggle_favorite(key.clone(), cx),
+                                )),
+                            ),
+                    )
+                },
+            )
             .when(selected && enabled, |item| {
                 item.child(kbd(if command && menu == Popup::Mention {
                     "tab"
@@ -1013,9 +1186,7 @@ impl Torque {
         }
         let width = (width - 24.).min(if menu == Popup::Model { 560. } else { 480. });
         let input = self.composer.field.read(cx);
-        let lines = input
-            .visible_row_range()
-            .map_or(2, |rows| rows.len().clamp(2, 9));
+        let lines = ((input.height().as_f32() / 24.) as usize).clamp(2, 9);
         let height =
             (w.viewport_size().height.as_f32() - TOP - 170. - 24. * lines as f32).clamp(170., 420.);
         let query = match menu {
@@ -1182,91 +1353,13 @@ impl Torque {
     ) -> Div {
         let compact = width < 640.;
         let tiny = width < 520.;
-        let disabled = self.composer.field.read(cx).value().trim().is_empty()
+        let disabled = self.composer.field.read(cx).text().trim().is_empty()
             || self.composer.submitted.is_some();
         let running = self.messages.last().filter(|m| m.state == "running");
         let owned = self
             .thread()
             .and_then(|t| t.agent.as_ref())
             .is_some_and(|a| a.mine);
-        let photos = self
-            .composer
-            .pictures
-            .iter()
-            .map(|(id, p)| (id.clone(), p.source.clone()))
-            .collect::<HashMap<_, _>>();
-        let weak = cx.weak_entity();
-        let field = Textarea::new(&self.composer.field)
-            .aria_label("Message")
-            .appearance(false)
-            .bordered(false)
-            .text_size(px(15.5))
-            .line_height(px(24.))
-            .token(move |ctx, _, _| {
-                if let Some(photo) = photos.get(ctx.token().id().as_ref()) {
-                    row()
-                        .h(ctx.line_height())
-                        .rounded(px(7.))
-                        .overflow_hidden()
-                        .bg(rgba(TINT_STRONG))
-                        .gap(px(5.))
-                        .pr(px(6.))
-                        .child(
-                            img(photo.clone())
-                                .w(px(34.))
-                                .h_full()
-                                .object_fit(ObjectFit::Cover),
-                        )
-                        .child(dim(ctx.token().label().clone()).text_color(rgb(FG)))
-                        .into_any_element()
-                } else {
-                    row()
-                        .h(ctx.line_height())
-                        .px(px(5.))
-                        .rounded(px(6.))
-                        .bg(rgba(0x00e5ff24))
-                        .child(label(format!("@{}", ctx.token().label())).text_color(rgb(CYAN)))
-                        .into_any_element()
-                }
-            })
-            .on_token_click(cx.listener(
-                |this, ev: &gpui::component::input::InlineTokenClickEvent, _, cx| {
-                    if let Some(photo) = this.composer.pictures.get(ev.token().id().as_ref()) {
-                        this.zoom = Some(photo.clone());
-                        cx.notify()
-                    }
-                },
-            ))
-            .on_paste(move |item, w, cx| {
-                let mut accepted = false;
-                for part in item.entries() {
-                    match part {
-                        ClipboardEntry::Image(image) => {
-                            let bytes = image.bytes.clone();
-                            let owner = weak.clone();
-                            accepted = true;
-                            w.defer(cx, move |w, cx| {
-                                let _ = owner.update(cx, |this, cx| {
-                                    match Photo::from_bytes("Clipboard".into(), bytes) {
-                                        Ok(p) => this.attach(p, w, cx),
-                                        Err(e) => this.notify(e.to_string(), true, cx),
-                                    }
-                                });
-                            });
-                        }
-                        ClipboardEntry::ExternalPaths(paths) => {
-                            for path in paths.paths() {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.issue(json!({"op":"attach","path":path}), cx)
-                                });
-                            }
-                            accepted = true;
-                        }
-                        _ => {}
-                    }
-                }
-                accepted
-            });
         let device = self.executor();
         let provider = self.composer.provider.as_str();
         let model = self.composer.model.as_str();
@@ -1281,7 +1374,7 @@ impl Torque {
             .child(
                 ghost("commands", "Commands · /", "slash").on_click(cx.listener(
                     |this, _, w, cx| {
-                        if this.composer.field.read(cx).value().is_empty() {
+                        if this.composer.field.read(cx).is_empty() {
                             this.composer.field.update(cx, |field, cx| {
                                 field.insert("/", w, cx);
                                 field.focus(w, cx);
@@ -1289,7 +1382,7 @@ impl Torque {
                         } else {
                             this.composer
                                 .field
-                                .update(cx, |field, cx| field.set_selected_range(0..0, cx));
+                                .update(cx, |field, cx| field.select(0..0, cx));
                             this.popup(Popup::Mention, w, cx);
                         }
                     },
@@ -1301,7 +1394,7 @@ impl Torque {
                         cx.listener(|this, _, w, cx| {
                             this.composer.field.update(cx, |s, cx| {
                                 let prefix = if s.cursor() > 0
-                                    && !s.value()[..s.cursor()].ends_with(char::is_whitespace)
+                                    && !s.text()[..s.cursor()].ends_with(char::is_whitespace)
                                 {
                                     " @"
                                 } else {
@@ -1337,7 +1430,7 @@ impl Torque {
                         )
                     })
                     .when(model != "default" && !compact, |e| {
-                        let name = model_title(provider, model);
+                        let name = self.model_name(provider, model);
                         e.child(
                             dim(short(name.rsplit('/').next().unwrap_or(&name), 24))
                                 .font_family(MONO)
@@ -1432,25 +1525,6 @@ impl Torque {
         let mut shadows = lift();
         shadows.push(halo(CYAN, 0.3 * focus));
         col()
-            // GPUI dispatches bound input actions before raw key events. Catch them
-            // here so navigation doesn't move the caret or insert a literal tab.
-            .capture_action(cx.listener(|this, _: &MoveUp, w, cx| {
-                this.picker_key("up", w, cx);
-            }))
-            .capture_action(cx.listener(|this, _: &MoveDown, w, cx| {
-                this.picker_key("down", w, cx);
-            }))
-            .capture_action(cx.listener(|this, _: &IndentInline, w, cx| {
-                this.picker_key("tab", w, cx);
-            }))
-            .capture_action(cx.listener(|this, _: &Escape, w, cx| {
-                this.picker_key("escape", w, cx);
-            }))
-            .capture_action(cx.listener(|this, enter: &Enter, w, cx| {
-                if !enter.shift {
-                    this.picker_key("enter", w, cx);
-                }
-            }))
             .w_full()
             .items_center()
             .flex_shrink_0()
@@ -1474,7 +1548,13 @@ impl Torque {
                             .pt(px(2.))
                             .px(px(6.))
                             .pb(px(6.))
-                            .child(div().px(px(13.)).pt(px(12.)).pb(px(6.)).child(field))
+                            .child(
+                                div()
+                                    .px(px(13.))
+                                    .pt(px(12.))
+                                    .pb(px(6.))
+                                    .child(self.composer.field.clone()),
+                            )
                             .child(tools),
                     )
                     .children(self.picker(width, w, cx)),

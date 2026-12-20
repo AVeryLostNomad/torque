@@ -1,7 +1,7 @@
 import { id, type Frame } from './protocol.ts'
 import type { Broadcast, Mesh } from './mesh.ts'
 import type { Room } from './room.ts'
-import type { Inspection, Interaction, Picture, PreviewTarget } from './types.ts'
+import type { Inspection, Interaction, Picture, PreviewTarget, ScriptResult } from './types.ts'
 import * as preview from './preview/index.ts'
 import * as actions from './actions/index.ts'
 
@@ -17,6 +17,8 @@ type Feed = {
   timer?: ReturnType<typeof setInterval>
 }
 type Job = { room: Room; thread: string; abort: AbortController; source: string; output: string; exit?: number }
+// `tag` is the caller's own label for the job, sent back with it.
+type RunOptions = { shell?: actions.Shell; signal?: AbortSignal; tag?: string }
 export class Outputs {
   private feeds = new Map<string, Feed>()
   private remote?: Frame
@@ -156,41 +158,94 @@ export class Outputs {
       )
     }
   }
+  // A job is listed in the terminal of the device that asked for it, named
+  // after the device it runs on.
+  private open(room: Room, thread: string, source: string, device: string, tag = '') {
+    const key = id()
+    const job: Job = { room, thread, source, output: '', abort: new AbortController() }
+    for (const [old, past] of this.jobs) if (this.jobs.size >= 12 && past.exit !== undefined) this.jobs.delete(old)
+    this.jobs.set(key, job)
+    this.send('job', { id: key, project: room.project.id, thread, source, device, tag })
+    const append = (text: string) => {
+      job.output = (job.output + text).slice(-180_000)
+      this.send('terminal', { id: key, text })
+    }
+    return { key, job, append }
+  }
+  private launch(room: Room, thread: string, cwd: string, source: string, options: RunOptions) {
+    const { key, job, append } = this.open(room, thread, source, this.mesh.actor.deviceId, options.tag)
+    const signal = options.signal ? AbortSignal.any([job.abort.signal, options.signal]) : job.abort.signal
+    const output = (text: string) => {
+      append(text)
+      // A preview is shared with a conversation; the draft has none.
+      if (thread) this.detect(room, thread, cwd, job.output.slice(-1024))
+    }
+    const done = actions
+      .run(source, cwd, output, signal, options.shell)
+      .then(
+        (code) => code,
+        (err) => {
+          output(signal.aborted ? '\nStopped.' : `\n${String(err)}`)
+          return signal.aborted ? 130 : 1
+        }
+      )
+      .then((code): ScriptResult => {
+        job.exit = code
+        this.send('jobExit', { id: key, code })
+        return { code, output: job.output.slice(-40_000) }
+      })
+    return { key, done }
+  }
   async run(
     room: Room,
     thread: string,
     cwd: string,
     source: string,
-    options: { background?: boolean; shell?: actions.Shell; signal?: AbortSignal } = {}
+    options: RunOptions & { background?: boolean } = {}
   ) {
-    const key = id()
-    const job: Job = { room, thread, source, output: '', abort: new AbortController() }
-    for (const [old, past] of this.jobs) if (this.jobs.size >= 12 && past.exit !== undefined) this.jobs.delete(old)
-    this.jobs.set(key, job)
-    const signal = options.signal ? AbortSignal.any([job.abort.signal, options.signal]) : job.abort.signal
-    this.send('job', { id: key, thread, source, project: room.project.id })
-    const append = (text: string) => {
-      job.output = (job.output + text).slice(-180_000)
-      this.send('terminal', { id: key, text })
-      this.detect(room, thread, cwd, job.output.slice(-1024))
-    }
-    const finished = actions
-      .run(source, cwd, append, signal, options.shell)
-      .then(
-        (code) => {
-          job.exit = code
-          return { text: `Exit ${code}\n${job.output.slice(-40_000)}` }
-        },
-        (err) => {
-          job.exit = signal.aborted ? 130 : 1
-          append(signal.aborted ? '\nStopped.' : `\n${String(err)}`)
-          return { text: `Exit ${job.exit}\n${job.output.slice(-40_000)}` }
-        }
-      )
-      .finally(() => this.send('jobExit', { id: key, code: job.exit }))
+    const { key, done } = this.launch(room, thread, cwd, source, options)
     if (options.background)
       return { text: `Started ${key}. Output is in the terminal. Use torque_preview to open a local URL.` }
-    return finished
+    const { code, output } = await done
+    return { text: `Exit ${code}\n${output}` }
+  }
+  /** Run for another device of this account, which waits for the result. */
+  script(room: Room, thread: string, cwd: string, source: string, shell?: actions.Shell, signal?: AbortSignal) {
+    return this.launch(room, thread, cwd, source, { shell, signal }).done
+  }
+  /** Run on another device of this account. The job is listed at once. Its
+   * output arrives with the reply, once the script has finished there. */
+  async runRemote(room: Room, thread: string, device: string, source: string, options: RunOptions = {}) {
+    const { key, job, append } = this.open(room, thread, source, device, options.tag)
+    const signal = job.abort.signal
+    try {
+      const target = this.mesh.devices.find((d) => d.id === device)
+      if (room.project.local || !this.mesh.online)
+        throw Error('Running on another device requires a shared GitHub project.')
+      if (!target?.online) throw Error(`${target?.name || 'That device'} is offline. Choose another device.`)
+      if (!target.accepting) throw Error(`Enable remote execution on ${target.name} first.`)
+      append(`Running on ${target.name}…\n`)
+      const body = { thread, source, shell: options.shell, job: key }
+      const result = await this.mesh.ask<ScriptResult>(room, device, 'script', body, 30 * 60_000, signal)
+      if (typeof result?.output !== 'string' || !Number.isInteger(result.code))
+        throw Error('The device returned an invalid result.')
+      append(result.output.slice(-40_000))
+      job.exit = result.code
+    } catch (err) {
+      if (signal.aborted) {
+        job.exit = 130
+        const stopped = await this.mesh.ask(room, device, 'script', { stop: key }, 10_000).then(
+          () => true,
+          () => false
+        )
+        append(stopped ? '\nStopped.' : '\nStopped waiting. The device did not confirm that the script was stopped.')
+      } else {
+        job.exit = 1
+        append(`\n${err instanceof Error ? err.message : String(err)}`)
+      }
+    } finally {
+      this.send('jobExit', { id: key, code: job.exit })
+    }
   }
   async close() {
     for (const job of this.jobs.values()) job.abort.abort()

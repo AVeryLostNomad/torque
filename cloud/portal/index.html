@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#191922" />
+    <meta name="theme-color" content="#07080c" />
     <meta name="referrer" content="no-referrer" />
     <title>Torque · Account</title>
     <link rel="icon" href="/icon.png" />
@@ -11,9 +11,10 @@
     <script type="module" src="/app.js"></script>
   </head>
   <body>
-    <div class="orbit" aria-hidden="true"><i></i><i></i></div>
     <header>
-      <div class="brand"><img src="/icon.png" alt="" width="40" height="40" />Torque</div>
+      <div class="brand">
+        <svg class="mark" aria-hidden="true" viewBox="0 0 64 64"><path d="M5 23 17 11h42L47 23H5Zm4 16 10-10h21L23 56H10l11-17H9Z" /><path d="M47 29h10L40 54H30l17-25Z" opacity=".55" /></svg>Torque
+      </div>
       <button id="sign-out" class="secondary" hidden>Sign out</button>
     </header>
     <main>
@@ -23,11 +24,12 @@
       <button id="retry" class="secondary" hidden>Try again</button>
 
       <section id="auth" class="panel compact" hidden>
+        <svg class="mark" aria-hidden="true" viewBox="0 0 64 64"><path d="M5 23 17 11h42L47 23H5Zm4 16 10-10h21L23 56H10l11-17H9Z" /><path d="M47 29h10L40 54H30l17-25Z" opacity=".55" /></svg>
         <h1 id="auth-title" tabindex="-1">Sign in to Torque</h1>
         <p id="auth-help">Manage your connected devices and sync your GitHub projects.</p>
         <p id="auth-error" class="error" role="alert" hidden></p>
         <button class="primary" id="auth-submit" type="button">
-          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.79-.25.79-.56v-2.16c-3.23.7-3.91-1.37-3.91-1.37-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.71.08-.71 1.16.08 1.78 1.19 1.78 1.19 1.04 1.77 2.72 1.26 3.38.96.1-.75.4-1.26.74-1.55-2.58-.29-5.29-1.29-5.29-5.74 0-1.27.45-2.31 1.2-3.12-.12-.3-.52-1.48.12-3.08 0 0 .98-.31 3.19 1.19a11.1 11.1 0 0 1 5.8 0c2.21-1.5 3.18-1.19 3.18-1.19.64 1.6.24 2.78.12 3.08a4.5 4.5 0 0 1 1.2 3.12c0 4.46-2.72 5.44-5.3 5.73.42.36.79 1.06.79 2.14v3.21c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg>
+          <svg class="solid" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.79-.25.79-.56v-2.16c-3.23.7-3.91-1.37-3.91-1.37-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.71.08-.71 1.16.08 1.78 1.19 1.78 1.19 1.04 1.77 2.72 1.26 3.38.96.1-.75.4-1.26.74-1.55-2.58-.29-5.29-1.29-5.29-5.74 0-1.27.45-2.31 1.2-3.12-.12-.3-.52-1.48.12-3.08 0 0 .98-.31 3.19 1.19a11.1 11.1 0 0 1 5.8 0c2.21-1.5 3.18-1.19 3.18-1.19.64 1.6.24 2.78.12 3.08a4.5 4.5 0 0 1 1.2 3.12c0 4.46-2.72 5.44-5.3 5.73.42.36.79 1.06.79 2.14v3.21c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg>
           Continue with GitHub
         </button>
         <div class="get-app">
@@ -42,12 +44,16 @@
         <h1>Account</h1>
         <div class="panel account">
           <div>
-            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3" /><path d="m4 7 8 6 8-6" /></svg>
-            <div><span id="account-name"></span><strong id="account-email"></strong></div>
+            <span class="tile tone-cyan">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3" /><path d="m4 7 8 6 8-6" /></svg>
+            </span>
+            <div><span class="eyebrow" id="account-name"></span><strong id="account-email"></strong></div>
           </div>
           <div>
-            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 22v-3c-4 1-4-2-6-3m12 6v-3.5a3.6 3.6 0 0 0-1-2.6c3.7-.5 6.5-1.8 6.5-6.4A5 5 0 0 0 19 5.8 5.3 5.3 0 0 0 19 2s-1.8-.4-4.3 1.4a15 15 0 0 0-5.4 0C6.8 1.6 5 2 5 2a5.3 5.3 0 0 0 0 3.8 5 5 0 0 0-1.5 3.7c0 4.6 2.8 5.9 6.5 6.4A3.6 3.6 0 0 0 9 18.5V20" /></svg>
-            <div><span>Signed in with GitHub</span><strong id="github"></strong></div>
+            <span class="tile tone-purple">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 22v-3c-4 1-4-2-6-3m12 6v-3.5a3.6 3.6 0 0 0-1-2.6c3.7-.5 6.5-1.8 6.5-6.4A5 5 0 0 0 19 5.8 5.3 5.3 0 0 0 19 2s-1.8-.4-4.3 1.4a15 15 0 0 0-5.4 0C6.8 1.6 5 2 5 2a5.3 5.3 0 0 0 0 3.8 5 5 0 0 0-1.5 3.7c0 4.6 2.8 5.9 6.5 6.4A3.6 3.6 0 0 0 9 18.5V20" /></svg>
+            </span>
+            <div><span class="eyebrow">Signed in with GitHub</span><strong id="github"></strong></div>
           </div>
         </div>
         <div class="line device-heading">
@@ -66,32 +72,39 @@
         <p id="device-error" class="error" role="alert" hidden></p>
         <p id="loading" role="status"><span class="spinner"></span>Loading devices…</p>
         <div id="empty" class="panel" hidden>
-          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4M9 10h6m-3-3v6" /></svg>
+          <span class="tile">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4M9 10h6m-3-3v6" /></svg>
+          </span>
           <h3>Pair your first computer</h3>
-          <p>Install Torque on your Mac or PC and sign in with the same GitHub account. Open <strong>Settings → Account → Connect to Torque</strong>, then choose <strong>Pair device</strong> here to enter your code.</p>
+          <p>Install Torque on your Mac or PC and sign in with the same GitHub account. Open <kbd>Settings</kbd> <span class="then">→ <kbd>Account</kbd></span> <span class="then">→ <kbd>Connect to Torque</kbd>,</span> then choose <strong>Pair device</strong> here to enter your code.</p>
         </div>
-        <div id="devices"></div>
-        <p id="device-help" hidden>To change remote execution, open <strong>Settings → Devices</strong> on that computer.</p>
+        <div id="devices" class="panel"></div>
+        <p id="device-help" hidden>To change remote execution, open <kbd>Settings</kbd> <span class="then">→ <kbd>Devices</kbd></span> on that computer.</p>
       </section>
 
       <section id="pair" class="panel compact" hidden>
+        <span class="tile">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7" /></svg>
+        </span>
         <h1 id="pair-title" tabindex="-1">Pair a device</h1>
         <p>Signed in with GitHub as <strong id="pair-email"></strong></p>
         <form id="pair-form" method="post" autocomplete="off">
           <fieldset>
             <div id="enter-code">
-              <ol>
-                <li><a class="link inline-link" href="/download">Download Torque</a> and sign in on your computer with the same GitHub account.</li>
-                <li>Open <strong>Settings → Account → Connect to Torque</strong> to get your pairing code.</li>
+              <ol class="steps" role="list">
+                <li><a class="inline-link" href="/download">Download Torque</a> and sign in on your computer with the same GitHub account.</li>
+                <li>Open <kbd>Settings</kbd> <span class="then">→ <kbd>Account</kbd></span> <span class="then">→ <kbd>Connect to Torque</kbd></span> to get your pairing code.</li>
               </ol>
-              <label>Pairing code
+              <label><span class="eyebrow">Pairing code</span>
                 <input class="code" id="code" placeholder="XXXX-XXXX" pattern="[A-Z0-9]{4}-[A-Z0-9]{4}" title="Enter the eight letters or numbers from Torque" autocapitalize="characters" spellcheck="false" required />
               </label>
             </div>
             <div id="review" hidden>
               <p>Check that the code, GitHub account and computer match your desktop before approving.</p>
-              <div class="line"><b id="review-code"></b><button type="button" class="link" id="edit-code">Change code</button></div>
-              <p>GitHub: <strong id="review-login"></strong></p>
+              <div class="inset">
+                <div class="line"><span class="eyebrow">Code</span><b id="review-code"></b><button type="button" class="link" id="edit-code">Change code</button></div>
+                <div class="line"><span class="eyebrow">GitHub</span><strong id="review-login"></strong></div>
+              </div>
               <div id="review-device"></div>
             </div>
             <aside>
@@ -111,18 +124,21 @@
     </main>
 
     <template id="device-template">
-      <article class="panel device">
-        <svg class="computer" aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></svg>
+      <article class="device">
+        <span class="tile tone-cyan" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></svg>
+        </span>
         <div>
           <div class="device-title"><h3></h3><span class="status"></span></div>
           <p class="hardware"></p>
           <p class="gpu"></p>
+          <div class="harnesses"></div>
           <div class="metadata"><span class="remote"></span><time></time></div>
         </div>
         <button class="revoke secondary">Revoke</button>
       </article>
     </template>
-    <dialog id="revoke-dialog" class="panel" aria-labelledby="revoke-title" aria-describedby="revoke-help">
+    <dialog id="revoke-dialog" aria-labelledby="revoke-title" aria-describedby="revoke-help">
       <form id="revoke-form" method="post">
         <h2 id="revoke-title">Revoke device access?</h2>
         <p id="revoke-help"><strong id="revoke-name"></strong> will lose access to your Torque account. To reconnect it, you’ll need to pair it again.</p>

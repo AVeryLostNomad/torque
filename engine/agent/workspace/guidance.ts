@@ -1,9 +1,11 @@
 import { readdir } from 'node:fs/promises'
 import { posix } from 'node:path'
 import { z } from 'zod'
+import { skill as torqueScript } from '../../actions/guide.ts'
 import { allowed, type Workspace } from './safe.ts'
 
-type Entry = { name: string; path: string; description: string }
+/** `body` marks a skill that ships with Torque instead of living in the checkout. */
+type Entry = { name: string; path: string; description: string; body?: string }
 
 function frontmatter(text: string) {
   const meta = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)
@@ -75,6 +77,15 @@ export async function guidance(ws: Workspace) {
     for (const folder of ['skills', 'commands', 'prompts']) await discover(base, folder)
     if (base === '.opencode') await discover(base, 'command')
   }
+  // Added last so a project skill of the same name wins.
+  if (!skills.has('torque-script'))
+    skills.set('torque-script', {
+      name: 'torque-script',
+      path: '',
+      description:
+        'Torque Script reference: portable shell commands for torque_action, Executable Blocks and .trs files, and what runs natively.',
+      body: torqueScript,
+    })
 
   function list(skill: boolean) {
     const entries = skill ? skills : commands
@@ -86,6 +97,9 @@ export async function guidance(ws: Workspace) {
   async function render(skill: boolean, name: string, args: string) {
     const entry = (skill ? skills : commands).get(name)
     if (!entry) throw new Error(`Unknown project ${skill ? 'skill' : 'command'}: ${name}`)
+    // Reference text full of $1 and $NAME examples: nothing in it is a placeholder.
+    if (entry.body !== undefined)
+      return `Built-in skill ${name} (text only):\n${entry.body}${args ? `\nArguments: ${args}` : ''}`
     const { body } = frontmatter(await ws.text(entry.path))
     const words = args.split(/\s+/)
     let used = false
@@ -130,6 +144,7 @@ export async function guidance(ws: Workspace) {
     const match = /^skill:\/\/([^/:]+)(\/[^:]*)?(:.*)?$/.exec(path)
     const entry = match && skills.get(match[1])
     if (!entry) throw new Error('Unknown skill. Use skill with no name to list project skills.')
+    if (entry.body !== undefined) throw new Error(`${entry.name} is built in. Load it with the skill tool.`)
     const suffix = match[2]
     return (suffix ? posix.dirname(entry.path) + (suffix === '/' ? '' : suffix) : entry.path) + (match[3] ?? '')
   }

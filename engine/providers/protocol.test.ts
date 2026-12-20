@@ -162,15 +162,67 @@ test('model discovery follows Codex cursors and ACP groups, without starting a t
   const server = codex()
   await server.receive({ id: 1, result: {} }, send)
   await server.receive(
-    { id: 2, result: { data: [{ model: 'hidden', hidden: true }, { model: 'first' }], nextCursor: 'cursor' } },
+    {
+      id: 2,
+      result: {
+        data: [
+          { model: 'hidden', hidden: true },
+          { model: 'first', displayName: 'First', description: 'Most capable.', isDefault: true },
+        ],
+        nextCursor: 'cursor',
+      },
+    },
     send
   )
   expect(frames.at(-1)?.params.cursor).toBe('cursor')
-  expect(await server.receive({ id: 2, result: { data: [{ id: 'second' }] } }, send)).toEqual(['first', 'second'])
+  expect(await server.receive({ id: 2, result: { data: [{ id: 'second' }] } }, send)).toEqual([
+    { id: 'default', name: 'Default', detail: 'First' },
+    { id: 'first', name: 'First', detail: 'Most capable.' },
+    { id: 'second', name: 'second', detail: '' },
+  ])
   const catalog = acp(tmpdir())
-  const configOptions = [{ id: 'model', options: [{ group: 'g', options: [{ value: 'nested' }] }] }]
-  expect(await catalog.receive({ id: 2, result: { sessionId: 's', configOptions } }, send)).toEqual(['nested'])
+  const nested = { value: 'nested', name: 'Nested', description: 'In a group.' }
+  const configOptions = [{ id: 'model', options: [{ group: 'g', options: [nested] }, { value: 'flat' }] }]
+  expect(await catalog.receive({ id: 2, result: { sessionId: 's', configOptions } }, send)).toEqual([
+    { id: 'nested', name: 'Nested', detail: 'In a group.' },
+    { id: 'flat', name: 'flat', detail: '' },
+  ])
+  const legacy = { sessionId: 's', models: { availableModels: [{ modelId: 'm', name: 'M' }] } }
+  expect(await acp(tmpdir()).receive({ id: 2, result: legacy }, send)).toEqual([{ id: 'm', name: 'M', detail: '' }])
   expect(frames.some((f) => ['turn/start', 'session/prompt'].includes(f.method))).toBe(false)
+})
+
+test('Claude discovery names models and pins each alias to the version it resolves to', async () => {
+  const { send } = context('claude')
+  const listed = [
+    {
+      value: 'default',
+      resolvedModel: 'claude-sonnet-5-5',
+      displayName: 'Default (recommended)',
+      description: 'Sonnet 5.5',
+    },
+    { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', description: 'For complex work' },
+    { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', description: 'Efficient' },
+    { value: 'claude-opus-5-5', displayName: 'Opus 5.5 (pinned)', description: 'Listed twice' },
+    { value: 'claude-haiku-4-5-20251001', displayName: 'Haiku 4.5', description: 'Fastest' },
+    { value: 'bare' },
+  ]
+  let account = ''
+  const wire = claude(undefined, (name) => (account = name))
+  const response = { models: listed, account: { email: 'dev@example.invalid', organization: 'Example' } }
+  expect(
+    await wire.receive(
+      { type: 'control_response', response: { subtype: 'success', request_id: 'init', response } },
+      send
+    )
+  ).toEqual([
+    { id: 'default', name: 'Default (recommended)', detail: 'Sonnet 5.5' },
+    { id: 'claude-opus-5-5', name: 'Opus 5.5', detail: 'For complex work' },
+    { id: 'claude-sonnet-5-5', name: 'Sonnet 5.5', detail: 'Efficient' },
+    { id: 'claude-haiku-4-5-20251001', name: 'Haiku 4.5', detail: 'Fastest' },
+    { id: 'bare', name: 'bare', detail: '' },
+  ])
+  expect(account).toBe('dev@example.invalid')
 })
 
 test('tool output and approval previews redact environment secrets', async () => {

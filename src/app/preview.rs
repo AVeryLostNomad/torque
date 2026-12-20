@@ -230,7 +230,7 @@ impl Torque {
                                             cx.listener(|this, _, w, cx| {
                                                 let detail = this.preview.detail.clone();
                                                 this.composer.field.update(cx, |field, cx| {
-                                                    field.insert(format!("\n{detail}\n"), w, cx);
+                                                    field.insert(&format!("\n{detail}\n"), w, cx);
                                                     field.focus(w, cx)
                                                 });
                                             }),

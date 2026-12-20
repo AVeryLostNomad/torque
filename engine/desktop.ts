@@ -8,19 +8,37 @@ import { Worktrees } from './worktrees.ts'
 import { Outputs } from './output.ts'
 import { gpuName, type Profile, type Settings } from './profile.ts'
 import { endpoint, globalHub, pairDevice } from './hub/client.ts'
-import { saveCloudSetting, validateEndpoint } from './agent/models.ts'
-import { modelId } from './agent/loop/controls.ts'
-import { roleName } from './agent/roles.ts'
+import { localRuntimes } from './agent/models.ts'
+import {
+  connectOpenRouter,
+  disconnect,
+  integration,
+  integrations,
+  roles,
+  saveSetting,
+  type Connecting,
+} from './integrations.ts'
+import { Updater, version } from './updater.ts'
+import { Guard } from './guard.ts'
 import { emptyDraft, id, picture, provider, type Edit, type Project } from './protocol.ts'
 import type { Room } from './room.ts'
-import type { Interaction, Picture, PreviewTarget, Provider, Repo } from './types.ts'
+import type { Harness, Integration, Interaction, ModelRow, Picture, PreviewTarget, Provider, Repo } from './types.ts'
 import * as git from './git/index.ts'
 import * as github from './github/index.ts'
 import * as providers from './providers/index.ts'
+import { harnessChoice, harnessIds, harnessTitle, harnesses, probe, signIn, stopSignIns } from './providers/harness.ts'
+import { configureHarnesses } from './providers/process.ts'
 import * as actions from './actions/index.ts'
 import * as preview from './preview/index.ts'
 
 const imageList = z.array(picture).max(12)
+const harnessId = z.enum(harnessIds)
+const modelId = z.string().min(1).max(640)
+// Devices running an earlier version answer with bare model IDs.
+const modelList = z.union([
+  z.array(modelId).max(20_000),
+  z.array(z.object({ id: modelId, name: z.string().max(640), detail: z.string().max(2000) })).max(20_000),
+])
 const mimeTypes: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -30,6 +48,9 @@ const mimeTypes: Record<string, string> = {
   bmp: 'image/bmp',
 }
 export type Command = { op: string; [key: string]: unknown }
+/** What a test replaces: the approvals reviewer, and whether this device asks
+ * its installed CLIs, local runtimes and the release server about themselves. */
+export type Services = { guard?: Guard; offline?: boolean }
 const str = (x: unknown) => (typeof x === 'string' ? x : '')
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
 // Repositories an account can reach are only sources. The sidebar holds local
@@ -59,18 +80,66 @@ export class Desktop {
   private unreachable = new Set<string>()
   private lists = new Map<string, string>()
   private ui: unknown
+  private updater: Updater
+  private harnesses: Harness[]
+  // The integration catalogue, rebuilt only after a setting changed.
+  private catalogue?: Integration[]
+  private local: Record<string, string> = {}
+  private connecting?: Connecting
+  // One reviewer for the engine session, across account switches.
+  private guard: Guard
+  private guardModel = ''
+  private guardTurn = 0
   constructor(
     private profile: Profile,
-    private send: Broadcast
+    private send: Broadcast,
+    services: Services = {}
   ) {
     this.ui = profile.store.get('desktop', 'ui') ?? null
+    this.harnesses = harnesses(profile.settings.harness)
+    this.updater = new Updater({ directory: profile.directory, send: (event) => send('update', event) })
+    this.guard = services.guard ?? new Guard(() => this.profile.settings.apiKeys)
+    void this.chooseGuard()
+    if (services.offline) return
+    this.updater.start()
+    void Promise.all(harnessIds.map(probe))
+      .then(() => this.rescan())
+      .catch((err) => this.background(err))
+    void this.detectLocal()
   }
 
   private save() {
+    this.catalogue = undefined
     this.profile.store.put('desktop', 'settings', this.profile.settings)
   }
+  // Which model reviews approvals depends on the saved providers and roles.
+  private async chooseGuard() {
+    const turn = ++this.guardTurn
+    this.guard.forget()
+    const model = await this.guard.model().catch(() => '')
+    // A later change of settings chooses for itself.
+    if (turn !== this.guardTurn || model === this.guardModel) return
+    this.guardModel = model
+    this.state()
+  }
+  // What is installed, chosen and signed in changes outside Torque as well.
+  private rescan(always = false) {
+    const next = harnesses(this.profile.settings.harness)
+    if (!always && JSON.stringify(next) === JSON.stringify(this.harnesses)) return
+    this.harnesses = next
+    this.state()
+  }
+  private async detectLocal() {
+    const found = await localRuntimes().catch(() => ({}))
+    if (JSON.stringify(found) === JSON.stringify(this.local)) return
+    this.local = found
+    this.catalogue = undefined
+    this.state()
+    // A local runtime may be the only model there is to review with.
+    void this.chooseGuard()
+  }
   private state() {
-    if (this.closing) return
+    if (this.closing || !this.mesh) return
     const { settings, hardware } = this.profile
     const mesh = this.mesh
     const room = mesh.active
@@ -94,6 +163,12 @@ export class Desktop {
       keys: Object.keys(settings.apiKeys),
       endpoint: settings.apiKeys.OPENAI_BASE_URL ?? '',
       defaultModel: settings.apiKeys.OPENAI_MODEL ?? '',
+      providers: (this.catalogue ??= integrations(settings.apiKeys, this.local)),
+      roles: roles(settings.apiKeys),
+      harnesses: this.harnesses,
+      version,
+      approvals: settings.approvals ?? 'auto',
+      guardModel: this.guardModel,
       clientId: settings.clientId,
       provider: settings.provider,
       model: settings.model,
@@ -263,7 +338,7 @@ export class Desktop {
     this.mesh = mesh
     this.trees = new Worktrees(mesh, this.send)
     this.output = new Outputs(mesh, this.send)
-    this.agents = new Agents(mesh, this.trees, this.output, this.send)
+    this.agents = new Agents(mesh, this.trees, this.output, this.send, undefined, this.guard)
     this.boards = new Boards(mesh, this.trees, this.agents, this.send)
     this.loaded = false
     this.lists.clear()
@@ -321,7 +396,11 @@ export class Desktop {
   async close() {
     this.closing = true
     this.auth?.abort()
+    this.connecting?.cancel()
+    stopSignIns()
     await this.disconnect()
+    // Quitting installs an update that is ready.
+    await this.updater.close()
     this.profile.store.close()
   }
   private async account(next: Partial<Settings>) {
@@ -508,55 +587,116 @@ export class Desktop {
         settings.accepting = hardware.accepting = q.accepting === true
         hardware.providers = await providers.providers()
         this.save()
-        this.state()
+        this.rescan(true)
+        return
+      }
+      case 'harness': {
+        const which = harnessId.parse(key)
+        const choice = harnessChoice(which, str(q.binary).trim(), str(q.profile).trim())
+        const { [which]: _, ...others } = settings.harness ?? {}
+        settings.harness = choice.binary || choice.profile ? { ...others, [which]: choice } : others
+        configureHarnesses(settings.harness)
+        // What was known belongs to the previous binary and profile.
+        const learned = probe(which)
+        hardware.providers = await providers.providers()
+        this.save()
+        this.rescan(true)
+        void learned.then(() => this.rescan()).catch((err) => this.background(err))
+        return
+      }
+      case 'harnessLogin': {
+        const which = harnessId.parse(key)
+        const title = harnessTitle[which]
+        const finished = signIn(which, (url) => this.send('browse', { url }))
+        this.send('notice', { message: `Finish signing in to ${title} in your browser.` })
+        void finished
+          .then(async (ok) => {
+            if (ok === undefined || this.closing) return
+            this.send('notice', { message: ok ? `Signed in to ${title}.` : `${title} sign-in did not finish.` })
+            await probe(which)
+            this.rescan(true)
+          })
+          .catch((err) => this.background(err))
         return
       }
       case 'apiKey': {
         const name = str(q.name).trim().toUpperCase()
-        let value = str(q.value).trim()
-        if (value.length > 8192 || /[\x00-\x1f]/.test(value)) throw Error('Invalid provider setting.')
-        if (name === 'OPENAI_BASE_URL') {
-          if (value) value = validateEndpoint(value)
-          if ((settings.apiKeys[name] || '') !== value) {
-            delete settings.apiKeys.OPENAI_API_KEY
-            delete settings.apiKeys.OPENAI_MODEL
-            delete settings.apiKeys.OPENAI_FORMAT
-            for (const key of Object.keys(settings.apiKeys)) {
-              if (roleName.test(key) && settings.apiKeys[key].startsWith('openai/')) delete settings.apiKeys[key]
-            }
-          }
-        } else if (name === 'OPENAI_MODEL' || roleName.test(name)) {
-          if (value && (!modelId(value) || (roleName.test(name) && !value.includes('/'))))
-            throw Error('Enter a model ID. Role settings require provider/model.')
-        } else if (name === 'OPENAI_FORMAT' && value && !['chat', 'responses'].includes(value)) {
-          throw Error('Choose chat or responses for OPENAI_FORMAT.')
-        }
-        if (!saveCloudSetting(settings.apiKeys, name, value)) {
-          if (
-            !roleName.test(name) &&
-            !['OPENAI_BASE_URL', 'OPENAI_MODEL', 'OPENAI_FORMAT', 'AWS_BEARER_TOKEN_BEDROCK'].includes(name) &&
-            (!/^[A-Z][A-Z0-9_]{0,70}_(?:KEY|TOKEN|SECRET)$/.test(name) || name.startsWith('TORQUE_'))
-          )
-            throw Error('Enter a provider variable such as OPENAI_API_KEY.')
-          if (value) settings.apiKeys[name] = value
-          else delete settings.apiKeys[name]
-        }
+        const value = str(q.value).trim()
+        saveSetting(settings.apiKeys, name, value)
         this.save()
         this.state()
+        void this.chooseGuard()
         this.send('notice', { message: `${name} ${value ? 'saved on this device' : 'removed'}.` })
         return
       }
+      case 'connect': {
+        const entry = integration(key)
+        if (entry.id !== 'openrouter') {
+          if (entry.connect === 'local') void this.detectLocal()
+          if (!entry.url) throw Error(`Paste a key for ${entry.title} to connect it.`)
+          this.send('browse', { url: entry.url })
+          return
+        }
+        // One sign-in at a time: a second click starts over.
+        this.connecting?.cancel()
+        const flow = (this.connecting = connectOpenRouter())
+        this.send('browse', { url: flow.url })
+        void flow.done
+          .then(
+            (secret) => {
+              // The same path a pasted key takes.
+              saveSetting(this.profile.settings.apiKeys, 'OPENROUTER_API_KEY', secret)
+              this.save()
+              this.state()
+              void this.chooseGuard()
+              this.send('notice', { message: 'OpenRouter connected.' })
+            },
+            (err) => {
+              if (err?.name !== 'AbortError') this.background(err)
+            }
+          )
+          .finally(() => {
+            if (this.connecting === flow) this.connecting = undefined
+          })
+        return
+      }
+      case 'cancelConnect':
+        this.connecting?.cancel()
+        return
+      case 'disconnect': {
+        const entry = disconnect(settings.apiKeys, key)
+        this.save()
+        this.state()
+        void this.chooseGuard()
+        this.send('notice', { message: `${entry.title} disconnected.` })
+        return
+      }
+      case 'approvals':
+        settings.approvals = z.enum(['auto', 'ask']).parse(q.mode)
+        this.save()
+        this.state()
+        return
+      case 'checkUpdate':
+        return this.updater.check(true)
+      case 'installUpdate':
+        // The window quits itself on `restart`; the helper then swaps the install.
+        if (await this.updater.install()) this.send('restart', {})
+        return
       case 'models': {
         const device = str(q.device) || hardware.id
         const local = device === hardware.id
         if (!local && (!room || room.project.local)) throw Error('Choose a shared project to discover remote models.')
-        const discover = async (engine: Provider) =>
-          local
-            ? providers.models(engine, settings.apiKeys)
-            : z
-                .array(z.string().min(1).max(640))
-                .max(20_000)
-                .parse(await this.mesh.ask(room!, device, 'models', engine, 30_000))
+        const discover = async (engine: Provider): Promise<ModelRow[]> => {
+          if (!local)
+            return modelList
+              .parse(await this.mesh.ask(room!, device, 'models', engine, 30_000))
+              .map((model) => (typeof model === 'string' ? { id: model, name: model, detail: '' } : model))
+          const rows = await providers.models(engine, settings.apiKeys)
+          // Discovery also learns the account, and whether a local runtime runs.
+          if (engine === 'omp') void this.detectLocal()
+          else this.rescan()
+          return rows
+        }
         if (q.provider != null) {
           const engine = provider.parse(q.provider)
           this.send('models', { provider: engine, device, models: await discover(engine) })
@@ -568,15 +708,17 @@ export class Desktop {
         // Every harness answers on its own: a slow or signed-out one never
         // holds back the rest, and still accepts an explicit model name.
         await Promise.all(
-          [...listed].sort((a, b) => Number(b === 'omp') - Number(a === 'omp')).map(async (engine) => {
-            let models = ['default']
-            try {
-              models = await discover(engine)
-            } catch (err) {
-              this.background(err)
-            }
-            this.send('models', { provider: engine, device, models })
-          })
+          [...listed]
+            .sort((a, b) => Number(b === 'omp') - Number(a === 'omp'))
+            .map(async (engine) => {
+              let models: ModelRow[] = [{ id: 'default', name: 'Default', detail: '' }]
+              try {
+                models = await discover(engine)
+              } catch (err) {
+                this.background(err)
+              }
+              this.send('models', { provider: engine, device, models })
+            })
         )
         return
       }
@@ -744,7 +886,8 @@ export class Desktop {
       case 'cancel':
         return this.agents.cancel(room, key)
       case 'action': {
-        if (!q.deleted) actions.compile(source, 'bash')
+        // Any shell text runs, so only an empty script is refused.
+        if (!q.deleted && !source.trim()) throw Error('Type the script to save first.')
         await room.write({
           op: 'action',
           project,
@@ -757,16 +900,24 @@ export class Desktop {
       }
       case 'run':
       case 'preview': {
-        if (!room.thread) await this.selectThread(room, (await room.create()).id)
-        const thread = room.selected
+        // A command never starts a conversation: on the draft it runs in the
+        // project's own checkout. A preview is shared, so it belongs to one.
+        if (q.op === 'preview' && !room.thread) await this.selectThread(room, (await room.create()).id)
+        const thread = room.thread ? room.selected : ''
+        const shell = (str(q.shell) || undefined) as actions.Shell | undefined
+        const tag = str(q.tag).slice(0, 256)
+        const device = str(q.device)
+        if (q.op === 'run' && device && device !== hardware.id) {
+          // Its checkout is prepared on the device that runs it.
+          this.state()
+          void this.output.runRemote(room, thread, device, source, { shell, tag }).catch((err) => this.background(err))
+          return
+        }
         const cwd = await this.trees.prepare(room, thread)
         this.state()
-        if (q.op === 'run') {
-          const shell = str(q.shell) || undefined
-          void this.output
-            .run(room, thread, cwd, source, { shell: shell as actions.Shell | undefined })
-            .catch((err) => this.background(err))
-        } else await this.output.start(room, thread, q.target as PreviewTarget, cwd)
+        if (q.op === 'run')
+          void this.output.run(room, thread, cwd, source, { shell, tag }).catch((err) => this.background(err))
+        else await this.output.start(room, thread, q.target as PreviewTarget, cwd)
         return
       }
       case 'stopPreview':

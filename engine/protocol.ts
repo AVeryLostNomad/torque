@@ -92,7 +92,7 @@ export const identifier = z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/)
 const parent = z.union([identifier, z.literal('')])
 export const provider = z.enum(['codex', 'claude', 'agy', 'omp'])
 export function requiresExecution(kind: string) {
-  return ['run', 'snapshot', 'delegate', 'interact', 'steer', 'models'].includes(kind)
+  return ['run', 'snapshot', 'delegate', 'interact', 'steer', 'models', 'script'].includes(kind)
 }
 export const deviceSchema = z.object({
   id: identifier,

@@ -1,7 +1,7 @@
-import { existsSync } from 'node:fs'
+import { accessSync, constants, existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
-import type { HarnessRequest, Provider } from '../types.ts'
+import type { HarnessId, HarnessRequest, ModelRow } from '../types.ts'
 import { publicSetting } from '../agent/roles.ts'
 
 // Only the native CLI wire formats cross this boundary. Never evaluate output or
@@ -10,8 +10,15 @@ export type Frame = Record<string, any>
 export type Send = (frame: Frame) => void
 export type Protocol = {
   start?: (send: Send) => void
-  receive: (message: Frame, send: Send) => Promise<string[] | void>
+  // A turn ends with an empty list, discovery with the harness's models.
+  receive: (message: Frame, send: Send) => Promise<ModelRow[] | void>
   cancel?: () => Frame | undefined
+}
+// CLI output is another program's data: keep only bounded strings.
+export const bounded = (value: unknown, limit = 200) => (typeof value === 'string' ? value.trim().slice(0, limit) : '')
+export function modelRow(id: unknown, name?: unknown, detail?: unknown): ModelRow | undefined {
+  if (typeof id !== 'string' || !id || id.length > 640) return
+  return { id, name: bounded(name) || id, detail: bounded(detail, 400) }
 }
 
 const windows = process.platform === 'win32'
@@ -40,7 +47,43 @@ function searchPath() {
   return [...new Set([...directories, ...(process.env.PATH || '').split(delimiter).filter(isAbsolute)])].join(delimiter)
 }
 
-export function command(provider: Exclude<Provider, 'omp'>): string[] | undefined {
+export type HarnessSettings = Partial<Record<HarnessId, { binary?: string; profile?: string }>>
+// The variable each CLI reads its configuration directory from. Antigravity
+// keeps settings under ~/.gemini and credentials in the OS keyring, with no
+// documented override, so it has no profiles.
+export const profileVariable: Record<HarnessId, string> = {
+  codex: 'CODEX_HOME',
+  claude: 'CLAUDE_CONFIG_DIR',
+  agy: '',
+}
+let chosen: HarnessSettings = {}
+// One engine process serves one settings file: every spawn reads the choice here.
+export function configureHarnesses(settings: HarnessSettings = {}) {
+  chosen = settings
+}
+export function executable(path: string) {
+  if (!isAbsolute(path)) return false
+  try {
+    if (!statSync(path).isFile()) return false
+    // Windows has no execute bit, and arguments never go through a .cmd shim.
+    if (windows) return /\.exe$/i.test(path)
+    accessSync(path, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+export function harnessEnv(provider: HarnessId): Record<string, string> {
+  const name = profileVariable[provider]
+  const profile = chosen[provider]?.profile
+  return name && profile ? { [name]: profile } : {}
+}
+
+export function command(provider: HarnessId): string[] | undefined {
+  // A chosen binary that was since removed falls back to discovery; the
+  // settings show both paths.
+  const custom = chosen[provider]?.binary
+  if (custom && executable(custom)) return [custom]
   const path = Bun.which(windows ? `${provider}.exe` : provider, { PATH: searchPath() })
   if (path && isAbsolute(path)) return [path]
   if (!windows || provider === 'agy') return
@@ -99,11 +142,21 @@ async function terminate(proc: Bun.Subprocess, cancelled: boolean) {
   await proc.exited
 }
 
-export async function communicate(cmd: string[], cwd: string, wire: Protocol, req?: HarnessRequest): Promise<string[]> {
+export function childEnv(extra?: Record<string, string>) {
+  return { ...process.env, PATH: searchPath(), ...extra }
+}
+
+export async function communicate(
+  cmd: string[],
+  cwd: string,
+  wire: Protocol,
+  req?: HarnessRequest,
+  env?: Record<string, string>
+): Promise<ModelRow[]> {
   req?.signal.throwIfAborted()
   const proc = Bun.spawn(cmd, {
     cwd,
-    env: { ...process.env, PATH: searchPath(), ...req?.env },
+    env: childEnv({ ...req?.env, ...env }),
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     detached: !windows,

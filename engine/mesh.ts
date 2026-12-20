@@ -165,7 +165,15 @@ export class Mesh {
     else this.merge(catalog, this.online ? this.catalog.filter((p) => p.local) : catalog)
     this.hooks.state()
   }
-  async ask<T>(room: Room, to: string, kind: string, body: unknown, timeout = 60_000): Promise<T> {
+  // Aborting `signal` only stops waiting: the other device is not told.
+  async ask<T>(
+    room: Room,
+    to: string,
+    kind: string,
+    body: unknown,
+    timeout = 60_000,
+    signal?: AbortSignal
+  ): Promise<T> {
     if (!this.online || room.project.local)
       throw Error('Connect both devices to the same hub and select a GitHub project.')
     if (to === this.actor.deviceId) return (await this.hooks.request(room, to, kind, body)) as T
@@ -175,12 +183,16 @@ export class Mesh {
       () => reject(Error(`No ${kind} response from device. Check that it is still online.`)),
       timeout
     )
+    const abort = () => reject(new DOMException('Cancelled', 'AbortError'))
+    signal?.addEventListener('abort', abort, { once: true })
+    if (signal?.aborted) abort()
     this.pending.set(key, { to, resolve, reject })
     void this.online.call({ op: 'mail', project: room.project.id, to, id: key, kind, body }).catch(reject)
     try {
       return (await promise) as T
     } finally {
       clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
       this.pending.delete(key)
     }
   }

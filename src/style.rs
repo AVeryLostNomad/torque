@@ -8,7 +8,12 @@ use gpui::{
     prelude::FluentBuilder as _,
     *,
 };
-use std::time::Duration;
+use std::{
+    cell::Cell,
+    panic::Location,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 // Neon glass on a near-black canvas: one loud accent, cool secondary lights.
 pub const FG: u32 = 0xeef0f6;
@@ -32,6 +37,8 @@ pub const SELECT: u32 = 0xffe60024;
 pub const CANVAS: u32 = 0x07080c;
 pub const MONO: &str = if cfg!(windows) { "Consolas" } else { "Menlo" };
 pub const RAIL: f32 = 296.;
+/// The sidebar folded to project tiles. Wide enough to hold macOS's traffic lights.
+pub const SLIM: f32 = 76.;
 pub const TOP: f32 = 52.;
 pub const GAP: f32 = 10.;
 
@@ -66,7 +73,9 @@ pub fn install(cx: &mut App) {
         theme.link_hover = rgb(FG).into();
         theme.primary = rgb(ACCENT).into();
         theme.primary_foreground = rgb(INK).into();
-        theme.caret = rgb(ACCENT).into();
+        // Stock fields keep their caret invisible: the app draws one that
+        // glides. Fully transparent would mean "unset" and fall back to white.
+        theme.caret = hsla(0., 0., 0., 0.001);
         theme.ring = rgba(0xffe60099).into();
         theme.selection = rgba(0xffe6004d).into();
         theme.popover = rgb(0x1b1d26).into();
@@ -115,21 +124,25 @@ pub fn rise<E: Styled>(el: E, progress: f32, distance: f32) -> E {
 }
 /// Height-animated region: content slides open instead of popping in.
 pub fn unfold(id: impl Into<ElementId>, progress: f32, body: impl IntoElement) -> AnyElement {
+    // The same unshrinkable wrapper once open, so a scrolling parent cannot
+    // squash the region the moment its animation ends.
+    let region = div().w_full().flex_shrink_0();
     if progress >= 1. {
-        return body.into_any_element();
+        return region.child(body).into_any_element();
     }
-    div()
-        .w_full()
-        .flex_shrink_0()
+    region
         .opacity(progress)
         .child(MotionReveal::new(id, progress, body.into_any_element()))
         .into_any_element()
 }
+// Every animation frame redraws the window, so endless ones run at a film
+// frame rate: a slow fade does not look any smoother at 120.
 pub fn pulse(id: impl Into<ElementId>, el: Div) -> AnimationElement<Div> {
     el.with_animation(
         id,
         Animation::new(Duration::from_millis(1400))
             .repeat()
+            .with_max_fps(24.)
             .with_easing(pulsating_between(0.35, 1.)),
         |el, value| el.opacity(value),
     )
@@ -146,7 +159,9 @@ pub fn typing(id: &str, color: u32) -> Div {
                 .bg(rgb(color))
                 .with_animation(
                     SharedString::from(format!("{id}-dot-{index}")),
-                    Animation::new(Duration::from_millis(1100)).repeat(),
+                    Animation::new(Duration::from_millis(1100))
+                        .repeat()
+                        .with_max_fps(24.),
                     move |el, time| {
                         let wave = ((time - phase).rem_euclid(1.) * std::f32::consts::TAU).sin();
                         el.opacity(0.3 + 0.7 * wave.max(0.))
@@ -320,9 +335,325 @@ pub fn tile(size: f32, tone: u32) -> Div {
         .border_color(rgba((tone << 8) | 0x57))
         .text_color(rgb(tone))
 }
-pub type Control = gpui::base::ObservedElement<Stateful<Div>>;
-fn clickable(id: impl Into<SharedString>, name: impl Into<SharedString>) -> Control {
-    row()
+/// A value on its way to a target. `spring` overshoots before it settles,
+/// which is what makes a released button bounce.
+#[derive(Clone, Copy)]
+struct Ease {
+    from: f32,
+    to: f32,
+    start: Instant,
+    ms: f32,
+    spring: bool,
+}
+impl Ease {
+    fn at(&self, now: Instant) -> (f32, bool) {
+        let t = (now.duration_since(self.start).as_secs_f32() * 1000. / self.ms).min(1.);
+        let back = t - 1.;
+        let eased = if self.spring {
+            1. + 2.9 * back.powi(3) + 1.9 * back.powi(2)
+        } else {
+            1. + back.powi(3)
+        };
+        (self.from + (self.to - self.from) * eased, t < 1.)
+    }
+}
+/// How far one control is into being hovered and pressed, kept between frames.
+struct Touch {
+    hover: Cell<Ease>,
+    press: Cell<Ease>,
+}
+impl Default for Touch {
+    fn default() -> Self {
+        let rest = Ease {
+            from: 0.,
+            to: 0.,
+            start: Instant::now(),
+            ms: 1.,
+            spring: false,
+        };
+        Self {
+            hover: Cell::new(rest),
+            press: Cell::new(rest),
+        }
+    }
+}
+fn aim(value: &Cell<Ease>, to: f32, ms: f32, spring: bool) {
+    let now = Instant::now();
+    let current = value.get();
+    if current.to == to {
+        return;
+    }
+    value.set(Ease {
+        from: current.at(now).0,
+        to,
+        start: now,
+        ms,
+        spring,
+    });
+}
+fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let (a, b, t) = (Rgba::from(a), Rgba::from(b), t.clamp(0., 1.));
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+    .into()
+}
+/// What a control does under the pointer.
+#[derive(Clone, Copy)]
+enum Feel {
+    /// A translucent wash fades in behind the content, stronger while pressed.
+    Wash { hover: u32, press: u32 },
+    /// A filled button brightens, and dims while pressed.
+    Fill { rest: u32, lit: u32 },
+    /// Nothing: it cannot be used right now.
+    Still,
+}
+type Plain = gpui::base::ObservedElement<Stateful<Div>>;
+/// Every button, row and chip in the app. It is a `div` that eases its hover
+/// and press feedback instead of switching styles the instant the pointer
+/// arrives, and bounces its icon when let go.
+pub struct Control {
+    inner: Plain,
+    feel: Feel,
+    /// Text brightens to full white while hovered.
+    lift: bool,
+    /// Scale handed to the icons made by `Control::icon`.
+    pop: Rc<Cell<f32>>,
+    shown: (f32, f32),
+}
+impl Control {
+    fn new(inner: Plain, feel: Feel, lift: bool) -> Self {
+        Self {
+            inner,
+            feel,
+            lift,
+            pop: Rc::new(Cell::new(1.)),
+            shown: (0., 0.),
+        }
+    }
+    /// An icon that swells on hover and dips on press with this control.
+    pub fn icon(self, icon: Icon) -> Self {
+        let scale = self.pop.clone();
+        self.child(Pop { icon, scale })
+    }
+    /// Turns the feedback off, for a control that is shown but unavailable.
+    pub fn still(mut self) -> Self {
+        self.feel = Feel::Still;
+        self.lift = false;
+        self.cursor_default()
+    }
+}
+impl Styled for Control {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.inner.style()
+    }
+}
+impl InteractiveElement for Control {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.inner.interactivity()
+    }
+    fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.inner = self.inner.track_focus(focus);
+        self
+    }
+}
+impl StatefulInteractiveElement for Control {}
+impl ParentElement for Control {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.inner.extend(elements)
+    }
+}
+impl Element for Control {
+    type RequestLayoutState = <Plain as Element>::RequestLayoutState;
+    type PrepaintState = <Plain as Element>::PrepaintState;
+    fn id(&self) -> Option<ElementId> {
+        Element::id(&self.inner)
+    }
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        self.inner.source_location()
+    }
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        if let Some(id) = id.filter(|_| !matches!(self.feel, Feel::Still)) {
+            let touch = window.with_element_state(id, |state: Option<Rc<Touch>>, _| {
+                let touch = state.unwrap_or_default();
+                (touch.clone(), touch)
+            });
+            let (over, down, up, out) =
+                (touch.clone(), touch.clone(), touch.clone(), touch.clone());
+            let interactivity = self.inner.interactivity();
+            interactivity.on_hover(move |hovered, window, _| {
+                if *hovered {
+                    aim(&over.hover, 1., 140., false)
+                } else {
+                    aim(&over.hover, 0., 240., false);
+                    aim(&over.press, 0., 200., false)
+                }
+                window.refresh()
+            });
+            interactivity.on_mouse_down(MouseButton::Left, move |_, window, _| {
+                aim(&down.press, 1., 80., false);
+                window.refresh()
+            });
+            interactivity.on_mouse_up(MouseButton::Left, move |_, window, _| {
+                aim(&up.press, 0., 340., true);
+                window.refresh()
+            });
+            interactivity.on_mouse_up_out(MouseButton::Left, move |_, window, _| {
+                aim(&out.press, 0., 200., false);
+                window.refresh()
+            });
+            let now = Instant::now();
+            let (hover, hovering) = touch.hover.get().at(now);
+            let (press, pressing) = touch.press.get().at(now);
+            if hovering || pressing {
+                window.request_animation_frame()
+            }
+            self.shown = (hover, press);
+        }
+        let (hover, press) = self.shown;
+        self.pop.set(1. + 0.09 * hover - 0.2 * press);
+        if let Feel::Fill { rest, lit } = self.feel {
+            let color = mix(rgb(rest).into(), rgb(lit).into(), hover - 0.6 * press);
+            self.inner.style().background = Some(color.into());
+        }
+        if self.lift && hover > 0.003 {
+            let text = &mut self.inner.style().text;
+            let base = text.color.unwrap_or(rgb(TEXT).into());
+            text.color = Some(mix(base, rgb(FG).into(), hover));
+        }
+        self.inner.request_layout(id, inspector, window, cx)
+    }
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.inner
+            .prepaint(id, inspector, bounds, layout, window, cx)
+    }
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (hover, press) = self.shown;
+        if let Feel::Wash {
+            hover: lit,
+            press: held,
+        } = self.feel
+            && (hover > 0.003 || press > 0.003)
+        {
+            // Under the content, so text and icons stay crisp over the wash.
+            let limit = bounds.size.width.min(bounds.size.height) / 2.;
+            let rem = window.rem_size();
+            let radius = |corner: Option<AbsoluteLength>| {
+                corner.map_or(px(0.), |length| length.to_pixels(rem).min(limit))
+            };
+            let corners = &self.inner.style().corner_radii;
+            let radii = Corners {
+                top_left: radius(corners.top_left),
+                top_right: radius(corners.top_right),
+                bottom_right: radius(corners.bottom_right),
+                bottom_left: radius(corners.bottom_left),
+            };
+            for (color, amount) in [(lit, hover), (held, press)] {
+                if amount > 0.003 {
+                    let color = Hsla::from(rgba(color)).opacity(amount.min(1.));
+                    window.paint_quad(fill(bounds, color).corner_radii(radii));
+                }
+            }
+        }
+        self.inner
+            .paint(id, inspector, bounds, layout, prepaint, window, cx)
+    }
+    fn a11y_role(&self) -> Option<Role> {
+        self.inner.a11y_role()
+    }
+    fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) {
+        self.inner.write_a11y_info(node)
+    }
+    fn a11y_synthetic_children(
+        &mut self,
+        prepaint: &mut Self::PrepaintState,
+        builder: &mut A11ySubtreeBuilder,
+    ) {
+        Element::a11y_synthetic_children(&mut self.inner, prepaint, builder)
+    }
+}
+/// An icon whose size follows its control's hover and press. Only the drawing
+/// scales: nothing around it moves.
+struct Pop {
+    icon: Icon,
+    scale: Rc<Cell<f32>>,
+}
+impl Element for Pop {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, AnyElement) {
+        let scale = self.scale.get();
+        let mut icon = self
+            .icon
+            .clone()
+            .transform(Transformation::scale(size(scale, scale)))
+            .into_any_element();
+        (icon.request_layout(window, cx), icon)
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        icon: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        icon.prepaint(window, cx);
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        icon: &mut AnyElement,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        icon.paint(window, cx)
+    }
+}
+fn clickable(id: impl Into<SharedString>, name: impl Into<SharedString>, feel: Feel) -> Control {
+    let plain = row()
         .id(id.into())
         .role(Role::Button)
         .aria_label(name)
@@ -339,26 +670,42 @@ fn clickable(id: impl Into<SharedString>, name: impl Into<SharedString>) -> Cont
         .cursor_pointer()
         .border_1()
         .border_color(rgba(0))
-        .focus_visible(|s| s.border_color(rgb(CYAN)))
+        .focus_visible(|s| s.border_color(rgb(CYAN)));
+    Control::new(plain, feel, matches!(feel, Feel::Wash { .. }))
 }
 pub fn control(id: impl Into<SharedString>, name: impl Into<SharedString>) -> Control {
-    clickable(id, name)
-        .hover(|s| s.bg(rgba(HOVER)).text_color(rgb(FG)))
-        .active(|s| s.bg(rgba(TINT_STRONG)))
+    clickable(
+        id,
+        name,
+        Feel::Wash {
+            hover: HOVER,
+            press: TINT_STRONG,
+        },
+    )
 }
-// GPUI accepts one hover style per element, so every variant sets its own.
 fn filled(
     id: impl Into<SharedString>,
     name: impl Into<SharedString>,
     color: u32,
     lit: u32,
 ) -> Control {
-    clickable(id, name)
-        .bg(rgb(color))
+    clickable(id, name, Feel::Fill { rest: color, lit })
         .text_color(rgb(INK))
         .shadow(glow(color, 0x8c))
-        .hover(move |s| s.bg(rgb(lit)))
-        .active(move |s| s.bg(rgb(color)))
+}
+/// Row actions that fade in while the row's group is hovered. They float over
+/// the row without occluding it: an occluding child would end the very hover
+/// that shows it. A press on them must still not reach the row beneath.
+pub fn hover_actions(group: SharedString) -> Div {
+    row()
+        .absolute()
+        .right(px(3.))
+        .gap(px(1.))
+        .rounded_full()
+        .bg(rgb(0x1c1f28))
+        .opacity(0.)
+        .group_hover(group, |s| s.opacity(1.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 fn accent_control(id: impl Into<SharedString>, name: impl Into<SharedString>) -> Control {
     filled(id, name, ACCENT, 0xfff04d)
@@ -371,7 +718,7 @@ pub enum SendState {
     Off,
 }
 pub fn send_button(
-    id: &'static str,
+    id: impl Into<SharedString>,
     name: &'static str,
     icon: &'static str,
     state: SendState,
@@ -379,7 +726,7 @@ pub fn send_button(
     match state {
         SendState::Ready => accent_control(id, name),
         SendState::Stop => filled(id, name, RED, 0xff7a92),
-        SendState::Off => clickable(id, name)
+        SendState::Off => clickable(id, name, Feel::Still)
             .bg(rgba(TINT_STRONG))
             .text_color(rgb(FAINT))
             .cursor_default(),
@@ -388,7 +735,7 @@ pub fn send_button(
     .rounded_full()
     .justify_center()
     .tooltip(move |w, c| Tooltip::new(name).build(w, c))
-    .child(glyph(icon, 18.))
+    .icon(glyph(icon, 18.))
 }
 fn round(
     id: impl Into<SharedString>,
@@ -398,15 +745,20 @@ fn round(
     mark: f32,
 ) -> Control {
     let name = name.into();
-    clickable(id, name.clone())
-        .size(px(size))
-        .rounded_full()
-        .justify_center()
-        .text_color(rgb(MUTED))
-        .hover(|s| s.bg(rgba(TINT_STRONG)).text_color(rgb(FG)))
-        .active(|s| s.bg(rgba(LINE_STRONG)))
-        .tooltip(move |w, c| Tooltip::new(name.clone()).build(w, c))
-        .child(glyph(icon, mark))
+    clickable(
+        id,
+        name.clone(),
+        Feel::Wash {
+            hover: TINT_STRONG,
+            press: LINE_STRONG,
+        },
+    )
+    .size(px(size))
+    .rounded_full()
+    .justify_center()
+    .text_color(rgb(MUTED))
+    .tooltip(move |w, c| Tooltip::new(name.clone()).build(w, c))
+    .icon(glyph(icon, mark))
 }
 pub fn icon_button(
     id: impl Into<SharedString>,
@@ -431,7 +783,7 @@ pub fn button(
         .bg(rgba(TINT))
         .border_color(rgba(LINE))
         .font_weight(FontWeight::MEDIUM)
-        .when(!icon.is_empty(), |el| el.child(glyph(icon, 14.)))
+        .when(!icon.is_empty(), |el| el.icon(glyph(icon, 14.)))
         .child(name)
 }
 pub fn primary(
@@ -444,7 +796,7 @@ pub fn primary(
         .px(px(14.))
         .rounded_full()
         .font_weight(FontWeight::SEMIBOLD)
-        .when(!icon.is_empty(), |el| el.child(glyph(icon, 14.)))
+        .when(!icon.is_empty(), |el| el.icon(glyph(icon, 14.)))
         .child(name)
 }
 /// The lit state shared by every picked row: a yellow wash with a hairline ring.
@@ -472,7 +824,7 @@ pub fn option(
         .aria_selected(selected)
         .when(selected, |el| picked(el).text_color(rgb(FG)))
         .when(!icon.is_empty(), |el| {
-            el.child(glyph(icon, 15.).text_color(rgb(if selected { ACCENT } else { MUTED })))
+            el.icon(glyph(icon, 15.).text_color(rgb(if selected { ACCENT } else { MUTED })))
         })
         .child(div().flex_1().truncate().child(name))
 }

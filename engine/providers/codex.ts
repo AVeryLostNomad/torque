@@ -1,9 +1,9 @@
 import { homedir } from 'node:os'
 import { realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
-import type { HarnessRequest } from '../types.ts'
+import type { HarnessRequest, ModelRow } from '../types.ts'
 import { Activities, approve } from './activity.ts'
-import type { Frame, Protocol } from './process.ts'
+import { bounded, harnessEnv, modelRow, type Frame, type Protocol } from './process.ts'
 
 async function generatedImage(item: Frame, req: HarnessRequest, events: Activities) {
   if (item.result && events.image(item.result, undefined, item.id)) return true
@@ -12,7 +12,8 @@ async function generatedImage(item: Frame, req: HarnessRequest, events: Activiti
   if (!item.savedPath || !isAbsolute(item.savedPath)) return false
   const path = await realpath(item.savedPath).catch(() => undefined)
   if (!path) return false
-  const home = req.env?.CODEX_HOME || process.env.CODEX_HOME || join(homedir(), '.codex')
+  const home =
+    req.env?.CODEX_HOME || harnessEnv('codex').CODEX_HOME || process.env.CODEX_HOME || join(homedir(), '.codex')
   for (const dir of [join(home, 'generated_images'), req.cwd]) {
     const root = await realpath(dir).catch(() => undefined)
     if (!root) continue
@@ -50,20 +51,41 @@ async function permission(method: string, p: Frame, req: HarnessRequest) {
   }
 }
 
+const client = { name: 'torque', title: 'Torque', version: '0.1.0' }
+// Who is signed in, without listing models or starting a thread.
+export function codexAccount(found: (name: string) => void): Protocol {
+  return {
+    start(send) {
+      send({ id: 1, method: 'initialize', params: { clientInfo: client, capabilities: { experimentalApi: false } } })
+    },
+    async receive({ id, result }, send) {
+      if (id === 1) {
+        send({ method: 'initialized', params: {} })
+        send({ id: 2, method: 'account/read', params: {} })
+      }
+      if (id !== 2) return
+      // An API-key login has no address: name the kind of account instead.
+      const account = result?.account
+      found(bounded(account?.email) || (account?.type === 'apiKey' ? 'API key' : ''))
+      return []
+    },
+  }
+}
+
 export function codex(req?: HarnessRequest): Protocol {
   const events = req && new Activities(req)
   let threadId: string | undefined
   let turnId: string | undefined
   const streamed = new Set<string>()
   const changes = new Map<string, unknown>()
-  const models: string[] = []
+  const models: ModelRow[] = []
   return {
     start(send) {
       send({
         id: 1,
         method: 'initialize',
         params: {
-          clientInfo: { name: 'torque', title: 'Torque', version: '0.1.0' },
+          clientInfo: client,
           capabilities: { experimentalApi: false, requestAttestation: false, requiredHumanApproval: true },
         },
       })
@@ -99,7 +121,14 @@ export function codex(req?: HarnessRequest): Protocol {
       }
       if (!req || !events) {
         if (id !== 2) return
-        for (const row of result.data) if (!row.hidden) models.push(row.model || row.id)
+        for (const item of result.data) {
+          if (item.hidden) continue
+          const row = modelRow(item.model || item.id, item.displayName, item.description)
+          if (!row) continue
+          models.push(row)
+          // `default` runs whichever model the account's plan marks as such.
+          if (item.isDefault) models.unshift({ id: 'default', name: 'Default', detail: row.name })
+        }
         if (!result.nextCursor) return models
         send({ id: 2, method: 'model/list', params: { cursor: result.nextCursor } })
         return

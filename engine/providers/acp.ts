@@ -1,6 +1,6 @@
 import type { HarnessRequest } from '../types.ts'
 import { Activities, approve } from './activity.ts'
-import type { Frame, Protocol } from './process.ts'
+import { modelRow, type Frame, type Protocol } from './process.ts'
 
 // Antigravity ACP v1 accepts stdio servers without changing the user's config.
 export function acp(cwd: string, req?: HarnessRequest): Protocol {
@@ -82,9 +82,10 @@ export function acp(cwd: string, req?: HarnessRequest): Protocol {
         )
         if (!req) {
           if (canClose) send({ jsonrpc, id: 5, method: 'session/close', params: { sessionId } })
-          if (model)
-            return model.options.flatMap((group: Frame) => (group.options || [group]).map((m: Frame) => m.value))
-          return (result.models?.availableModels || []).map((m: Frame) => m.modelId)
+          const listed: Frame[] = model
+            ? model.options.flatMap((group: Frame) => group.options || [group])
+            : result.models?.availableModels || []
+          return listed.flatMap((m) => modelRow(m.value ?? m.modelId, m.name, m.description) ?? [])
         }
         if (req.model && req.model !== 'default') {
           send(

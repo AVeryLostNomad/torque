@@ -1,5 +1,6 @@
 import type { Activity, Device, HarnessRequest, Inspection, Interaction, Picture, Provider } from './types.ts'
-import { ancestry, id, provider, text, type Message, type Thread } from './protocol.ts'
+import { z } from 'zod'
+import { ancestry, id, identifier, provider, text, type Message, type Thread } from './protocol.ts'
 import type { Room } from './room.ts'
 import type { Broadcast, Mesh } from './mesh.ts'
 import type { Worktrees } from './worktrees.ts'
@@ -11,6 +12,7 @@ import { models, run } from './providers/index.ts'
 import { builtins, engineArgs, toolHost, type ToolCall } from './tools.ts'
 import type { Chat } from './agent/contracts.ts'
 import { Steering } from './agent/loop/steering.ts'
+import { Guard } from './guard.ts'
 import { controls } from './agent/loop/controls.ts'
 
 export type Turn = {
@@ -32,8 +34,26 @@ type Dispatch = {
   isolate?: boolean
   note?: string
 }
-type Approval = { title: string; detail: string; options?: string[] }
+// `flagged` marks an approval the reviewer blocked, with why and what for.
+type Approval = {
+  title: string
+  detail: string
+  options?: string[]
+  flagged?: boolean
+  reason?: string
+  intent?: string
+}
+// The conversation whose turn is asking, so the question can be shown there.
+type Asker = { project: string; thread: string }
 export type Runner = (req: HarnessRequest) => Promise<void>
+const script = z.object({
+  // '' is the project's own checkout: the requester had no conversation open.
+  thread: z.union([identifier, z.literal('')]),
+  source: z.string().min(1).max(128_000),
+  shell: z.enum(['bash', 'powershell', 'cmd']).optional(),
+  job: identifier,
+})
+const scriptStop = z.object({ stop: identifier })
 const MAX_DEPTH = 3
 
 export function mention(prompt: string, devices: Device[]) {
@@ -106,18 +126,20 @@ export class Agents {
   readonly running = new Map<string, AbortController>()
   private steering = new Map<string, Steering>()
   private approvals = new Map<string, (value: boolean | string) => void>()
+  private scripts = new Map<string, AbortController>()
   private tasks = new Set<Promise<void>>()
   constructor(
     private mesh: Mesh,
     private trees: Worktrees,
     private output: Outputs,
     private send: Broadcast,
-    private runner?: Runner
+    private runner?: Runner,
+    readonly guard = new Guard(() => mesh.profile.settings.apiKeys)
   ) {}
   approve(key: string, value: boolean | string) {
     this.approvals.get(key)?.(value)
   }
-  private confirm(info: Approval, signal?: AbortSignal) {
+  private confirm(info: Approval, asker: Asker, signal?: AbortSignal) {
     signal?.throwIfAborted()
     const key = id()
     const { promise, resolve } = Promise.withResolvers<boolean | string>()
@@ -128,7 +150,8 @@ export class Agents {
       if (info.options) resolve(typeof value === 'string' ? value : false)
       else resolve(value === true)
     })
-    this.send('approval', { id: key, ...info })
+    const { title, detail, options, flagged = false, reason = '', intent = '' } = info
+    this.send('approval', { id: key, title, detail, options, ...asker, flagged, reason, intent })
     return promise.finally(() => {
       clearTimeout(timeout)
       signal?.removeEventListener('abort', deny)
@@ -143,7 +166,7 @@ export class Agents {
       return models(selected, this.mesh.profile.settings.apiKeys)
     }
     if (kind === 'approve' || kind === 'ask') {
-      const { title, detail, options } = body as Approval
+      const { title, detail, options, thread, flagged, reason, intent } = body as Approval & { thread?: unknown }
       if (
         typeof title !== 'string' ||
         typeof detail !== 'string' ||
@@ -151,7 +174,22 @@ export class Agents {
           (!Array.isArray(options) || options.length > 8 || !options.every((s) => typeof s === 'string')))
       )
         throw Error('Invalid question from device.')
-      return this.confirm({ title, detail, options: kind === 'ask' ? options : undefined })
+      // Devices before this field existed do not name the conversation.
+      const asked = typeof thread === 'string' && room.threads.has(thread) ? thread : ''
+      // Only an approval can be flagged, and older devices send none of this.
+      const blocked = kind === 'approve' && flagged === true
+      const words = (value: unknown) => (blocked && typeof value === 'string' ? value.slice(0, 600) : '')
+      return this.confirm(
+        {
+          title,
+          detail,
+          options: kind === 'ask' ? options : undefined,
+          flagged: blocked,
+          reason: words(reason),
+          intent: words(intent),
+        },
+        { project: room.project.id, thread: asked }
+      )
     }
     if (kind === 'interact') {
       const { thread, action, stop } = body as { thread: string; action: Interaction; stop?: boolean }
@@ -162,6 +200,28 @@ export class Agents {
       const { message } = body as { message: string }
       this.running.get(message)?.abort()
       return true
+    }
+    if (kind === 'script') {
+      const stop = scriptStop.safeParse(body)
+      if (stop.success) {
+        this.scripts.get(`${from}:${stop.data.stop}`)?.abort()
+        return true
+      }
+      const { thread, source, shell, job: key } = script.parse(body)
+      if (thread) {
+        await room.pull()
+        if (!room.threads.has(thread)) throw Error('Unknown remote conversation.')
+      }
+      // The same checkout a script started on this device would run in.
+      const cwd = await this.trees.prepare(room, thread)
+      if (room === this.mesh.active && room.selected === thread) this.mesh.updateCheckout()
+      const controller = new AbortController()
+      this.scripts.set(`${from}:${key}`, controller)
+      try {
+        return await this.output.script(room, thread, cwd, source, shell, controller.signal)
+      } finally {
+        this.scripts.delete(`${from}:${key}`)
+      }
     }
     await room.pull()
     const job = body as Dispatch
@@ -365,14 +425,40 @@ export class Agents {
             room,
             from,
             info.options ? 'ask' : 'approve',
-            { ...info, title: `${this.mesh.profile.hardware.name} · ${info.title}` },
+            { ...info, title: `${this.mesh.profile.hardware.name} · ${info.title}`, thread: job.thread },
             310_000
           )
-        : await this.confirm(info, signal)
+        : await this.confirm(info, { project: room.project.id, thread: job.thread }, signal)
       signal.throwIfAborted()
       return result
     }
-    const approve = async (title: string, detail: string) => (await askUser({ title, detail })) === true
+    // In auto mode a reviewer model passes ordinary work without a word and
+    // sends only what it blocks, or cannot judge, to a person. The review
+    // runs here, on the device that executes the turn.
+    const approve = async (title: string, detail: string) => {
+      signal.throwIfAborted()
+      const info: Approval = { title, detail }
+      if (this.mesh.profile.settings.approvals !== 'ask') {
+        const decision = await this.guard.review(
+          {
+            title,
+            detail,
+            cwd,
+            project: room.project.name,
+            intent: parts.findLast((part) => part.kind === 'text')?.text ?? '',
+            request: text(request),
+          },
+          signal
+        )
+        if (decision.verdict === 'allow') return true
+        if (decision.verdict === 'block') {
+          info.flagged = true
+          info.reason = decision.reason
+          info.intent = decision.intent
+        } else if (this.guard.firstTime(decision.notice)) this.send('notice', { message: decision.notice })
+      }
+      return (await askUser(info)) === true
+    }
     const invoke = async (call: ToolCall) => {
       signal.throwIfAborted()
       return this.tool(room, job, call, cwd, toolSignal, approve, emit, direct)
@@ -571,6 +657,7 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
   }
   async stop() {
     for (const controller of this.running.values()) controller.abort()
+    for (const controller of this.scripts.values()) controller.abort()
     for (const resolve of this.approvals.values()) resolve(false)
     await Promise.allSettled(this.tasks)
   }

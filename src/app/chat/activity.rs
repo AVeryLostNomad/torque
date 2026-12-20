@@ -129,6 +129,7 @@ impl Torque {
         mut content: Div,
         msg: &Message,
         width: f32,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let pairs = pairs(&msg.parts);
@@ -151,7 +152,22 @@ impl Torque {
                 continue;
             }
             content = match part.kind.as_str() {
-                "text" => content.child(rich(key, &part.text, msg.state == "running")),
+                "text" => {
+                    // Prose renders as Markdown; Torque Script becomes a block to run.
+                    let streaming = msg.state == "running";
+                    for (n, segment) in blocks::segments(&part.text).into_iter().enumerate() {
+                        let id = format!("{key}-{n}");
+                        content = match segment {
+                            blocks::Segment::Prose(text) => {
+                                content.child(rich(id, text, streaming))
+                            }
+                            blocks::Segment::Script { source, closed } => {
+                                content.child(self.exec_block(id, source, closed, w, cx))
+                            }
+                        };
+                    }
+                    content
+                }
                 "status" if cancelled && index + 1 == msg.parts.len() && part.title.is_none() => {
                     cancelled = false;
                     let reason = match part.text.as_str() {

@@ -112,7 +112,7 @@ impl Torque {
         self.issue(json!({"op":"addRepo","id":id}), cx);
         self.set_popup(Popup::None, cx);
     }
-    fn toggle_menu(
+    pub(super) fn toggle_menu(
         &mut self,
         popup: Popup,
         target: String,
@@ -447,22 +447,19 @@ impl Torque {
             .when(!self.readonly() || project != self.workspace.project, |el| {
                 let pid = project.to_owned();
                 el.child(
-                    icon_button(format!("delete-{remove}"), "Delete conversation", "trash")
-                        .occlude()
-                        .absolute()
-                        .right(px(3.))
-                        .size(px(24.))
-                        .opacity(0.)
-                        .group_hover(key, |s| s.opacity(1.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.prompt(
-                                "Delete this conversation?",
-                                "It disappears for everyone on the project. Its branch is kept; a clean worktree is removed.",
-                                "Delete",
-                                json!({"op":"deleteThread","id":remove,"project":pid}),
-                                cx,
-                            )
-                        })),
+                    hover_actions(key).child(
+                        icon_button(format!("delete-{remove}"), "Delete conversation", "trash")
+                            .size(px(24.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.prompt(
+                                    "Delete this conversation?",
+                                    "It disappears for everyone on the project. Its branch is kept; a clean worktree is removed.",
+                                    "Delete",
+                                    json!({"op":"deleteThread","id":remove,"project":pid}),
+                                    cx,
+                                )
+                            })),
+                    ),
                 )
             })
     }
@@ -631,15 +628,8 @@ impl Torque {
             )
             .child(card)
             .child(
-                row()
-                    .occlude()
-                    .absolute()
+                hover_actions(key)
                     .right(px(2.))
-                    .gap(px(1.))
-                    .rounded_full()
-                    .bg(rgb(0x1c1f28))
-                    .opacity(0.)
-                    .group_hover(key, |s| s.opacity(1.))
                     .when(p.role != "viewer", |el| {
                         el.child(
                             icon_button(format!("new-{id}"), "New conversation", "square-pen")
@@ -844,16 +834,13 @@ impl Torque {
                     })),
             )
             .child(
-                icon_button(format!("color-{group}"), "Ring color", "palette")
-                    .occlude()
-                    .absolute()
-                    .right(px(3.))
-                    .size(px(24.))
-                    .opacity(0.)
-                    .group_hover(key, |s| s.opacity(1.))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.toggle_menu(Popup::Group, palette.clone(), w, cx)
-                    })),
+                hover_actions(key).child(
+                    icon_button(format!("color-{group}"), "Ring color", "palette")
+                        .size(px(24.))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.toggle_menu(Popup::Group, palette.clone(), w, cx)
+                        })),
+                ),
             );
         // The ring: one colored outline around everything the group holds.
         let mut block = col()
@@ -1006,13 +993,11 @@ impl Torque {
             });
         let sorting = reveal("menu-sort", self.popup == Popup::Sort, 200, w, cx);
         let adding = reveal("menu-add", self.popup == Popup::Add, 220, w, cx);
-        pane()
+        col()
             .w(px(RAIL))
             .flex_shrink_0()
             .h_full()
             .relative()
-            .rounded(px(28.))
-            .overflow_hidden()
             .child(
                 row()
                     .h(px(56.))
@@ -1020,15 +1005,16 @@ impl Torque {
                     .pr(px(10.))
                     .flex_shrink_0()
                     .gap(px(8.))
-                    .when(cfg!(target_os = "macos"), |e| e.pl(px(84.)))
+                    // The window's traffic lights sit in this corner.
+                    .when(cfg!(target_os = "macos"), |e| e.pl(px(86.)))
                     .child(mark(20.))
                     .child(heading("Torque").text_size(px(15.)))
                     .child(space())
                     .child(
-                        icon_button("hide-rail", "Hide projects", "panel-left").on_click(
+                        icon_button("hide-rail", "Collapse sidebar", "panel-left-close").on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.rail = false;
-                                cx.notify()
+                                this.set_popup(Popup::None, cx);
+                                this.update_prefs(|prefs| prefs.slim = true, cx)
                             }),
                         ),
                     ),
@@ -1128,30 +1114,359 @@ impl Torque {
             .when(sorting > 0.001, |el| el.child(self.sort_menu(sorting, cx)))
             .when(adding > 0.001, |el| el.child(self.add_menu(adding, cx)))
     }
-    fn topbar(&self, rail: bool, width: f32, cx: &mut Context<Self>) -> Div {
+    /// The sidebar folded down to its essentials: one tile per project, and
+    /// the same add, settings and account controls underneath.
+    fn slim_rail(&self, cx: &mut Context<Self>) -> Div {
+        let mut tiles = col()
+            .id("rail-projects")
+            .flex_1()
+            .w_full()
+            .items_center()
+            .gap(px(7.))
+            .py(px(4.))
+            .overflow_y_scroll();
+        for p in self.sidebar_projects(cx) {
+            let id = p.id.clone();
+            let active = p.id == self.workspace.project;
+            let live = self.running(&p.id);
+            let ring = (!p.group.is_empty())
+                .then(|| self.group_color(&p.group))
+                .flatten();
+            let tone = ring.unwrap_or(if active { ACCENT } else { MUTED });
+            let initials = p
+                .title()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .take(2)
+                .filter_map(|word| word.chars().next())
+                .collect::<String>()
+                .to_uppercase();
+            let name = if p.group.is_empty() {
+                p.name.clone()
+            } else {
+                format!("{} · {}", p.name, p.group)
+            };
+            tiles = tiles.child(
+                control(format!("rail-{id}"), p.name.clone())
+                    .size(px(44.))
+                    .rounded(px(15.))
+                    .justify_center()
+                    .relative()
+                    .aria_selected(active)
+                    .when(active, picked)
+                    .child(
+                        tile(34., tone)
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(12.))
+                            .child(initials),
+                    )
+                    .when_some(live.first(), |el, provider| {
+                        el.child(div().absolute().top(px(2.)).right(px(2.)).child(pulse(
+                            SharedString::from(format!("rail-live-{id}")),
+                            row().child(dot(provider_tone(provider))),
+                        )))
+                    })
+                    .tooltip(move |w, c| Tooltip::new(name.clone()).build(w, c))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.issue(json!({"op":"project","id":id}), cx)
+                    })),
+            );
+        }
+        col()
+            .w(px(SLIM))
+            .flex_shrink_0()
+            .h_full()
+            .items_center()
+            .gap(px(4.))
+            .pb(px(10.))
+            // Below the traffic lights, which span this whole card on macOS.
+            .pt(px(if cfg!(target_os = "macos") { 52. } else { 12. }))
+            .child(
+                icon_button("show-rail", "Expand sidebar", "panel-left-open").on_click(
+                    cx.listener(|this, _, _, cx| this.update_prefs(|prefs| prefs.slim = false, cx)),
+                ),
+            )
+            .child(rule().w(px(34.)).my(px(4.)))
+            .child(tiles)
+            .child(
+                icon_button("rail-add", "Add a project", "plus").on_click(cx.listener(
+                    |this, _, w, cx| {
+                        this.update_prefs(|prefs| prefs.slim = false, cx);
+                        this.open_panel(Panel::Closed, w, cx);
+                        this.toggle_menu(Popup::Add, String::new(), w, cx)
+                    },
+                )),
+            )
+            .child(
+                icon_button("rail-search", "Search projects and chats", "search").on_click(
+                    cx.listener(|this, _, w, cx| {
+                        this.update_prefs(|prefs| prefs.slim = false, cx);
+                        this.open_panel(Panel::Closed, w, cx);
+                        this.fields.focus("search", w, cx)
+                    }),
+                ),
+            )
+            .child(
+                icon_button("rail-settings", "Settings", "settings").on_click(cx.listener(
+                    |this, _, w, cx| {
+                        this.account.tab = 0;
+                        this.toggle_panel(Panel::Settings, w, cx)
+                    },
+                )),
+            )
+            .child(
+                control("rail-account", "Account and devices")
+                    .size(px(44.))
+                    .rounded(px(15.))
+                    .justify_center()
+                    .relative()
+                    .child(tile(32., ACCENT).child(glyph(
+                        if self.workspace.identity.is_some() {
+                            "github"
+                        } else {
+                            "monitor"
+                        },
+                        16.,
+                    )))
+                    .child(div().absolute().bottom(px(3.)).right(px(3.)).child(dot(
+                        if self.workspace.connected || self.workspace.hub.is_empty() {
+                            MINT
+                        } else {
+                            AMBER
+                        },
+                    )))
+                    .tooltip(|w, c| Tooltip::new("Account and devices").build(w, c))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.account.tab = 1;
+                        this.open_panel(Panel::Settings, w, cx)
+                    })),
+            )
+    }
+    /// A breadcrumb that opens a switcher. It reports where it sits so the
+    /// menu can open right under it.
+    fn crumb(
+        &self,
+        id: &'static str,
+        name: &'static str,
+        menu: Popup,
+        first: bool,
+        cx: &mut Context<Self>,
+    ) -> Control {
+        let spot = self.crumbs.clone();
+        control(id, name)
+            .h(px(30.))
+            .pl(px(8.))
+            .pr(px(6.))
+            .gap(px(5.))
+            .rounded(px(10.))
+            .min_w_0()
+            .relative()
+            .aria_expanded(self.popup == menu)
+            .when(self.popup == menu, |el| el.bg(rgba(TINT_STRONG)))
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        let (project, chat) = spot.get();
+                        let x = bounds.origin.x.as_f32();
+                        spot.set(if first { (x, chat) } else { (project, x) })
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_click(cx.listener(move |this, _, w, cx| {
+                if this.popup == menu {
+                    return this.set_popup(Popup::None, cx);
+                }
+                this.pick = 0;
+                this.fields.set("switch", "", w, cx);
+                this.fields.focus("switch", w, cx);
+                this.set_popup(menu, cx)
+            }))
+    }
+    /// Rows the open switcher offers, after filtering: id, title, detail,
+    /// whether it is the current one, and the harness running in it.
+    fn switch_rows(&self, cx: &App) -> Vec<(String, String, String, bool, Option<String>)> {
+        let query = self.fields.get("switch", cx).trim().to_lowercase();
+        let matches = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
+        if self.shown_switch == Popup::Projects {
+            self.projects
+                .iter()
+                .filter(|p| p.listed() && (matches(&p.name) || matches(&p.group)))
+                .map(|p| {
+                    (
+                        p.id.clone(),
+                        p.title().to_owned(),
+                        p.owner()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| p.group.clone()),
+                        p.id == self.workspace.project,
+                        self.running(&p.id).first().map(|s| (*s).to_owned()),
+                    )
+                })
+                .collect()
+        } else {
+            let mut rows = Vec::new();
+            if !self.readonly() && matches("New conversation") {
+                rows.push((
+                    String::new(),
+                    "New conversation".to_owned(),
+                    String::new(),
+                    self.workspace.thread.is_empty(),
+                    None,
+                ));
+            }
+            rows.extend(
+                self.chats(&self.workspace.project)
+                    .iter()
+                    .filter(|t| matches(&t.title))
+                    .map(|t| {
+                        (
+                            t.id.clone(),
+                            t.title.clone(),
+                            ago(t.at),
+                            t.id == self.workspace.thread,
+                            t.agent
+                                .as_ref()
+                                .filter(|a| a.state == "running")
+                                .map(|a| a.provider.clone()),
+                        )
+                    }),
+            );
+            rows
+        }
+    }
+    fn switch_to(&mut self, id: String, cx: &mut Context<Self>) {
+        let command = if self.popup == Popup::Projects {
+            json!({"op":"project","id":id})
+        } else {
+            json!({"op":"open","project":self.workspace.project,"id":id})
+        };
+        self.set_popup(Popup::None, cx);
+        self.issue(command, cx);
+    }
+    /// Enter takes the highlighted row.
+    pub(super) fn switch_first(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.switch_rows(cx);
+        if let Some(row) = rows.get(self.pick.min(rows.len().saturating_sub(1))) {
+            self.switch_to(row.0.clone(), cx)
+        }
+    }
+    fn switcher(&self, progress: f32, left: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let projects = self.shown_switch == Popup::Projects;
+        let rows = self.switch_rows(cx);
+        let pick = self.pick.min(rows.len().saturating_sub(1));
+        let mut list = col()
+            .id("switch-list")
+            .gap(px(2.))
+            .max_h(px(336.))
+            .overflow_y_scroll();
+        for (index, (id, title, detail, current, live)) in rows.iter().enumerate() {
+            let target = id.clone();
+            let icon = if projects {
+                "folder"
+            } else if id.is_empty() {
+                "square-pen"
+            } else {
+                "message-square"
+            };
+            list = list.child(
+                option(format!("switch-{index}"), title.clone(), "", index == pick)
+                    .h(px(36.))
+                    .child(match live {
+                        Some(provider) => pulse(
+                            SharedString::from(format!("switch-live-{index}")),
+                            row().child(
+                                glyph(provider_icon(provider), 14.)
+                                    .text_color(rgb(provider_tone(provider))),
+                            ),
+                        )
+                        .into_any_element(),
+                        None => glyph(icon, 14.)
+                            .text_color(rgb(if *current { ACCENT } else { FAINT }))
+                            .into_any_element(),
+                    })
+                    .child(
+                        dim(detail.clone())
+                            .flex_shrink_0()
+                            .max_w(px(120.))
+                            .truncate()
+                            .text_color(rgb(FAINT)),
+                    )
+                    .when(*current, |el| {
+                        el.child(glyph("check", 14.).text_color(rgb(MINT)))
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.switch_to(target.clone(), cx)),
+                    ),
+            );
+        }
+        floating(glass(), progress, TOP + 6.)
+            .id("switcher")
+            .occlude()
+            .left(px(left.max(0.)))
+            .w(px(340.))
+            .gap(px(4.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if matches!(this.popup, Popup::Projects | Popup::Chats) {
+                    this.set_popup(Popup::None, cx)
+                }
+            }))
+            .child(
+                row()
+                    .px(px(9.))
+                    .pt(px(6.))
+                    .child(eyebrow(if projects {
+                        "Switch project"
+                    } else {
+                        "Conversations in this project"
+                    }))
+                    .child(space())
+                    .child(kbd("↑↓"))
+                    .child(div().w(px(4.)))
+                    .child(kbd("↵")),
+            )
+            .child(
+                row()
+                    .mx(px(3.))
+                    .pl(px(11.))
+                    .pr(px(6.))
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgba(WELL))
+                    .border_1()
+                    .border_color(rgba(LINE))
+                    .gap(px(6.))
+                    .child(glyph("search", 14.).text_color(rgb(MUTED)))
+                    .child(
+                        div().flex_1().child(
+                            self.fields
+                                .input("switch")
+                                .appearance(false)
+                                .bordered(false)
+                                .cleanable(true),
+                        ),
+                    ),
+            )
+            .child(list)
+            .when(rows.is_empty(), |el| {
+                el.child(dim("Nothing matches.").p(px(9.)))
+            })
+    }
+    fn topbar(&self, width: f32, cx: &mut Context<Self>) -> Div {
         // The tools never give way; the breadcrumb sheds detail as space runs out.
         let compact = width < 780.;
         let tiny = width < 500.;
-        let mut left = row().min_w_0().gap(px(9.)).flex_1().overflow_hidden();
-        if !rail {
-            if cfg!(target_os = "macos") {
-                left = left.pl(px(64.));
-            }
-            left = left.child(
-                icon_button("show-rail", "Show projects", "panel-left").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.rail = true;
-                        cx.notify()
-                    },
-                )),
-            );
-        }
+        let mut left = row().min_w_0().gap(px(2.)).flex_1().overflow_hidden();
         if let Some(p) = self.project() {
             left = left.child(
-                heading(p.title().to_owned())
-                    .truncate()
+                self.crumb("crumb-project", "Switch project", Popup::Projects, true, cx)
                     .flex_shrink_0()
-                    .max_w(px(if compact { 130. } else { 230. })),
+                    .max_w(px(if compact { 150. } else { 250. }))
+                    .child(heading(p.title().to_owned()).truncate())
+                    .child(glyph("chevrons-up-down", 12.).text_color(rgb(FAINT))),
             );
             if !compact {
                 let chat = self
@@ -1160,8 +1475,15 @@ impl Torque {
                     .unwrap_or_else(|| "New conversation".into());
                 left = left
                     .child(glyph("chevron-right", 13.).text_color(rgb(FAINT)))
-                    .child(dim(chat).truncate().min_w_0().text_size(px(13.)));
+                    .child(
+                        self.crumb("crumb-chat", "Switch conversation", Popup::Chats, false, cx)
+                            .flex_shrink(1.)
+                            .text_color(rgb(MUTED))
+                            .child(div().truncate().min_w_0().child(chat))
+                            .child(glyph("chevrons-up-down", 12.).text_color(rgb(FAINT))),
+                    );
             }
+            left = left.child(div().w(px(5.)).flex_shrink_0());
             let git = self.git.data.as_ref();
             let branch = git
                 .map(|g| {
@@ -1206,6 +1528,24 @@ impl Torque {
             left = left.child(dim("Workspace").font_weight(FontWeight::MEDIUM));
         }
         let mut tools = row().gap(px(2.)).flex_shrink_0();
+        // Someone is waiting on an answer in a conversation that is not open.
+        if let Some(a) = self
+            .approvals
+            .iter()
+            .find(|a| !a.thread.is_empty() && self.waiting().is_none_or(|w| w.id != a.id))
+        {
+            let (project, thread) = (a.project.clone(), a.thread.clone());
+            tools = tools.child(
+                button("go-waiting", "Needs your answer", "message-square")
+                    .h(px(28.))
+                    .mr(px(4.))
+                    .text_color(rgb(AMBER))
+                    .border_color(rgba((AMBER << 8) | 0x59))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.issue(json!({"op":"open","project":project,"id":thread}), cx)
+                    })),
+            );
+        }
         if self.project().is_some() {
             for p in [
                 Panel::Files,
@@ -1213,7 +1553,6 @@ impl Torque {
                 Panel::Boards,
                 Panel::Environment,
                 Panel::People,
-                Panel::Terminal,
                 Panel::Preview,
             ] {
                 let mut tool = icon_button(format!("tab-{}", p.icon()), p.title(), p.icon())
@@ -1232,13 +1571,13 @@ impl Torque {
                 }
                 tools = tools.child(tool);
             }
-        }
-        if !rail {
+            let busy = self.console.jobs.iter().any(|j| j.exit.is_none());
             tools = tools.child(
-                icon_button("top-settings", "Settings", "settings").on_click(
-                    cx.listener(|this, _, w, cx| this.toggle_panel(Panel::Settings, w, cx)),
-                ),
-            )
+                icon_button("tab-terminal", "Terminal · Ctrl `", "square-terminal")
+                    .when(self.dock, |e| picked(e).text_color(rgb(ACCENT)))
+                    .when(busy && !self.dock, |e| e.text_color(rgb(MINT)))
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_dock(w, cx))),
+            );
         }
         pane()
             .flex_row()
@@ -1246,7 +1585,7 @@ impl Torque {
             .h(px(TOP))
             .flex_shrink_0()
             .rounded(px(24.))
-            .pl(px(16.))
+            .pl(px(8.))
             .pr(px(9.))
             .gap(px(8.))
             .child(left)
@@ -1328,7 +1667,7 @@ impl Torque {
                                 .h(px(40.))
                                 .px(px(16.))
                                 .on_click(cx.listener(|this, _, w, cx| {
-                                    this.rail = true;
+                                    this.update_prefs(|prefs| prefs.slim = false, cx);
                                     this.open_panel(Panel::Closed, w, cx);
                                     this.toggle_menu(Popup::Add, String::new(), w, cx)
                                 })),
@@ -1365,96 +1704,6 @@ impl Torque {
                     ),
             ));
         }
-        if let Some(a) = self.approvals.front() {
-            let key = a.id.clone();
-            let deny = key.clone();
-            if let Some(options) = &a.options {
-                let mut choices = col().gap(px(4.)).id("answers").overflow_y_scroll();
-                for (index, answer) in options.iter().enumerate() {
-                    let answer = answer.clone();
-                    let id = key.clone();
-                    choices = choices.child(
-                        option(
-                            format!("answer-{index}"),
-                            answer.clone(),
-                            "message-square",
-                            false,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.issue(json!({"op":"approve","id":id,"answer":answer}), cx)
-                        })),
-                    );
-                }
-                return Some((
-                    SharedString::from(format!("ask-{}", a.id)),
-                    glass()
-                        .w(px(520.))
-                        .max_h(px(520.))
-                        .child(heading(a.title.clone()).text_size(px(16.)))
-                        .child(label(a.detail.clone()).line_height(px(20.)))
-                        .child(choices)
-                        .child(self.fields.input("answer"))
-                        .child(
-                            row()
-                                .justify_end()
-                                .gap(px(8.))
-                                .child(button("skip", "Skip", "").on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.issue(
-                                            json!({"op":"approve","id":deny,"allow":false}),
-                                            cx,
-                                        )
-                                    },
-                                )))
-                                .child(primary("reply", "Send answer", "arrow-up").on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        let answer = this.fields.get("answer", cx);
-                                        if !answer.trim().is_empty() {
-                                            this.issue(
-                                                json!({"op":"approve","id":key,"answer":answer}),
-                                                cx,
-                                            )
-                                        }
-                                    }),
-                                )),
-                        ),
-                ));
-            }
-            return Some((
-                SharedString::from(format!("approve-{}", a.id)),
-                glass()
-                    .w(px(520.))
-                    .max_h(px(480.))
-                    .child(heading(a.title.clone()).text_size(px(16.)))
-                    .child(
-                        inset().id("detail").overflow_y_scroll().child(
-                            label(short(&a.detail, 18000))
-                                .font_family(MONO)
-                                .text_size(px(12.)),
-                        ),
-                    )
-                    .child(
-                        row()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(button("deny", "Deny", "").on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.issue(json!({"op":"approve","id":deny,"allow":false}), cx)
-                                },
-                            )))
-                            .child(
-                                primary("allow", "Allow once", "check").on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.issue(
-                                            json!({"op":"approve","id":key,"allow":true}),
-                                            cx,
-                                        )
-                                    },
-                                )),
-                            ),
-                    ),
-            ));
-        }
         let c = self.confirm.as_ref()?;
         Some((
             SharedString::from(format!("confirm-{}", c.title)),
@@ -1479,8 +1728,15 @@ impl Torque {
                         )))
                         .child(primary("yes", c.button.clone(), "").on_click(cx.listener(
                             |this, _, _, cx| {
-                                if let Some(confirm) = this.confirm.take() {
-                                    this.issue(confirm.command, cx)
+                                // Several commands can ride on one confirmation, in order.
+                                match this.confirm.take().map(|confirm| confirm.command) {
+                                    Some(Value::Array(commands)) => {
+                                        for command in commands {
+                                            this.issue(command, cx)
+                                        }
+                                    }
+                                    Some(command) => this.issue(command, cx),
+                                    None => {}
                                 }
                             },
                         ))),
@@ -1583,11 +1839,77 @@ impl Torque {
                 ),
         )
     }
+    /// The banner for a release on its way: downloading, then ready to restart into.
+    fn update_banner(&self, release: &Release, cx: &mut Context<Self>) -> Div {
+        let version = release.version.clone();
+        let ready = release.state == "ready";
+        let installing = release.state == "installing";
+        let (icon, text) = match release.state.as_str() {
+            "ready" => (
+                "sparkles",
+                format!("Torque {version} is ready. It installs when you restart or quit."),
+            ),
+            "installing" => ("rotate-cw", format!("Installing Torque {version}…")),
+            _ => (
+                "cloud-download",
+                format!(
+                    "Torque {version} is on its way · {}%",
+                    (release.progress.clamp(0., 1.) * 100.) as u32
+                ),
+            ),
+        };
+        pane()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .h(px(44.))
+            .flex_shrink_0()
+            .relative()
+            .overflow_hidden()
+            .rounded(px(18.))
+            .border_color(rgba((ACCENT << 8) | 0x47))
+            .pl(px(14.))
+            .pr(px(6.))
+            .gap(px(10.))
+            .when(!ready && !installing, |el| {
+                // The download fills the banner from the left.
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(relative(release.progress.clamp(0.02, 1.)))
+                        .bg(rgba((ACCENT << 8) | 0x14)),
+                )
+            })
+            .child(glyph(icon, 16.).text_color(rgb(ACCENT)))
+            .child(label(text).text_color(rgb(FG)).truncate().flex_1())
+            .when(ready, |el| {
+                el.child(
+                    primary("install-update", "Restart to update", "rotate-cw")
+                        .h(px(30.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.issue(json!({"op":"installUpdate"}), cx)
+                        })),
+                )
+            })
+            .when(!installing, |el| {
+                el.child(
+                    icon_button("later-update", "Later", "x")
+                        .size(px(28.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.skipped.clone_from(&version);
+                            cx.notify()
+                        })),
+                )
+            })
+    }
+    pub(super) fn toggle_slim(&mut self, cx: &mut Context<Self>) {
+        self.set_popup(Popup::None, cx);
+        self.update_prefs(|prefs| prefs.slim = !prefs.slim, cx)
+    }
     fn escape(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(current) = self.approvals.front() {
-            self.issue(json!({"op":"approve","id":current.id,"allow":false}), cx);
-            return;
-        }
         if self.zoom.take().is_some() || self.confirm.take().is_some() {
             cx.notify();
             return;
@@ -1621,9 +1943,15 @@ impl Render for Torque {
         if self.notice.is_some() {
             self.last_notice.clone_from(&self.notice);
         }
-        let width = w.viewport_size().width.as_f32();
-        let rail = self.rail && (self.panel == Panel::Closed || width > 1180.);
-        let total = width - if rail { RAIL + GAP } else { 0. } - 2. * GAP;
+        if matches!(self.popup, Popup::Projects | Popup::Chats) {
+            self.shown_switch = self.popup;
+        }
+        let viewport = w.viewport_size();
+        let width = viewport.width.as_f32();
+        // With an inspector open on a small window the sidebar folds to its rail.
+        let full = !self.prefs().slim && (self.panel == Panel::Closed || width > 1180.);
+        let side = if full { RAIL } else { SLIM };
+        let total = width - side - 3. * GAP;
         if self.panel != Panel::Closed {
             self.panel_width = if self.panel.wide() || self.reading() {
                 (total * 0.53).max(380.)
@@ -1633,9 +1961,19 @@ impl Render for Torque {
         }
         let open = self.panel != Panel::Closed;
         let content = total - if open { self.panel_width + GAP } else { 0. };
-        // Both slideouts are clipped tracks: the card keeps its width and
-        // slides, so nothing inside reflows while it moves.
-        let rail_track = glide("rail", if rail { RAIL + GAP } else { 0. }, 420, w, cx);
+        if self.dock_height == 0. {
+            self.dock_height = match self.prefs().terminal_height {
+                saved if saved >= 120. => saved,
+                _ => 250.,
+            };
+        }
+        let dock_height = self
+            .dock_height
+            .min(viewport.height.as_f32() - TOP - 260.)
+            .max(120.);
+        // The slideouts are clipped tracks: each card keeps its final size
+        // and is revealed, so nothing inside reflows while it moves.
+        let side_track = glide("rail", side, 420, w, cx);
         let panel_track = glide(
             "inspector",
             if open { self.panel_width + GAP } else { 0. },
@@ -1643,41 +1981,137 @@ impl Render for Torque {
             w,
             cx,
         );
-        let mut center = col().flex_1().h_full().relative().gap(px(GAP));
-        center = center.child(self.topbar(rail, content, cx));
+        let dock_track = glide(
+            "dock",
+            if self.dock && self.project().is_some() {
+                dock_height + GAP
+            } else {
+                0.
+            },
+            340,
+            w,
+            cx,
+        );
+        let sliding = (side_track - side).abs() > 0.5
+            || (panel_track - if open { self.panel_width + GAP } else { 0. }).abs() > 0.5;
+        let banner = self
+            .release
+            .as_ref()
+            .filter(|r| r.version != self.skipped && r.state != "failed")
+            .cloned();
+        let announcing = reveal("update-banner", banner.is_some(), 320, w, cx);
+        if banner.is_some() {
+            self.last_release.clone_from(&banner);
+        }
+        // The conversation is laid out at its final width from the first
+        // frame of a slide. Re-wrapping every message on every frame is what
+        // makes a slide stutter; being clipped for a moment does not show.
+        let mut center = col().h_full().relative().gap(px(GAP));
+        center = if sliding {
+            center.w(px(content)).flex_shrink_0()
+        } else {
+            center.flex_1()
+        };
+        center = center.child(self.topbar(content, cx));
+        if announcing > 0.001
+            && let Some(release) = &self.last_release
+        {
+            center = center.child(unfold(
+                "update-banner-fold",
+                announcing,
+                self.update_banner(release, cx),
+            ));
+        }
         if self.project().is_some() {
             center = center.child(self.conversation(content, w, cx));
             if !self.readonly() {
                 center = center.child(self.composer_view(content, w, cx));
             }
+            if dock_track > 0.5 {
+                center = center.child(
+                    col()
+                        .w_full()
+                        .h(px(dock_track))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .opacity((dock_track / dock_height).clamp(0., 1.))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(dock_height + GAP))
+                                .flex_shrink_0()
+                                .child(self.terminal_dock(content, dock_height, w, cx)),
+                        ),
+                );
+            }
         } else {
             center = center.child(self.welcome(cx));
         }
         center = center.children(self.toast(w, cx));
+        let switching = reveal(
+            "menu-switch",
+            matches!(self.popup, Popup::Projects | Popup::Chats),
+            200,
+            w,
+            cx,
+        );
+        if switching > 0.001 {
+            let (project, chat) = self.crumbs.get();
+            let anchor = if self.shown_switch == Popup::Projects {
+                project
+            } else {
+                chat
+            };
+            center = center.child(self.switcher(switching, anchor - side_track - 2. * GAP, cx));
+        }
+        // One glass card that grows from the rail into the full sidebar; the
+        // two layouts cross-fade inside it at their own fixed widths.
+        let spread = ((side_track - SLIM) / (RAIL - SLIM)).clamp(0., 1.);
+        let mut side_card = pane()
+            .w(px(side_track))
+            .mr(px(GAP))
+            .flex_shrink_0()
+            .h_full()
+            .relative()
+            .rounded(px(28.))
+            .overflow_hidden();
+        if spread > 0.001 {
+            side_card = side_card.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .opacity(spread)
+                    .child(self.sidebar(w, cx)),
+            );
+        }
+        if spread < 0.999 {
+            side_card = side_card.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .opacity(1. - spread)
+                    .child(self.slim_rail(cx)),
+            );
+        }
         let mut body = row()
             .size_full()
             .items_stretch()
             .p(px(GAP))
-            .when(rail_track > 0.5, |el| {
-                el.child(
-                    row()
-                        .w(px(rail_track))
-                        .h_full()
-                        .flex_shrink_0()
-                        .justify_end()
-                        .overflow_hidden()
-                        .opacity((rail_track / RAIL).clamp(0., 1.))
-                        .child(
-                            div()
-                                .w(px(RAIL + GAP))
-                                .h_full()
-                                .flex_shrink_0()
-                                .pr(px(GAP))
-                                .child(self.sidebar(w, cx)),
-                        ),
-                )
-            })
-            .child(center);
+            .child(side_card)
+            .child(if sliding {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(center)
+            } else {
+                center
+            });
         if panel_track > 0.5 {
             body = body.child(
                 row()
@@ -1707,12 +2141,9 @@ impl Render for Torque {
             .track_focus(&self.focus)
             .key_context("Torque")
             .on_action(cx.listener(|this, _: &OpenProject, w, cx| this.choose_path("add", w, cx)))
-            .on_action(cx.listener(|this, _: &ToggleRail, _, cx| {
-                this.rail = !this.rail;
-                cx.notify()
-            }))
+            .on_action(cx.listener(|this, _: &ToggleRail, _, cx| this.toggle_slim(cx)))
             .on_action(cx.listener(|this, _: &SearchProjects, w, cx| {
-                this.rail = true;
+                this.update_prefs(|prefs| prefs.slim = false, cx);
                 this.open_panel(Panel::Closed, w, cx);
                 this.fields.focus("search", w, cx)
             }))
@@ -1728,17 +2159,44 @@ impl Render for Torque {
             )
             .on_action(cx.listener(|this, _: &Terminal, w, cx| {
                 if this.project().is_some() {
-                    this.toggle_panel(Panel::Terminal, w, cx)
+                    this.toggle_dock(w, cx)
                 }
             }))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
-                if ev.keystroke.key == "escape" {
+                let key = ev.keystroke.key.as_str();
+                if key == "escape" {
                     this.escape(w, cx);
                     cx.stop_propagation()
                 } else if this.popup == Popup::Mention {
                     this.mention_key(ev, w, cx)
+                } else if matches!(this.popup, Popup::Projects | Popup::Chats)
+                    && matches!(key, "up" | "down")
+                {
+                    let count = this.switch_rows(cx).len().max(1);
+                    this.pick = (this.pick.min(count - 1)
+                        + if key == "up" { count - 1 } else { 1 })
+                        % count;
+                    cx.stop_propagation();
+                    cx.notify()
                 }
             }))
+            // The terminal's top edge is dragged to resize it.
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, w, cx| {
+                if this.console.resizing {
+                    let bottom = w.viewport_size().height - px(GAP);
+                    this.dock_height = (bottom - ev.position.y).as_f32().clamp(120., 900.);
+                    cx.notify()
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if std::mem::take(&mut this.console.resizing) {
+                        let height = this.dock_height;
+                        this.update_prefs(|prefs| prefs.terminal_height = height, cx)
+                    }
+                }),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 for path in paths.paths() {
                     this.issue(
@@ -1754,5 +2212,6 @@ impl Render for Torque {
             .child(haze(0.04, 0.94, 0xb400ff, 0x42))
             .child(body)
             .children(self.overlay(w, cx))
+            .children(self.caret_layer(w, cx))
     }
 }

@@ -4,6 +4,7 @@ use gpui::{
     component::{Sizable as _, clipboard::Clipboard, text::TextViewStyle},
 };
 mod activity;
+mod blocks;
 mod details;
 
 /// Every fenced block carries its language and a one-click copy that
@@ -275,7 +276,7 @@ impl Torque {
                     if field.cursor() != 0 {
                         excerpt.insert(0, '\n');
                     }
-                    field.insert(excerpt, w, cx);
+                    field.insert(&excerpt, w, cx);
                     field.focus(w, cx);
                 });
                 cx.notify()
@@ -427,6 +428,7 @@ impl Torque {
             col().w_full().gap(px(10.)).flex_shrink_0(),
             msg,
             width - 62.,
+            w,
             cx,
         );
         if running && msg.parts.is_empty() {
@@ -495,7 +497,8 @@ impl Torque {
                 && (turn.thread.is_empty() || turn.thread == self.workspace.thread)
                 && !self.messages.last().is_some_and(|m| m.state == "running")
         });
-        if self.messages.is_empty() && pending.is_none() {
+        let waiting = self.waiting();
+        if self.messages.is_empty() && pending.is_none() && waiting.is_none() {
             return self.empty_chat(width < 565., cx).into_any_element();
         }
         let mut messages = col()
@@ -510,6 +513,9 @@ impl Torque {
         }
         if let Some(turn) = pending {
             messages = messages.child(self.outgoing(turn, width, w, cx))
+        }
+        if let Some(request) = waiting {
+            messages = messages.child(self.request_card(request, w, cx))
         }
         col()
             .id("conversation")

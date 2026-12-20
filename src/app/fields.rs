@@ -3,7 +3,7 @@ use gpui::component::input::{Input, InputState};
 
 pub struct Fields {
     single: HashMap<&'static str, Entity<InputState>>,
-    pub script: Entity<TextareaState>,
+    pub script: Entity<RichEditor>,
     pub automation: Entity<TextareaState>,
 }
 impl Fields {
@@ -22,10 +22,20 @@ impl Fields {
             ("pat", "GitHub access token"),
             ("hub", "https://your-hub.example.com"),
             ("device", "Device name"),
-            ("keyName", "OPENAI_API_KEY"),
-            ("apiKey", "Key or setting value"),
+            // One integration is set up at a time; its fields borrow these.
+            ("f0", ""),
+            ("f1", ""),
+            ("f2", ""),
+            ("f3", ""),
+            ("f4", ""),
+            ("f5", ""),
+            ("integration", "Find a provider"),
+            ("roleModel", "provider/model"),
+            ("harnessBinary", "Found automatically"),
+            ("harnessProfile", "Path to a profile folder"),
+            ("switch", "Search"),
             ("model", "Search models"),
-            ("action", "Action name"),
+            ("action", "Name this script"),
             ("login", "GitHub username"),
             ("url", "http://localhost:3000"),
             ("type", "Type in the preview"),
@@ -35,7 +45,7 @@ impl Fields {
             let field = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(prompt)
-                    .masked(matches!(key, "pat" | "apiKey"))
+                    .masked(key == "pat")
             });
             cx.subscribe_in(
                 &field,
@@ -49,11 +59,37 @@ impl Fields {
             .detach();
             single.insert(key, field);
         }
+        // The terminal prompt: the composer's editor, as plain monospace text.
         let script = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 10)
-                .placeholder("Enter a portable command or script")
+            RichEditor::new(window, cx)
+                .markdown(false)
+                .rows(1, 8)
+                .font(MONO, px(12.5), px(20.))
+                .name("Command")
+                .placeholder("Run anything: npm test, ls src, .\\build.cmd…")
         });
+        let history = cx.weak_entity();
+        script.update(cx, |field, _| {
+            // ↑ and ↓ walk the commands run before, as in any shell.
+            field.intercept(move |key, window, cx| {
+                matches!(key, "up" | "down")
+                    && history
+                        .update(cx, |this, cx| this.recall(key == "up", window, cx))
+                        .unwrap_or(false)
+            })
+        });
+        cx.subscribe_in(&script, window, |this, _, event, window, cx| match event {
+            EditorEvent::Change => {
+                // Text put there by recalling history does not end the walk.
+                if !std::mem::take(&mut this.console.recalled) {
+                    this.console.recall = None;
+                }
+                cx.notify()
+            }
+            EditorEvent::Submit => this.run_prompt(window, cx),
+            _ => {}
+        })
+        .detach();
         let automation = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 7)
@@ -83,5 +119,49 @@ impl Fields {
     }
     pub fn focus(&self, key: &'static str, window: &mut Window, cx: &mut App) {
         self.single[key].update(cx, |state, cx| state.focus(window, cx));
+    }
+    /// The focused field, and how to read where its caret is this frame.
+    pub fn caret_probe(&self, window: &Window, cx: &App) -> Option<(EntityId, caret::Probe)> {
+        macro_rules! probe {
+            ($field:expr) => {
+                if $field.read(cx).focus_handle(cx).is_focused(window) {
+                    let field = $field.clone();
+                    return Some((
+                        field.entity_id(),
+                        Box::new(move |cx| {
+                            let state = field.read(cx);
+                            state
+                                .selected_range()
+                                .is_empty()
+                                .then(|| state.prepaint_caret_geometry())
+                                .flatten()
+                                .map(|geometry| geometry.cursor_bounds())
+                        }),
+                    ));
+                }
+            };
+        }
+        for field in self.single.values() {
+            probe!(field);
+        }
+        probe!(self.automation);
+        None
+    }
+    /// Re-labels a borrowed field for whatever it is collecting now.
+    pub fn dress(
+        &self,
+        key: &'static str,
+        prompt: impl Into<SharedString>,
+        secret: bool,
+        value: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (prompt, value): (SharedString, SharedString) = (prompt.into(), value.into());
+        self.single[key].update(cx, |state, cx| {
+            state.set_placeholder(prompt, window, cx);
+            state.set_masked(secret, window, cx);
+            state.set_value(value, window, cx);
+        });
     }
 }

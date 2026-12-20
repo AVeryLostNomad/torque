@@ -510,6 +510,27 @@ impl Torque {
                             .text_color(rgb(TEXT))
                             .child(content.path.clone()),
                     )
+                    // A Torque Script file runs from here, in the terminal.
+                    .when_some(
+                        content
+                            .text
+                            .clone()
+                            .filter(|text| name.ends_with(".trs") && !text.trim().is_empty()),
+                        |el, source| {
+                            el.child(
+                                button("run-file", "Run", "play")
+                                    .h(px(28.))
+                                    .text_color(rgb(ACCENT))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        if !this.dock {
+                                            this.toggle_dock(w, cx)
+                                        }
+                                        let device = this.console.device.clone();
+                                        this.run_script(source.clone(), device, String::new(), cx)
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         icon_button("copy-path", "Copy path", "copy")
                             .size(px(28.))

@@ -1,5 +1,29 @@
 export type Provider = 'codex' | 'claude' | 'agy' | 'omp'
 export type Role = 'owner' | 'editor' | 'viewer'
+export type HarnessId = Exclude<Provider, 'omp'>
+// What a model picker shows. `id` is the selector sent back to run a turn.
+export type ModelRow = { id: string; name: string; detail: string }
+export type Harness = {
+  id: HarnessId
+  installed: boolean
+  binary: string
+  customBinary: string
+  profile: string
+  profiles: { path: string; label: string }[]
+  profileVariable: string
+  version: string
+  account: string
+}
+export type Integration = {
+  id: string
+  title: string
+  description: string
+  connect: 'browser' | 'key' | 'local'
+  url: string
+  fields: { name: string; label: string; secret: boolean; placeholder: string; value: string; set: boolean }[]
+  connected: boolean
+  hint: string
+}
 export type Member = { id?: number; login: string; role: Role }
 export type Repo = {
   id?: number
@@ -87,6 +111,8 @@ export type Interaction =
   | { kind: 'reload' | 'back' }
   | { kind: 'snapshot' }
 export type Inspection = { text: string; image?: Picture }
+// What a script run for another device answers: its last 40 000 characters.
+export type ScriptResult = { code: number; output: string }
 export type VaultVersion = {
   id: string
   author: string

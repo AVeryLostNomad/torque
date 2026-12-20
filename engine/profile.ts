@@ -7,6 +7,7 @@ import { keyBytes } from './sealed.ts'
 import { id, type Hardware, type Identity } from './protocol.ts'
 import type { Provider } from './types.ts'
 import { providers } from './providers/index.ts'
+import { configureHarnesses, type HarnessSettings } from './providers/process.ts'
 
 const windows = process.platform === 'win32'
 const home = homedir()
@@ -32,6 +33,10 @@ export type Settings = {
   identity?: Identity
   apiKeys: Record<string, string>
   clientId: string
+  // Which binary and which profile directory each native CLI runs with.
+  harness?: HarnessSettings
+  // 'auto' (the default) lets a reviewer model pass ordinary tool approvals.
+  approvals?: 'auto' | 'ask'
 }
 
 // A Finder launch doesn't inherit the user's interactive shell PATH. Only add
@@ -85,6 +90,7 @@ export async function profile(): Promise<Profile> {
   const key = keyBytes(encoded)
   const store = new Store(file, key)
   const known = store.get<Settings>('desktop', 'settings')
+  configureHarnesses(known?.harness)
   const available = await providers()
   const settings: Settings = known ?? {
     deviceId: id(),

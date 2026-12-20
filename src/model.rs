@@ -93,6 +93,80 @@ pub struct Workspace {
     pub provider: String,
     pub model: String,
     pub ui: Value,
+    pub version: String,
+    pub harnesses: Vec<Harness>,
+    pub providers: Vec<Integration>,
+    pub roles: Vec<RoleModel>,
+    /// `auto`: a small model clears routine commands; `ask`: every one waits for a person.
+    pub approvals: String,
+    /// The model auto mode asks; empty when none is available.
+    pub guard_model: String,
+}
+/// A native agent CLI on this device, with the binary and profile Torque uses for it.
+#[derive(Deserialize, Default, Clone)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Harness {
+    pub id: String,
+    pub installed: bool,
+    pub binary: String,
+    pub custom_binary: String,
+    pub profile: String,
+    pub profiles: Vec<ProfileDir>,
+    pub profile_variable: String,
+    pub version: String,
+    pub account: String,
+}
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct ProfileDir {
+    pub path: String,
+    pub label: String,
+}
+/// A model provider or service the built-in agent can be connected to.
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct Integration {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub connect: String,
+    pub url: String,
+    pub fields: Vec<IntegrationField>,
+    pub connected: bool,
+    pub hint: String,
+}
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct IntegrationField {
+    pub name: String,
+    pub label: String,
+    pub secret: bool,
+    pub placeholder: String,
+    pub value: String,
+    pub set: bool,
+}
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct RoleModel {
+    pub role: String,
+    pub model: String,
+}
+/// One choice in the model menu: `id` is sent back, `name` is what people call it.
+#[derive(Deserialize, Default, Clone, PartialEq)]
+#[serde(default)]
+pub struct ModelRow {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+}
+/// A newer release, from the moment it is found until it is installed.
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct Release {
+    pub version: String,
+    pub state: String,
+    pub progress: f32,
+    pub message: String,
 }
 #[derive(Deserialize, Default, Clone)]
 #[serde(default, rename_all = "camelCase")]
@@ -325,6 +399,8 @@ pub struct Job {
     pub thread: String,
     pub project: String,
     pub source: String,
+    /// Where it runs; this device's id for local jobs.
+    pub device: String,
     pub text: String,
     pub exit: Option<i32>,
 }
@@ -333,6 +409,13 @@ pub struct Approval {
     pub title: String,
     pub detail: String,
     pub options: Option<Vec<String>>,
+    /// The conversation whose turn is asking; empty when the engine cannot tell.
+    pub project: String,
+    pub thread: String,
+    /// Auto mode stopped this one: why, and what the agent says it was doing.
+    pub flagged: bool,
+    pub reason: String,
+    pub intent: String,
 }
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
@@ -449,8 +532,13 @@ pub enum Event {
     Models {
         provider: String,
         device: String,
-        models: Vec<String>,
+        models: Vec<ModelRow>,
     },
+    Update {
+        #[serde(flatten)]
+        release: Release,
+    },
+    Restart,
     Compiled {
         script: String,
     },
@@ -459,6 +547,10 @@ pub enum Event {
         project: String,
         thread: String,
         source: String,
+        #[serde(default)]
+        device: String,
+        #[serde(default)]
+        tag: String,
     },
     Terminal {
         id: String,
@@ -473,6 +565,16 @@ pub enum Event {
         title: String,
         detail: String,
         options: Option<Vec<String>>,
+        #[serde(default)]
+        project: String,
+        #[serde(default)]
+        thread: String,
+        #[serde(default)]
+        flagged: bool,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        intent: String,
     },
     ApprovalClosed {
         id: String,

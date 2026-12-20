@@ -1,5 +1,6 @@
 import type { Model } from './contracts.ts'
 import { complete } from './models/complete.ts'
+import type { CallOptions } from './models/messages.ts'
 import { array, json, ModelError, object, request, type Endpoint } from './models/http.ts'
 
 type Env = Record<string, string>
@@ -153,6 +154,9 @@ const aliases: Record<string, string> = {
   'x-ai': 'xai',
 }
 
+// The settings each cloud provider reads its credential from, first preferred.
+export const providerKeys: Record<string, string[]> = Object.fromEntries(clouds.map((p) => [p.id, p.keys]))
+
 function loopback(url: URL): boolean {
   return url.hostname === 'localhost' || url.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(url.hostname)
 }
@@ -242,6 +246,40 @@ async function discover(e: Endpoint): Promise<string[]> {
   return [...ids]
 }
 
+export type Priced = { id: string; price: number }
+/** The OpenRouter models Torque lists that a zero-data-retention request can
+ * reach, with the lowest price per token (prompt plus completion) among the
+ * endpoints that keep nothing. */
+export async function openRouterPrivate(env: Env): Promise<Priced[]> {
+  const e = connect(
+    clouds.find((p) => p.id === 'openrouter')!,
+    env
+  )
+  const [listed, response] = await Promise.all([discover(e), request(e, '/endpoints/zdr', AbortSignal.timeout(6000))])
+  const prices = new Map<string, number>()
+  for (const item of array(object(json(await response.text())).data)) {
+    const { model_id, pricing } = object(item)
+    const { prompt, completion } = object(pricing ?? {})
+    const price = Number(prompt) + Number(completion)
+    if (typeof model_id === 'string' && price > 0 && !(price >= prices.get(model_id)!)) prices.set(model_id, price)
+  }
+  return listed.flatMap((id) => (prices.has(id) ? { id, price: prices.get(id)! } : []))
+}
+
+// The local runtimes answering right now, each with its API address.
+export async function localRuntimes(): Promise<Record<string, string>> {
+  const found = await Promise.all(
+    locals.map(async (p) => {
+      const e = connect(p, {})
+      return discover(e).then(
+        () => [[p.id, new URL(e.base).host]],
+        () => []
+      )
+    })
+  )
+  return Object.fromEntries(found.flat())
+}
+
 export async function listModels(env: Env): Promise<string[]> {
   const models = await Promise.all(
     [...clouds.filter((p) => configured(p, env)), ...locals].map(async (p) => {
@@ -268,7 +306,7 @@ function context(id: string, e: Endpoint): number {
   return 128_000
 }
 
-export async function resolveModel(selector: string, env: Env): Promise<Model> {
+export async function resolveModel(selector: string, env: Env, options?: CallOptions): Promise<Model> {
   const value = selector.trim()
   const slash = value.indexOf('/')
   let id = value === 'default' ? '' : value
@@ -308,5 +346,5 @@ export async function resolveModel(selector: string, env: Env): Promise<Model> {
       throw Error('Choose chat or responses for OPENAI_FORMAT.')
     e.api = env.OPENAI_FORMAT
   }
-  return { name: `${p.id}/${id}`, context: context(id, e), complete: (req) => complete(e, id, req) }
+  return { name: `${p.id}/${id}`, context: context(id, e), complete: (req) => complete(e, id, req, options) }
 }

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { compile, run, type Shell } from './index.ts'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join, sep } from 'node:path'
+import { compile, plan, run, type Shell } from './index.ts'
 
+const windows = process.platform === 'win32'
 let cwd: string
 beforeEach(async () => {
   cwd = await mkdtemp(join(tmpdir(), 'torque test ü '))
@@ -12,7 +13,7 @@ afterEach(async () => {
   await rm(cwd, { recursive: true, force: true })
 })
 
-async function execute(script: string, shell: Shell, env?: Record<string, string>) {
+async function execute(script: string, shell?: Shell, env?: Record<string, string>) {
   let text = ''
   const status = await run(
     script,
@@ -26,27 +27,43 @@ async function execute(script: string, shell: Shell, env?: Record<string, string
   )
   return { status, text: text.replaceAll('\r\n', '\n') }
 }
+const file = (name: string) => readFile(join(cwd, name), 'utf8')
+const sorted = (text: string) => text.split('\n').sort()
+
+// Small programs that behave the same on every host.
+const upper = `bun -e 'process.stdout.write((await Bun.stdin.text()).toUpperCase())'`
+const sort = `bun -e 'console.log((await Bun.stdin.text()).trim().split("\\n").sort().join("\\n"))'`
+const both = `bun -e 'console.log("out"); console.error("err")'`
+const argv = `bun -e 'console.log(JSON.stringify(process.argv.slice(-4)))'`
 
 test('syntax errors identify location before any command runs', async () => {
   for (const bad of [
     'echo "open',
     'echo $(pwd',
     'echo ${BAD-}',
-    'echo test | cat',
-    'x; y',
-    'cat a > b',
     'rm -x thing',
+    'rm thing -rf',
     'cd x y',
     'who &',
     'git &&',
-    'export VAR=x program',
+    'export VAR=x -p',
     'echo `pwd`',
     'cd )',
+    'for i in 1 2; do echo $i; done',
+    'cat <<EOF',
+    '(cd sub && ls)',
+    'echo $?',
+    'Get-ChildItem -Recurse',
+    'echo %USERPROFILE%',
+    'echo $((N++))',
+    'a 2>&1 > file',
+    'dir /b',
+    'echo x | mkdir y',
   ]) {
-    expect(() => compile(`touch marker\n${bad}`, 'bash')).toThrow(/Action 2:/)
+    expect(() => compile(`touch marker\n${bad}`, 'bash')).toThrow(/^Script 2:\d+: /)
   }
   expect(() => compile('echo ok\nwrite file "private-value', 'cmd')).toThrow(
-    /^Action 2:\d+: unterminated double quote$/
+    /^Script 2:\d+: unterminated double quote$/
   )
   await expect(execute('touch marker\n&&', 'bash')).rejects.toThrow('expected a command')
   expect(await Bun.file(join(cwd, 'marker')).exists()).toBe(false)
@@ -54,14 +71,12 @@ test('syntax errors identify location before any command runs', async () => {
 
 for (const shell of ['bash', 'powershell', 'cmd'] as const) {
   const available =
-    shell === 'bash'
-      ? !!Bun.which('bash')
-      : process.platform === 'win32' || (shell === 'powershell' && !!Bun.which('pwsh'))
-  test.skipIf(!available)(
-    `${shell} preserves data and cwd across commands and substitutions`,
-    async () => {
-      const result = await execute(
-        `
+    shell === 'bash' ? !!Bun.which('bash') : windows || (shell === 'powershell' && !!Bun.which('pwsh'))
+  const each = (name: string, body: () => Promise<void>) => test.skipIf(!available)(`${shell} ${name}`, body, 30000)
+
+  each('preserves data and cwd across commands and substitutions', async () => {
+    const result = await execute(
+      `
       # spaces and CRLF
       export DIR="two words" && # comment
       mkdir -p "$DIR/sub" && cd "$DIR"
@@ -73,48 +88,252 @@ for (const shell of ['bash', 'powershell', 'cmd'] as const) {
       touch done
       echo \\#tag hello\\ world "a'b" \${DIR}
     `.replaceAll('\n', '\r\n'),
-        shell,
-        { VALUE: `ü & 100% ! ' " $PWD * ;` }
-      )
-      expect(result).toEqual({
-        status: 0,
-        text: `ü & 100% ! ' " $PWD * ;\n$(exit 5) # literal\n#tag hello world a'b two words\n`,
-      })
-      expect(await readFile(join(cwd, 'two words', 'done'), 'utf8')).toBe('')
-      expect(await Bun.file(join(cwd, 'two words', 'sub', 'c.txt')).exists()).toBe(false)
-    },
-    15000
-  )
-  test.skipIf(!available)(
-    `${shell} preserves native argument boundaries and substitution status`,
-    async () => {
-      const result = await execute(
-        `bun -e 'console.log(JSON.stringify(process.argv.slice(-4)))' '' "a b" 'C:\\dir\\' "$DATA"`,
-        shell,
-        { DATA: `we’re "quoted" & !100%` }
-      )
-      expect(result.status).toBe(0)
-      expect(JSON.parse(result.text)).toEqual(['', 'a b', 'C:\\dir\\', `we’re "quoted" & !100%`])
-      expect(await execute(`echo $(bun -e 'process.exit(14)') && echo unexpected`, shell)).toEqual({
-        status: 14,
-        text: '',
-      })
-      const partial = await execute(`write marker "$(bun -e 'console.log(42); process.exit(19)')"`, shell)
-      expect(partial).toEqual({ status: 19, text: '' })
-      expect(await Bun.file(join(cwd, 'marker')).exists()).toBe(false)
-    },
-    10000
-  )
-  test.skipIf(!available)(`${shell} stops on failure across && and newlines`, async () => {
+      shell,
+      { VALUE: `ü & 100% ! ' " $PWD * ;` }
+    )
+    expect(result).toEqual({
+      status: 0,
+      text: `ü & 100% ! ' " $PWD * ;\n$(exit 5) # literal\n#tag hello world a'b two words\n`,
+    })
+    expect(await file('two words/done')).toBe('')
+    expect(await Bun.file(join(cwd, 'two words', 'sub', 'c.txt')).exists()).toBe(false)
+  })
+
+  each('preserves native argument boundaries and substitution status', async () => {
+    const result = await execute(
+      `bun -e 'console.log(JSON.stringify(process.argv.slice(-4)))' '' "a b" 'C:\\dir\\' "$DATA"`,
+      shell,
+      { DATA: `we’re "quoted" & !100%` }
+    )
+    expect(result.status).toBe(0)
+    expect(JSON.parse(result.text)).toEqual(['', 'a b', 'C:\\dir\\', `we’re "quoted" & !100%`])
+    expect(await execute(`echo $(bun -e 'process.exit(14)') && echo unexpected`, shell)).toEqual({
+      status: 14,
+      text: '',
+    })
+    const partial = await execute(`write marker "$(bun -e 'console.log(42); process.exit(19)')"`, shell)
+    expect(partial).toEqual({ status: 19, text: '' })
+    expect(await Bun.file(join(cwd, 'marker')).exists()).toBe(false)
+    expect(await execute(`write lines.txt "first\nsecond"\ncat lines.txt`, shell)).toEqual({
+      status: 0,
+      text: 'first\nsecond\n',
+    })
+  })
+
+  each('stops on failure across &&, ; and newlines', async () => {
     const result = await execute(`echo before && exit 37\necho after`, shell)
     expect(result).toEqual({ status: 37, text: 'before\n' })
     const missing = await execute('cd missing && touch marker', shell)
     expect(missing.status).not.toBe(0)
     expect(await Bun.file(join(cwd, 'marker')).exists()).toBe(false)
+    expect(await execute(`echo one; bun -e 'process.exit(5)'; echo two`, shell)).toEqual({ status: 5, text: 'one\n' })
+  })
+
+  each('evaluates 64-bit integer arithmetic', async () => {
+    const result = await execute(
+      `N=3
+      N=$((N + 1))
+      echo "total $((N*2))" $((2**10)) $((-7/2)) $((-7%3)) $(( (1+2)*3 )) $((N>3)) $((N==5)) $((MISSING+1)) $(($N - 10))
+      echo $((9223372036854775807 + 1)) $((2 ** 3 ** 2)) $((-2 ** 2)) $((1 <= 1 != 0))`,
+      shell
+    )
+    expect(result).toEqual({ status: 0, text: 'total 8 1024 -3 -1 9 1 0 1 -6\n-9223372036854775808 512 4 1\n' })
+    const zero = await execute(`Z=0\necho $((5 / Z))\necho unreachable`, shell)
+    expect(zero.status).not.toBe(0)
+    expect(zero.text).toContain('division by zero')
+    expect(zero.text).not.toContain('unreachable')
+    const fraction = await execute(`V=1.5\necho $((V + 1))\necho unreachable`, shell)
+    expect(fraction.status).not.toBe(0)
+    expect(fraction.text).toContain('V is not an integer')
+    expect(fraction.text).not.toContain('unreachable')
+  })
+
+  each('runs the right of || only after a failure, which it then handles', async () => {
+    const result = await execute(
+      `false || echo handled; echo next
+      true || echo skipped
+      false && echo no || echo recovered
+      cd missing 2> /dev/null || mkdir missing
+      cd missing && touch inside && cd ..
+      bun -e 'process.exit(3)' || exit 9
+      echo unreachable`,
+      shell
+    )
+    expect(result).toEqual({ status: 9, text: 'handled\nnext\nrecovered\n' })
+    expect(await file('missing/inside')).toBe('')
+    expect(await execute(`bun -e 'process.exit(3)' || false\necho unreachable`, shell)).toEqual({ status: 1, text: '' })
+  })
+
+  each('connects pipelines and fails when any program in one fails', async () => {
+    const result = await execute(
+      `echo hello world | ${upper}
+      write names.txt b && append names.txt a
+      cat names.txt | ${sort} | ${upper}
+      echo "$(echo captured | ${upper})!"
+      echo piped | cat | cat > copy.txt
+      echo last | bun -e 'process.exit(6)'
+      echo unreachable`,
+      shell
+    )
+    expect(result).toEqual({ status: 6, text: 'HELLO WORLD\nA\nB\nCAPTURED!\n' })
+    expect(await file('copy.txt')).toBe('piped\n')
+    const left = await execute(`bun -e 'console.log(1); process.exit(4)' | ${upper}\necho unreachable`, shell)
+    expect(left).toEqual({ status: 4, text: '1\n' })
+    expect(await execute(`echo "$(bun -e 'process.exit(4)' | ${upper})"\necho unreachable`, shell)).toEqual({
+      status: 4,
+      text: '',
+    })
+  })
+
+  each('redirects output, errors and input, with a null device on every host', async () => {
+    const result = await execute(
+      `${both} > o.txt 2> e.txt
+      ${both} >> o.txt 2>> e.txt
+      ${both} > both.txt 2>&1
+      ${both} &> all.txt
+      ${both} 2> /dev/null > NUL
+      ${both} 2>&1 | ${upper}
+      ${upper} < o.txt
+      echo built-in > b.txt; echo more >> b.txt
+      rm missing 2> /dev/null || echo gone`,
+      shell
+    )
+    expect(result.status).toBe(0)
+    expect(sorted(result.text)).toEqual(['', 'ERR', 'OUT', 'OUT', 'OUT', 'gone'])
+    expect(result.text.endsWith('OUT\nOUT\ngone\n')).toBe(true)
+    expect(await file('o.txt')).toBe('out\nout\n')
+    expect(await file('e.txt')).toBe('err\nerr\n')
+    expect(sorted(await file('both.txt'))).toEqual(['', 'err', 'out'])
+    expect(sorted(await file('all.txt'))).toEqual(['', 'err', 'out'])
+    expect(await file('b.txt')).toBe('built-in\nmore\n')
+    expect((await readdir(cwd)).sort()).toEqual(['all.txt', 'b.txt', 'both.txt', 'e.txt', 'o.txt'])
+  })
+
+  each('scopes NAME=value to one program', async () => {
+    const result = await execute(
+      `SCOPED=bar OTHER="two words" bun -e 'console.log(process.env.SCOPED, process.env.OTHER)'
+      bun -e 'console.log(process.env.SCOPED ?? "unset")'
+      env SCOPED=baz bun -e 'console.log(process.env.SCOPED)'`,
+      shell
+    )
+    expect(result).toEqual({ status: 0, text: 'bar two words\nunset\nbaz\n' })
+  })
+
+  each('expands ~, wildcards, brace lists and backslash paths only when unquoted', async () => {
+    const tool = join(cwd, 'tools', windows ? 'hello.cmd' : 'hello')
+    await mkdir(join(cwd, 'tools'))
+    await writeFile(tool, windows ? '@echo hello %1\r\n' : '#!/bin/sh\necho "hello $1"\n')
+    await chmod(tool, 0o755)
+    const result = await execute(
+      `touch b.ts a.ts c.txt .hidden.ts && mkdir sub && touch sub/d.ts
+      echo *.ts
+      echo "*.ts" '*.ts' \\*.ts *.zz
+      echo sub/*.ts ?.txt [ab].ts [!ab].ts .h*
+      P='*.ts'
+      echo $P
+      ${argv} *.ts "a b" *.none
+      echo ~ ~/x "~" a~
+      mkdir -p src\\app && write src\\app\\main.rs hi && cat .\\src\\app\\main.rs
+      echo "src\\app" 'src\\app' src\\app\\*.rs
+      echo {a,b}{1,2} x{1..3} "{a,b}"
+      .\\tools\\hello there && tools/hello again`,
+      shell
+    )
+    const home = homedir()
+    expect(result).toEqual({
+      status: 0,
+      text: [
+        'a.ts b.ts',
+        '*.ts *.ts *.ts *.zz',
+        'sub/d.ts c.txt a.ts b.ts [!ab].ts .hidden.ts',
+        '*.ts',
+        '["a.ts","b.ts","a b","*.none"]',
+        `${home} ${home}/x ~ a~`,
+        'hi',
+        `src\\app src\\app src${sep}app${sep}main.rs`,
+        'a1 a2 b1 b2 x1 x2 x3 {a,b}',
+        'hello there',
+        'hello again',
+        '',
+      ].join('\n'),
+    })
+  })
+
+  each('provides ls, which, sleep, true, false, env and test', async () => {
+    const result = await execute(
+      `mkdir -p zdir adir && touch b.txt .dot adir/inner
+      ls
+      ls adir
+      ls -a
+      dir
+      test -f "$(which bun)" && test -f "$(command -v bun)" && echo found
+      which torque-no-such-program || echo none
+      sleep 0.05
+      true && echo yes
+      false || echo no
+      test -e b.txt && test -f b.txt && test -d adir && echo all
+      test -f adir || echo "not a file"
+      test -d b.txt || echo "not a dir"
+      test -e missing || echo "not there"
+      [ -d zdir ] && [ ! -e missing ] && [ "$MARK" = value ] && [ 2 -lt 10 ] && echo brackets
+      test 10 -lt 2 || echo numbers
+      env > env.txt`,
+      shell,
+      { MARK: 'value' }
+    )
+    const listing = 'adir/\nb.txt\nzdir/\n'
+    expect(result).toEqual({
+      status: 0,
+      text: `${listing}inner\n.dot\n${listing}${listing}found\nnone\nyes\nno\nall\nnot a file\nnot a dir\nnot there\nbrackets\nnumbers\n`,
+    })
+    expect((await file('env.txt')).split(/\r?\n/)).toContain('MARK=value')
+    expect((await execute('ls missing\necho unreachable', shell)).status).not.toBe(0)
+  })
+
+  each('accepts Windows spellings of the built-ins', async () => {
+    const result = await execute(
+      `md deep\\er empty
+      write a.txt one
+      copy a.txt b.txt
+      move b.txt c.txt
+      ren c.txt d.txt
+      type d.txt
+      del a.txt
+      rd empty
+      rmdir deep 2> NUL || echo "not empty"
+      rd /s /q deep
+      cls
+      clear
+      set NAME=value
+      $env:OTHER = 'two words'
+      echo $NAME $env:OTHER
+      where torque-no-such-program || echo nowhere
+      dir`,
+      shell
+    )
+    expect(result).toEqual({ status: 0, text: 'one\nnot empty\nvalue two words\nnowhere\nd.txt\n' })
+  })
+
+  each('takes several paths in mkdir, touch, cp, cat, mv and rm', async () => {
+    const result = await execute(
+      `mkdir one two
+      touch one/1 one/2 x y
+      write x X && write y Y
+      cp x y one
+      cat x y
+      mv x y two
+      rm one/1 one/2
+      ls one two
+      cp one/x one/y missing 2> /dev/null || echo "needs a directory"`,
+      shell
+    )
+    expect(result).toEqual({ status: 0, text: 'X\nY\none:\nx\ny\n\ntwo:\nx\ny\nneeds a directory\n' })
+    expect((await readdir(cwd)).sort()).toEqual(['one', 'two'])
   })
 }
 
 const bash = test.skipIf(!Bun.which('bash'))
+const posix = test.skipIf(windows || !Bun.which('bash'))
 bash('Bash passes distinct literal arguments and propagates nested failures', async () => {
   expect(
     await execute(`printf '<%s>\\n' '' '$HOME' "$DATA" "$(echo $(echo two words))"`, 'bash', { DATA: '$(exit 3) ; *' })
@@ -123,39 +342,142 @@ bash('Bash passes distinct literal arguments and propagates nested failures', as
   expect(failed).toEqual({ status: 19, text: 'problem\n' })
 })
 
+posix('a reader that stops early does not fail the writer it cut short', async () => {
+  expect(await execute('yes | head -2 && echo fine', 'bash')).toEqual({ status: 0, text: 'y\ny\nfine\n' })
+})
+
 bash(
   'abort from streaming stderr closes the entire pipeline of descendants',
   async () => {
-    const controller = new AbortController()
-    let output = ''
-    const status = await run(
-      `bash -c 'sleep 10 & echo ready >&2; wait'`,
-      cwd,
-      (text) => {
-        output += text
-        if (output.includes('ready')) controller.abort()
-      },
-      controller.signal,
-      'bash'
-    )
-    expect(output).toContain('ready')
-    expect(status).toBe(130)
-    expect(await run('touch marker', cwd, () => {}, controller.signal, 'bash')).toBe(130)
-    expect(await Bun.file(join(cwd, 'marker')).exists()).toBe(false)
+    for (const [script, shell] of [
+      [`bash -c 'sleep 10 & echo ready >&2; wait'`, 'bash'],
+      ['sleep 10 &\necho ready >&2\nwait', undefined],
+    ] as const) {
+      const controller = new AbortController()
+      let output = ''
+      const status = await run(
+        script,
+        cwd,
+        (text) => {
+          output += text
+          if (output.includes('ready')) controller.abort()
+        },
+        controller.signal,
+        shell
+      )
+      expect(output).toContain('ready')
+      expect(status).toBe(130)
+      expect(await run('touch marker', cwd, () => {}, controller.signal, shell)).toBe(130)
+      expect(await Bun.file(join(cwd, 'marker')).exists()).toBe(false)
+    }
   },
-  3000
+  6000
 )
+
+posix('syntax outside the portable subset runs unchanged in a native shell', async () => {
+  expect(await execute('for i in 1 2; do echo $i; done')).toEqual({
+    status: 0,
+    text: 'torque: running with bash (uses a for loop)\n1\n2\n',
+  })
+  expect(await execute('cat <<EOF\nhello $((1 + 1))\nEOF\nexit 7')).toEqual({
+    status: 7,
+    text: 'torque: running with bash (unsupported operator <<)\nhello 2\n',
+  })
+  // Explicit targets stay strict: the UI's Translate must not silently run something else.
+  await expect(execute('for i in 1 2; do echo $i; done', 'bash')).rejects.toThrow(/^Script 1:1: uses a for loop$/)
+  // Portable scripts are not announced.
+  expect(await execute('echo plain')).toEqual({ status: 0, text: 'plain\n' })
+})
+
+test('a #! line chooses the interpreter and skips translation', async () => {
+  expect(await execute('#!/usr/bin/env bun\nconsole.log([1, 2].map((n) => n * 2).join("|"))')).toEqual({
+    status: 0,
+    text: 'torque: running with bun (named on its #! line)\n2|4\n',
+  })
+  expect(plan('#!/bin/sh -e\necho portable anyway')).toMatchObject({ mode: 'native', interpreter: 'sh' })
+  expect(plan('#!/usr/bin/env torque-engine run\necho hi').mode).toBe('portable')
+  const missing = await execute('#!torque-no-such-interpreter\nanything')
+  expect(missing.status).toBe(127)
+  expect(missing.text).toMatch(/^torque: cannot run this script .*torque-no-such-interpreter is not installed\n$/)
+})
+
+test('plan picks a native interpreter by dialect and never throws for syntax', () => {
+  const fallback = windows ? 'powershell' : 'bash'
+  expect(plan('echo hi && ls *.ts | cat > out.txt')).toMatchObject({ mode: 'portable', interpreter: fallback })
+  expect(plan('Get-ChildItem | Where-Object { $_.Length -gt 1 }')).toMatchObject({
+    mode: 'native',
+    interpreter: windows ? 'powershell' : Bun.which('pwsh') ? 'pwsh' : 'bash',
+    reason: 'uses the PowerShell cmdlet Get-ChildItem',
+    script: 'Get-ChildItem | Where-Object { $_.Length -gt 1 }',
+  })
+  expect(plan('@echo off\nif exist build goto done\n:done')).toMatchObject({
+    mode: 'native',
+    interpreter: windows ? 'cmd' : 'bash',
+    reason: 'uses batch syntax',
+  })
+  expect(plan('if [ "$X" -eq 3 ]; then echo three; fi')).toMatchObject({
+    mode: 'native',
+    interpreter: windows && !Bun.which('bash') ? fallback : 'bash',
+    reason: 'uses an if statement',
+  })
+  for (const [source, reason] of [
+    ['ls -la', 'unsupported ls flag -la'],
+    ['type git', 'uses the shell builtin type'],
+    ['sleep 1 &', 'runs a background job with &'],
+    ['echo "open', 'unterminated double quote'],
+    ['mkdir a/{b,"c d"}', 'unsupported brace expansion'],
+  ])
+    expect(plan(source)).toMatchObject({ mode: 'native', reason })
+})
+
+posix('the CLI runs .trs files with arguments', async () => {
+  const main = join(import.meta.dir, '..', 'main.ts')
+  const cli = async (...args: string[]) => {
+    const child = Bun.spawn(['bun', main, ...args], { cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+    const [text, status] = await Promise.all([new Response(child.stdout).text(), child.exited])
+    return { status, text }
+  }
+  await writeFile(join(cwd, 'hello.trs'), 'echo "$1-$2" $ARG2 "$ARGS" > said.txt\ncat said.txt\nexit 3\n')
+  expect(await cli('run', 'hello.trs', 'one', 'two words')).toEqual({
+    status: 3,
+    text: 'one-two words two words one two words\n',
+  })
+  await writeFile(join(cwd, 'native'), 'for a in "$@"; do echo "<$a>"; done\n')
+  expect(await cli('run', '-f', 'native', 'x y', 'z')).toEqual({
+    status: 0,
+    text: 'torque: running with bash (uses a for loop)\n<x y>\n<z>\n',
+  })
+  expect(await cli('run', 'echo inline $((6 * 7))')).toEqual({ status: 0, text: 'inline 42\n' })
+  expect((await cli('compile', '--shell', 'cmd', 'hello.trs')).text).toContain('@echo off')
+  expect((await cli('run', '--shell', 'bash', 'for i in 1; do :; done')).status).toBe(1)
+}, 20000)
 
 test('PowerShell 5 protects quotes, resolves .cmd applications and checks native status', () => {
   const script = compile(`npm run dev && git add "C:\\a b\\Bob's file.txt" '' "$NAME"`, 'powershell')
-  expect(script).toContain(`Invoke-TorqueProgram @('npm', 'run', 'dev') $false`)
+  expect(script).toContain(`TqRun @(@{ a = @('npm', 'run', 'dev') }) $null $null $null $false $false`)
   expect(script).toContain(
-    `Invoke-TorqueProgram @('git', 'add', 'C:\\a b\\Bob''s file.txt', '', (Get-Item -LiteralPath 'Env:NAME').Value) $false`
+    `TqRun @(@{ a = @('git', 'add', 'C:\\a b\\Bob''s file.txt', '', (Get-Item -LiteralPath 'Env:NAME').Value) }) $null`
   )
   expect(script).toContain('Get-Command -CommandType Application')
-  expect(script).toContain('exit $p.ExitCode')
+  expect(script).toContain('TqFail $code')
   expect(compile('echo "we’re"', 'powershell')).toContain("'we' + [char]8217 + 're'")
-  expect(compile(`touch $(git rev-parse HEAD)`, 'powershell').match(/Invoke-TorqueProgram @/g)).toHaveLength(1)
+  expect(compile(`touch $(git rev-parse HEAD)`, 'powershell').match(/TqRun @/g)).toHaveLength(1)
+  // Nothing newer than Windows PowerShell 5.1 syntax may reach the script.
+  const everything = compile(
+    `N=$((N ** 2 % 7)) && A=1 prog *.ts "$(cat f | sort)" < in > out 2>&1 || ls -a ~ | sort; test ! -d .\\a\\b`,
+    'powershell'
+  )
+  expect(everything).not.toMatch(/\?\?|\?\.|&&|\|\||`/)
+})
+
+test('PowerShell translates pipes, redirections, wildcards and arithmetic to its runtime', () => {
+  const script = compile(`FOO=1 node build.js src\\*.ts 2> err.log | sort >> "out $((N + 1)).txt" || echo failed`, 'powershell')
+  expect(script).toContain(
+    `TqRun @(@{ a = @('node'; 'build.js'; TqGlob @('src', $TqSep, @{ r = '.*'; t = '*' }, '.ts')); v = @{ 'FOO' = '1' }; e = 'err.log'; ea = $false }, @{ a = @('sort') }) $null $null ('out ' + ([string](TqMath '+' (TqNum 'N') 1)) + '.txt') $true $false`
+  )
+  expect(script).toContain(`if ($TqS -ne 0) { $TqS = 0; try { TqOut ((@('failed') -join ' ') + $TqNL) } catch`)
+  expect(compile('echo a > /dev/null', 'powershell')).toContain(`$null '/dev/null' $false $false`)
+  expect(compile('cat a b | sort', 'powershell')).toContain(`TqRun @(@{ a = @('sort') }) $null @('a', 'b') $null`)
 })
 
 test('batch commands survive launcher .cmd returns and literal percent/exclamation marks', () => {
@@ -167,4 +489,17 @@ test('batch commands survive launcher .cmd returns and literal percent/exclamati
   expect(script).toContain('/c ""git" "add" "C:\\a b\\\\""')
   expect(script).not.toContain('echo %NAME%')
   expect(script).not.toContain('call npm')
+})
+
+test('batch runs programs by either path spelling and hands the rest to PowerShell', () => {
+  const plain = compile('./node_modules/.bin/tsc --version\n.\\scripts\\build src/app', 'cmd')
+  expect(plain).toContain('/c "".\\node_modules\\.bin\\tsc" "--version""')
+  expect(plain).toContain('/c "".\\scripts\\build" "src/app""')
+  expect(plain).not.toContain(':__TORQUE_POWERSHELL')
+  const mixed = compile('cd src\necho $((1 + 2)) | sort > out.txt\necho done', 'cmd')
+  expect(mixed).toContain('cd /d "src"\r\n')
+  const [batch, helper] = mixed.split('\r\n:__TORQUE_POWERSHELL\r\n')
+  expect(batch).not.toContain('sort')
+  expect(helper).toContain(`TqRun @(@{ a = @('sort') }) ((@(([string](TqMath '+' 1 2))) -join ' ') + $TqNL) $null 'out.txt'`)
+  expect(helper).toContain(`TqOut ((@('done') -join ' ') + $TqNL)`)
 })
