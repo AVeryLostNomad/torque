@@ -225,6 +225,9 @@ jobs:
   tigris:
     needs: [prepare, publish]
     uses: ./.github/workflows/tigris.yml
+    # Its job's environment holds the Tigris keys, but a called workflow
+    # only sees environment secrets that its caller passes on.
+    secrets: inherit
     with:
       tag: ${{ needs.prepare.outputs.tag }}
 
