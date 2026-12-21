@@ -205,6 +205,8 @@ struct Account {
 #[derive(Default)]
 struct Console {
     jobs: Vec<Job>,
+    tab: TerminalTab,
+    run_scroll: ScrollHandle,
     script_id: String,
     /// Commands run from the prompt, oldest first, and the one recalled with ↑.
     history: Vec<String>,
@@ -247,9 +249,8 @@ struct Composer {
     flight: Option<send::Flight>,
     // Keep the optimistic rows' presentation keys when history gives them real IDs.
     sent_keys: HashMap<String, String>,
-    // Where the model, effort and device chips and the composer itself sit in
-    // the window: a press on a chip is not a press outside its menu, and the
-    // effort slider opens over its chip.
+    // The composer and its chips in window coordinates, for anchoring
+    // the model and effort menus and recognizing presses on their buttons.
     spots: Rc<Cell<[Bounds<Pixels>; 5]>>,
     // Counts effort changes: each one replays the chip's pop.
     effort_changes: u64,
@@ -541,6 +542,13 @@ impl Torque {
                 self.fatal = Some(message);
             }
             Event::Error { message, op } => {
+                if op.as_deref() == Some("action")
+                    && self.popup == Popup::Runnables
+                    && self.runnables.save_failed(&message)
+                {
+                    cx.notify();
+                    return;
+                }
                 if let Some(setup) = &mut self.setup
                     && matches!(
                         op.as_deref(),
@@ -560,6 +568,8 @@ impl Torque {
             Event::Notice { message } => self.notify(message, false, cx),
             Event::Boot => {
                 self.setup = None;
+                self.runnables
+                    .save_failed("The engine restarted. Check the saved commands and try again.");
                 self.resume_sync = None;
                 // A new engine does not know whether the window is in front.
                 self.report_focus(window);
@@ -588,6 +598,9 @@ impl Torque {
             }
             Event::Complete { ticket, op } => {
                 self.pending.remove(&ticket);
+                if op == "action" {
+                    self.runnable_saved(ticket, window, cx);
+                }
                 if op == "open" && self.setup.as_ref().is_some_and(|s| s.opening_link) {
                     // A failed open has no workspace transition to consume its continuation.
                     self.setup = None;
@@ -609,6 +622,10 @@ impl Torque {
                 let switched = project != &state.project;
                 let moved = thread != &state.thread || switched;
                 if moved {
+                    self.console.tab = TerminalTab::Terminal;
+                    if self.popup == Popup::Runnables {
+                        self.close_runnables(window, cx);
+                    }
                     self.switch_draft(&state, window, cx);
                     self.messages.clear();
                     self.expanded.clear();
@@ -925,6 +942,7 @@ impl Torque {
                 self.console.jobs.retain(|j| j.id != "reference");
                 self.console.jobs.push(Job {
                     id: "reference".into(),
+                    tab: TerminalTab::Terminal,
                     cwd: String::new(),
                     project: self.workspace.project.clone(),
                     thread: self.workspace.thread.clone(),
@@ -933,6 +951,7 @@ impl Torque {
                     text: script,
                     exit: Some(0),
                 });
+                self.console.tab = TerminalTab::Terminal;
                 self.dock = true;
                 self.console.scroll.scroll_to_bottom();
             }
@@ -945,16 +964,19 @@ impl Torque {
                 device,
                 tag,
             } => {
-                if self.console.jobs.len() >= 24
-                    && let Some(i) = self.console.jobs.iter().position(|j| j.exit.is_some())
-                {
-                    self.console.jobs.remove(i);
-                }
-                if let Some(block) = self.blocks.get_mut(&tag) {
+                let tab = terminal::job_tab(&tag);
+                if tab == TerminalTab::Run {
+                    // Opening on the engine's reply avoids an empty tab if
+                    // preparing the checkout failed or the user moved on.
+                    if project == self.workspace.project && thread == self.workspace.thread {
+                        self.show_terminal(tab, window, cx);
+                    }
+                } else if let Some(block) = self.blocks.get_mut(&tag) {
                     block.job.clone_from(&id);
                 }
-                self.console.jobs.push(Job {
+                self.console.push_job(Job {
                     id,
+                    tab,
                     cwd,
                     project,
                     thread,
@@ -963,7 +985,6 @@ impl Torque {
                     text: String::new(),
                     exit: None,
                 });
-                self.console.scroll.scroll_to_bottom();
             }
             Event::Terminal { id, text } => {
                 if let Some(job) = self.console.jobs.iter_mut().find(|j| j.id == id) {
@@ -1175,6 +1196,7 @@ impl Torque {
             "roleModel" => self.save_role(window, cx),
             "assistModel" => self.first_assist_model(window, cx),
             "runnable" => self.run_picked(window, cx),
+            "runName" => self.save_runnable(false, window, cx),
             "harnessBinary" | "harnessProfile" => self.save_harness(window, cx),
             "switch" => self.switch_first(window, cx),
             "action" => self.save_action(window, cx),

@@ -578,8 +578,16 @@ pub struct FileMember {
     pub kind: String,
     pub detail: Option<String>,
 }
+/// Only commands launched from the Run menu go to the temporary tab.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum TerminalTab {
+    #[default]
+    Terminal,
+    Run,
+}
 pub struct Job {
     pub id: String,
+    pub tab: TerminalTab,
     pub cwd: String,
     pub thread: String,
     pub project: String,

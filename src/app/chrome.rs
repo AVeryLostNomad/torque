@@ -2092,8 +2092,12 @@ impl Torque {
             cx.notify();
             return;
         }
-        if self.popup == Popup::Context {
+        if matches!(self.popup, Popup::Context | Popup::Model | Popup::Effort) {
             self.picker_key("escape", w, cx);
+            return;
+        }
+        if self.popup == Popup::Runnables {
+            self.escape_runnables(w, cx);
             return;
         }
         if self.popup != Popup::None {
@@ -2166,6 +2170,11 @@ impl Render for Torque {
         // Leave room for the file toolbar and several lines of code above a pinned terminal.
         let reserve = if dock_pinned && self.file_visible() {
             390.
+        } else if dock_pinned && !self.readonly() {
+            // A tall draft can push the last lines of output off screen.
+            // Allow for the composer, two outer margins, three row gaps
+            // and the terminal's top padding.
+            (self.composer.height() + 6. * GAP).max(260.)
         } else {
             260.
         };

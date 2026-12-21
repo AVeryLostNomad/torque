@@ -647,7 +647,21 @@ const SPOT_EFFORT: usize = 1;
 const SPOT_DEVICE: usize = 2;
 const SPOT_CONTEXT: usize = 3;
 const SPOT_FRAME: usize = 4;
+const BOTTOM_PAD: f32 = 4.;
+
+/// Insets from the composer's left and bottom edges. The toolbar stays at
+/// the bottom as the draft grows, so the card covers the draft up to the chip.
+fn chip_insets(frame: Bounds<Pixels>, chip: Bounds<Pixels>, width: f32) -> (Pixels, Pixels) {
+    let room = (frame.size.width - px(width)).max(px(0.));
+    let left = (chip.left() - frame.left()).clamp(px(0.), room);
+    (left, frame.bottom() - chip.top())
+}
+
 impl Composer {
+    pub(super) fn height(&self) -> f32 {
+        self.spots.get()[SPOT_FRAME].size.height.as_f32() + BOTTOM_PAD
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Torque>) -> Self {
         let field = cx.new(|cx| {
             RichEditor::new(window, cx)
@@ -1845,6 +1859,8 @@ impl Torque {
             |_, _, _, _| {},
         )
         .absolute()
+        .left_0()
+        .top_0()
         .size_full()
     }
     /// A press on a chip opens or shuts that chip's own menu. It must not
@@ -1865,9 +1881,16 @@ impl Torque {
         }
         let width = (width - 24.).min(if menu == Popup::Model { 560. } else { 480. });
         let input = self.composer.field.read(cx);
-        let lines = ((input.height().as_f32() / 24.) as usize).clamp(2, 9);
-        let height =
-            (w.viewport_size().height.as_f32() - TOP - 170. - 24. * lines as f32).clamp(170., 420.);
+        let spots = self.composer.spots.get();
+        let height = if menu == Popup::Model {
+            // The model menu may use all the space above its chip, even with
+            // attachments, nine lines of text, or a pinned terminal below.
+            spots[SPOT_MODEL].top().as_f32() - TOP - 3. * GAP
+        } else {
+            let lines = ((input.height().as_f32() / 24.) as usize).clamp(2, 9);
+            w.viewport_size().height.as_f32() - TOP - 170. - 24. * lines as f32
+        }
+        .clamp(170., 420.);
         let inline = menu == Popup::Mention && mention_range(input).is_some();
         let mention = inline || menu == Popup::Context;
         let sectioned = mention || menu == Popup::Model;
@@ -2106,15 +2129,26 @@ impl Torque {
             .id("composer-picker")
             .occlude()
             .absolute()
-            .left(px(0.))
-            .bottom(relative(1.))
+            .map(|el| {
+                if menu == Popup::Model {
+                    let (left, bottom) = chip_insets(spots[SPOT_FRAME], spots[SPOT_MODEL], width);
+                    el.left(left).bottom(bottom)
+                } else {
+                    el.left(px(0.)).bottom(relative(1.))
+                }
+            })
             .mb(px(8. - (1. - shown) * 10.))
             .opacity(shown)
             .w(px(width))
             .max_h(px(height))
             .rounded(px(24.))
-            .on_mouse_down_out(cx.listener(|this, press: &MouseDownEvent, _, cx| {
+            .on_mouse_down_out(cx.listener(|this, press: &MouseDownEvent, w, cx| {
                 if this.popup.composer() && !this.on_chip(press.position) {
+                    if this.popup == Popup::Model {
+                        this.composer
+                            .field
+                            .update(cx, |field, cx| field.focus(w, cx));
+                    }
                     this.popup = Popup::None;
                     cx.notify()
                 }
@@ -2294,12 +2328,7 @@ impl Torque {
         let track = WIDTH - 2. * PAD - 2.;
         let x = stop_x(thumb, count, track);
         let spots = self.composer.spots.get();
-        let (frame, chip) = (spots[SPOT_FRAME], spots[SPOT_EFFORT]);
-        // Hung from the chip's left edge, which stays put while the level's
-        // name, and with it the chip's width, changes under the pointer.
-        let left = ((chip.origin.x - frame.origin.x).as_f32() - 6.)
-            .min(frame.size.width.as_f32() - WIDTH)
-            .max(0.);
+        let (left, bottom) = chip_insets(spots[SPOT_FRAME], spots[SPOT_EFFORT], WIDTH);
         let owner = cx.weak_entity();
         let refocus = |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
             // A pressed button takes focus; ← and → are read from the message box.
@@ -2462,8 +2491,8 @@ impl Torque {
                 .id("effort-popover")
                 .occlude()
                 .absolute()
-                .left(px(left))
-                .bottom(relative(1.))
+                .left(left)
+                .bottom(bottom)
                 .mb(px(8. - (1. - shown) * 10.))
                 .opacity(shown)
                 .w(px(WIDTH))
@@ -2743,7 +2772,7 @@ impl Torque {
             .items_center()
             .flex_shrink_0()
             .px(px(if compact { 2. } else { 12. }))
-            .pb(px(4.))
+            .pb(px(BOTTOM_PAD))
             .child(
                 col()
                     .relative()
@@ -2801,9 +2830,26 @@ mod tests {
     // Named one by one: a glob would bring in the toolkit's own `test`
     // attribute in place of the standard one.
     use super::{
-        Group, Held, Key, ModelRow, Pick, RECENT_KEPT, Tier, arrange, blend, effort_in_force,
-        effort_label, effort_step, fast_hint, home, line_up, nearest_stop, remember_recent, stop_x,
+        Bounds, Group, Held, Key, ModelRow, Pick, RECENT_KEPT, Tier, arrange, blend, chip_insets,
+        effort_in_force, effort_label, effort_step, fast_hint, home, line_up, nearest_stop, point,
+        px, remember_recent, size, stop_x,
     };
+
+    #[test]
+    fn picker_follows_the_chip_independently_of_draft_height() {
+        let chip = Bounds::new(point(px(460.), px(730.)), size(px(120.), px(34.)));
+        for height in [110., 310.] {
+            let frame = Bounds::new(
+                point(px(330.), px(775. - height)),
+                size(px(896.), px(height)),
+            );
+            assert_eq!(chip_insets(frame, chip, 560.), (px(130.), px(45.)));
+            assert_eq!(chip_insets(frame, chip, 250.), (px(130.), px(45.)));
+        }
+        let narrow = Bounds::new(point(px(330.), px(465.)), size(px(360.), px(310.)));
+        assert_eq!(chip_insets(narrow, chip, 250.), (px(110.), px(45.)));
+        assert_eq!(chip_insets(narrow, chip, 360.), (px(0.), px(45.)));
+    }
 
     const FOUND: [(&str, &str); 6] = [
         ("claude", "default"),

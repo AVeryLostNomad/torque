@@ -205,16 +205,6 @@ impl Torque {
             field.focus(w, cx)
         });
     }
-    /// Empties the open conversation's terminal, as `clear` does in any
-    /// shell. What is still running stays.
-    pub(super) fn clear_terminal(&mut self, cx: &mut Context<Self>) {
-        let (project, thread) = (&self.workspace.project, &self.workspace.thread);
-        self.console
-            .jobs
-            .retain(|j| j.exit.is_none() || j.project != *project || j.thread != *thread);
-        cx.notify()
-    }
-
     /// The engine's list of `kind` (for `dir`, when it is of a folder), asked
     /// for when there is none or it is old. Returns whether there is none
     /// yet: an old one serves until the new one is in.
@@ -783,7 +773,9 @@ impl Torque {
 
     /// Whether a press landed on the popover, which floats over whatever is behind it.
     pub(in crate::app) fn on_prompt_popover(&self, at: Point<Pixels>) -> bool {
-        self.dock && self.console.assist.frame.get().contains(&at)
+        self.dock
+            && self.console.tab == TerminalTab::Terminal
+            && self.console.assist.frame.get().contains(&at)
     }
     /// What leads the prompt's line: `›`, or a sparkle while it takes plain English.
     pub(super) fn prompt_lead(&self) -> Option<AnyElement> {

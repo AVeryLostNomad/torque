@@ -467,9 +467,7 @@ impl Torque {
                         if script.trim().is_empty() {
                             return;
                         }
-                        if !this.dock {
-                            this.toggle_dock(w, cx);
-                        }
+                        this.show_terminal(TerminalTab::Terminal, w, cx);
                         this.run_script(
                             script.to_string(),
                             this.console.device.clone(),

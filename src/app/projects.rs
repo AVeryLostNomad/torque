@@ -179,7 +179,7 @@ impl Torque {
         }
         match self.setup.take().map(|s| s.target) {
             Some(Target::Terminal(..)) if self.dock => {
-                self.fields.script.update(cx, |s, cx| s.focus(w, cx));
+                self.focus_terminal(w, cx);
             }
             _ => self.composer.field.update(cx, |s, cx| s.focus(w, cx)),
         }
@@ -264,9 +264,7 @@ impl Torque {
             Target::Terminal(device, source) => {
                 self.console.device = device;
                 self.prompt_retargeted(cx);
-                if !self.dock {
-                    self.toggle_dock(w, cx);
-                }
+                self.show_terminal(TerminalTab::Terminal, w, cx);
                 self.fields.script.update(cx, |field, cx| {
                     if let Some(command) = source
                         && field.text().is_empty()

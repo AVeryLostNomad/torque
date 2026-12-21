@@ -13,6 +13,57 @@ mod shell;
 
 pub(super) use assist::{Assist, PLACEHOLDER};
 
+// The engine echoes the caller's tag on both local and remote jobs.
+const RUN_TAG: &str = "run-menu";
+pub(super) fn job_tab(tag: &str) -> TerminalTab {
+    if tag == RUN_TAG {
+        TerminalTab::Run
+    } else {
+        TerminalTab::Terminal
+    }
+}
+
+impl Job {
+    fn belongs_to(&self, workspace: &Workspace, tab: TerminalTab) -> bool {
+        self.tab == tab && self.project == workspace.project && self.thread == workspace.thread
+    }
+}
+
+impl Console {
+    fn scroll_for(&self, tab: TerminalTab) -> &ScrollHandle {
+        match tab {
+            TerminalTab::Terminal => &self.scroll,
+            TerminalTab::Run => &self.run_scroll,
+        }
+    }
+    pub(super) fn push_job(&mut self, job: Job) {
+        // A busy Run tab must never evict ordinary terminal output.
+        if self.jobs.iter().filter(|j| j.tab == job.tab).count() >= 24
+            && let Some(i) = self
+                .jobs
+                .iter()
+                .position(|j| j.tab == job.tab && j.exit.is_some())
+        {
+            self.jobs.remove(i);
+        }
+        self.scroll_for(job.tab).scroll_to_bottom();
+        self.jobs.push(job);
+    }
+    fn jobs_for<'a>(
+        &'a self,
+        workspace: &'a Workspace,
+        tab: TerminalTab,
+    ) -> impl DoubleEndedIterator<Item = &'a Job> {
+        self.jobs
+            .iter()
+            .filter(move |job| job.belongs_to(workspace, tab))
+    }
+    fn clear_finished(&mut self, workspace: &Workspace, tab: TerminalTab) {
+        self.jobs
+            .retain(|j| j.exit.is_none() || !j.belongs_to(workspace, tab));
+    }
+}
+
 /// Output kept on screen per command; the rest stays one copy away.
 const TAIL: usize = 12_000;
 /// Lines of a script echoed above its output; the rest is folded away.
@@ -33,16 +84,45 @@ fn chevron(tone: u32) -> Div {
 }
 
 impl Torque {
+    pub(super) fn show_terminal(
+        &mut self,
+        tab: TerminalTab,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dock = true;
+        self.console.tab = tab;
+        self.focus_terminal(w, cx);
+        cx.notify();
+    }
+    pub(super) fn focus_terminal(&self, w: &mut Window, cx: &mut Context<Self>) {
+        match self.console.tab {
+            TerminalTab::Terminal => self
+                .fields
+                .script
+                .update(cx, |field, cx| field.focus(w, cx)),
+            // The Run tab has no prompt. Don't send keys to a hidden editor.
+            TerminalTab::Run => w.focus(&self.focus, cx),
+        }
+    }
+    fn clear_terminal(&mut self, cx: &mut Context<Self>) {
+        self.console
+            .clear_finished(&self.workspace, self.console.tab);
+        cx.notify();
+    }
+    pub(super) fn run_configuration(&mut self, source: String, cx: &mut Context<Self>) {
+        if !self.readonly() && !source.trim().is_empty() {
+            self.run_script(source, self.console.device.clone(), RUN_TAG.into(), cx);
+        }
+    }
     pub(super) fn toggle_dock(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.dock = !self.dock;
         if self.popup == Popup::Runnables {
             self.popup = Popup::None;
         }
         if self.dock {
-            self.fields
-                .script
-                .update(cx, |field, cx| field.focus(w, cx));
-            self.console.scroll.scroll_to_bottom();
+            self.focus_terminal(w, cx);
+            self.console.scroll_for(self.console.tab).scroll_to_bottom();
         } else {
             self.composer
                 .field
@@ -76,7 +156,7 @@ impl Torque {
         self.run_script(source, self.console.device.clone(), String::new(), cx);
     }
     /// Runs Torque Script on `device` (empty: here). `tag` ties the job to the
-    /// Executable Block that asked for it.
+    /// Executable Block or Run tab that asked for it.
     pub(super) fn run_script(
         &mut self,
         source: String,
@@ -301,17 +381,27 @@ impl Torque {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                     }),
             )
-            .child(
-                icon_button(
-                    format!("job-again-{id}"),
-                    "Put back in the prompt",
-                    "corner-down-left",
-                )
-                .size(px(22.))
-                .on_click(
-                    cx.listener(move |this, _, w, cx| this.fill_prompt(again.clone(), w, cx)),
+            .map(|el| match job.tab {
+                TerminalTab::Terminal => el.child(
+                    icon_button(
+                        format!("job-again-{id}"),
+                        "Put back in the prompt",
+                        "corner-down-left",
+                    )
+                    .size(px(22.))
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.fill_prompt(again.clone(), w, cx)),
+                    ),
                 ),
-            )
+                TerminalTab::Run if job.exit.is_some() && !self.readonly() => el.child(
+                    icon_button(format!("job-again-{id}"), "Run again", "rotate-ccw")
+                        .size(px(22.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.run_configuration(again.clone(), cx)
+                        })),
+                ),
+                _ => el,
+            })
             .when(job.exit.is_none(), |el| {
                 el.child(
                     icon_button(format!("job-stop-{id}"), "Stop", "square")
@@ -367,6 +457,15 @@ impl Torque {
             })
             .child(actions)
     }
+    pub(super) fn delete_script(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.prompt(
+            "Delete this script?",
+            "This removes it for everyone on the project.",
+            "Delete",
+            json!({"op":"action","project":self.workspace.project,"id":id,"deleted":true}),
+            cx,
+        )
+    }
     /// Scripts saved for the project: click one to load it into the prompt.
     fn saved_scripts(&self, cx: &mut Context<Self>) -> Div {
         let mut chips = row().gap(px(5.)).flex_wrap().flex_1();
@@ -408,13 +507,7 @@ impl Torque {
                             icon_button(format!("delete-action-{index}"), "Delete script", "trash")
                                 .size(px(22.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.prompt(
-                                        "Delete this script?",
-                                        "This removes it for everyone on the project.",
-                                        "Delete",
-                                        json!({"op":"action","id":remove,"deleted":true}),
-                                        cx,
-                                    )
+                                    this.delete_script(&remove, cx)
                                 })),
                         ),
                     ),
@@ -461,164 +554,7 @@ impl Torque {
                 .on_click(cx.listener(|this, _, w, cx| this.save_action(w, cx))),
             )
     }
-    pub(super) fn terminal_dock(
-        &self,
-        width: f32,
-        height: f32,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let pinned = self.prefs().dock_pinned;
-        let jobs = self
-            .console
-            .jobs
-            .iter()
-            .filter(|j| j.project == self.workspace.project && j.thread == self.workspace.thread)
-            .collect::<Vec<_>>();
-        let finished = jobs.iter().any(|j| j.exit.is_some());
-        let choosing = self.popup == Popup::Runner && self.menu.is_empty();
-        let menu = reveal("menu-runner", choosing, 200, w, cx);
-        let saving = reveal("saved-scripts", self.console.saving, 260, w, cx);
-        let head = row()
-            .h(px(40.))
-            .flex_shrink_0()
-            .pl(px(14.))
-            .pr(px(8.))
-            .gap(px(8.))
-            .child(glyph("square-terminal", 15.).text_color(rgb(ACCENT)))
-            .child(heading("Terminal").text_size(px(13.)))
-            .child(
-                control("terminal-runner", "Choose where commands run")
-                    .h(px(26.))
-                    .pl(px(8.))
-                    .pr(px(7.))
-                    .gap(px(6.))
-                    .rounded_full()
-                    .bg(rgba(TINT))
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .aria_expanded(choosing)
-                    .when(choosing, picked)
-                    .child("Runs on")
-                    .child(
-                        div()
-                            .text_color(rgb(FG))
-                            .child(short(&self.runner_name(&self.console.device), 18)),
-                    )
-                    .child(glyph("chevron-down", 11.).text_color(rgb(FAINT)))
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.toggle_menu(Popup::Runner, String::new(), w, cx)
-                    })),
-            )
-            .when(width > 520., |el| {
-                el.child(
-                    dim("Torque Script · any command works")
-                        .text_size(px(11.))
-                        .text_color(rgb(FAINT))
-                        .truncate()
-                        .min_w_0(),
-                )
-            })
-            .child(space())
-            .child(
-                icon_button("saved-scripts", "Saved scripts", "bookmark")
-                    .size(px(28.))
-                    .when(self.console.saving, |el| el.text_color(rgb(ACCENT)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.console.saving = !this.console.saving;
-                        cx.notify()
-                    })),
-            )
-            .child(
-                icon_button("script-help", "Torque Script reference", "book-open")
-                    .size(px(28.))
-                    .on_click(cx.listener(|this, _, _, cx| this.issue(json!({"op":"guide"}), cx))),
-            )
-            .when(!jobs.is_empty(), |el| {
-                el.child(
-                    icon_button("copy-terminal", "Copy all", "clipboard-copy")
-                        .size(px(28.))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let mut all = String::new();
-                            for job in this.console.jobs.iter().filter(|j| {
-                                j.project == this.workspace.project
-                                    && j.thread == this.workspace.thread
-                            }) {
-                                if !all.is_empty() {
-                                    all.push_str("\n\n");
-                                }
-                                all.push_str("$ ");
-                                all.push_str(job.source.trim_end());
-                                let text = job.text.trim_end();
-                                if !text.is_empty() {
-                                    all.push('\n');
-                                    all.push_str(text);
-                                }
-                            }
-                            cx.write_to_clipboard(ClipboardItem::new_string(all))
-                        })),
-                )
-            })
-            .when(finished, |el| {
-                el.child(
-                    icon_button("clear-terminal", "Clear finished commands", "eraser")
-                        .size(px(28.))
-                        .on_click(cx.listener(|this, _, _, cx| this.clear_terminal(cx))),
-                )
-            })
-            .child(
-                icon_button(
-                    "pin-terminal",
-                    if pinned {
-                        "Unpin: the terminal slides over the conversation"
-                    } else {
-                        "Pin: keep the terminal open under the conversation"
-                    },
-                    if pinned { "pin-off" } else { "pin" },
-                )
-                .size(px(28.))
-                .when(pinned, |el| picked(el).text_color(rgb(ACCENT)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.update_prefs(|prefs| prefs.dock_pinned = !prefs.dock_pinned, cx)
-                })),
-            )
-            .child(
-                icon_button("close-terminal", "Hide terminal · Ctrl `", "x")
-                    .size(px(28.))
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_dock(w, cx))),
-            );
-        // The view follows new output while it rests at the bottom; scrolled
-        // up, it stays where the user left it.
-        let scroll = &self.console.scroll;
-        if scroll.offset().y <= -scroll.max_offset().y + px(0.5) {
-            scroll.scroll_to_bottom();
-        }
-        let mut log = col()
-            .id("terminal-log")
-            .flex_1()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(scroll)
-            .px(px(14.))
-            .pt(px(10.))
-            .pb(px(12.))
-            .gap(px(8.))
-            // As in any terminal, a click anywhere in it is a click on the prompt.
-            .on_click(cx.listener(|this, _, w, cx| {
-                this.fields
-                    .script
-                    .update(cx, |field, cx| field.focus(w, cx))
-            }));
-        let last = jobs.len().saturating_sub(1);
-        for (index, job) in jobs.iter().enumerate() {
-            log = log.child(self.job_entry(job, index == last, cx));
-        }
-        // The prompt is the last line of the scrollback, not a bar under it.
-        let running = jobs
-            .iter()
-            .rev()
-            .find(|j| j.exit.is_none())
-            .map(|j| j.id.clone());
+    fn terminal_prompt(&self, width: f32, running: Option<String>, cx: &mut Context<Self>) -> Div {
         let typed = !self.fields.script.read(cx).text().trim().is_empty();
         let drafting = self.console.assist.drafting();
         let lead = if let Some(lead) = self.prompt_lead() {
@@ -660,7 +596,7 @@ impl Torque {
         } else {
             ("Run · Enter", "corner-down-left")
         };
-        let prompt = row()
+        row()
             .w_full()
             .flex_shrink_0()
             .items_start()
@@ -699,8 +635,266 @@ impl Torque {
                             this.issue(json!({"op":"stopJob","id":id}), cx)
                         })),
                 )
+            })
+    }
+    fn terminal_tabs(&self, compact: bool, live: bool, cx: &mut Context<Self>) -> Div {
+        let run = self.console.tab == TerminalTab::Run;
+        row()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(
+                control("terminal-tab", "Terminal")
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded_full()
+                    .aria_selected(!run)
+                    .when(!run, picked)
+                    .child(glyph("square-terminal", 14.).text_color(rgb(if run {
+                        MUTED
+                    } else {
+                        ACCENT
+                    })))
+                    .when(!compact, |el| el.child("Terminal"))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.show_terminal(TerminalTab::Terminal, w, cx)
+                    })),
+            )
+            .child(
+                row()
+                    .h(px(28.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(0))
+                    .when(run, picked)
+                    .child(
+                        control("run-tab", "Run")
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded_full()
+                            .aria_selected(run)
+                            .child(glyph("play", 12.).text_color(rgb(if run {
+                                ACCENT
+                            } else {
+                                MUTED
+                            })))
+                            .child("Run")
+                            .when(live, |el| el.child(dot(MINT)))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.show_terminal(TerminalTab::Run, w, cx)
+                            })),
+                    )
+                    // Keep live jobs reachable. Once finished the output stays
+                    // available until this tab is explicitly dismissed.
+                    .when(!live, |el| {
+                        el.child(
+                            icon_button("close-run-tab", "Close Run tab", "x")
+                                .size(px(22.))
+                                .mr(px(2.))
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.console
+                                        .clear_finished(&this.workspace, TerminalTab::Run);
+                                    this.show_terminal(TerminalTab::Terminal, w, cx);
+                                })),
+                        )
+                    }),
+            )
+    }
+    pub(super) fn terminal_dock(
+        &self,
+        width: f32,
+        height: f32,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pinned = self.prefs().dock_pinned;
+        let tab = self.console.tab;
+        let run = tab == TerminalTab::Run;
+        let has_runs = self
+            .console
+            .jobs_for(&self.workspace, TerminalTab::Run)
+            .next()
+            .is_some();
+        let live = self
+            .console
+            .jobs_for(&self.workspace, TerminalTab::Run)
+            .any(|job| job.exit.is_none());
+        let jobs = self
+            .console
+            .jobs_for(&self.workspace, tab)
+            .collect::<Vec<_>>();
+        let running = jobs
+            .iter()
+            .rev()
+            .find(|j| j.exit.is_none())
+            .map(|j| j.id.clone());
+        let finished = jobs.iter().any(|j| j.exit.is_some());
+        let compact = width < 600.;
+        let icon_size = px(if width < 420. { 24. } else { 28. });
+        let choosing = self.popup == Popup::Runner && self.menu.is_empty();
+        let menu = reveal("menu-runner", choosing, 200, w, cx);
+        let saving = reveal("saved-scripts", self.console.saving, 260, w, cx);
+        let head = row()
+            .h(px(40.))
+            .flex_shrink_0()
+            .pl(px(if has_runs { 7. } else { 14. }))
+            .pr(px(8.))
+            .gap(px(if compact { 3. } else { 8. }))
+            .map(|el| {
+                if has_runs {
+                    el.child(self.terminal_tabs(compact, live, cx))
+                } else {
+                    el.child(glyph("square-terminal", 15.).text_color(rgb(ACCENT)))
+                        .child(heading("Terminal").text_size(px(13.)))
+                }
+            })
+            .child(
+                control("terminal-runner", "Choose where commands run")
+                    .h(px(26.))
+                    .pl(px(8.))
+                    .pr(px(7.))
+                    .gap(px(6.))
+                    .rounded_full()
+                    .bg(rgba(TINT))
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .aria_expanded(choosing)
+                    .when(choosing, picked)
+                    .map(|el| {
+                        if width < 480. {
+                            el.child(glyph("monitor", 13.))
+                        } else {
+                            el.when(!compact, |el| el.child("Runs on")).child(
+                                div().text_color(rgb(FG)).child(short(
+                                    &self.runner_name(&self.console.device),
+                                    if compact { 10 } else { 18 },
+                                )),
+                            )
+                        }
+                    })
+                    .child(glyph("chevron-down", 11.).text_color(rgb(FAINT)))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.toggle_menu(Popup::Runner, String::new(), w, cx)
+                    })),
+            )
+            .when(!run && width > 520., |el| {
+                el.child(
+                    dim("Torque Script · any command works")
+                        .text_size(px(11.))
+                        .text_color(rgb(FAINT))
+                        .truncate()
+                        .min_w_0(),
+                )
+            })
+            .child(space())
+            .when(!run, |el| {
+                el.child(
+                    icon_button("saved-scripts", "Saved scripts", "bookmark")
+                        .size(icon_size)
+                        .when(self.console.saving, |el| el.text_color(rgb(ACCENT)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.console.saving = !this.console.saving;
+                            cx.notify()
+                        })),
+                )
+                .child(
+                    icon_button("script-help", "Torque Script reference", "book-open")
+                        .size(icon_size)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.issue(json!({"op":"guide"}), cx)),
+                        ),
+                )
+            })
+            .when_some(running.clone().filter(|_| run), |el, id| {
+                el.child(
+                    button("stop-run", "Stop", "square")
+                        .h(px(26.))
+                        .px(px(9.))
+                        .text_size(px(12.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.issue(json!({"op":"stopJob","id":id}), cx)
+                        })),
+                )
+            })
+            .when(!jobs.is_empty(), |el| {
+                el.child(
+                    icon_button("copy-terminal", "Copy all", "clipboard-copy")
+                        .size(icon_size)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let mut all = String::new();
+                            for job in this.console.jobs_for(&this.workspace, this.console.tab) {
+                                if !all.is_empty() {
+                                    all.push_str("\n\n");
+                                }
+                                all.push_str("$ ");
+                                all.push_str(job.source.trim_end());
+                                let text = job.text.trim_end();
+                                if !text.is_empty() {
+                                    all.push('\n');
+                                    all.push_str(text);
+                                }
+                            }
+                            cx.write_to_clipboard(ClipboardItem::new_string(all))
+                        })),
+                )
+            })
+            .when(finished && (!run || live), |el| {
+                el.child(
+                    icon_button("clear-terminal", "Clear finished commands", "eraser")
+                        .size(icon_size)
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_terminal(cx))),
+                )
+            })
+            .child(
+                icon_button(
+                    "pin-terminal",
+                    if pinned {
+                        "Unpin: the terminal slides over the conversation"
+                    } else {
+                        "Pin: keep the terminal open under the conversation"
+                    },
+                    if pinned { "pin-off" } else { "pin" },
+                )
+                .size(icon_size)
+                .when(pinned, |el| picked(el).text_color(rgb(ACCENT)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_prefs(|prefs| prefs.dock_pinned = !prefs.dock_pinned, cx)
+                })),
+            )
+            .child(
+                icon_button("close-terminal", "Hide terminal · Ctrl `", "x")
+                    .size(icon_size)
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_dock(w, cx))),
+            );
+        // The view follows new output while it rests at the bottom; scrolled
+        // up, it stays where the user left it.
+        let scroll = self.console.scroll_for(tab);
+        if scroll.offset().y <= -scroll.max_offset().y + px(0.5) {
+            scroll.scroll_to_bottom();
+        }
+        let mut log = col()
+            .id(if run { "run-log" } else { "terminal-log" })
+            .flex_1()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .px(px(14.))
+            .pt(px(10.))
+            .pb(px(12.))
+            .gap(px(8.))
+            // As in any terminal, a click anywhere in it is a click on the prompt.
+            .when(!run, |el| {
+                el.on_click(cx.listener(|this, _, w, cx| this.focus_terminal(w, cx)))
             });
-        log = log.child(prompt).children(self.prompt_note(w, cx));
+        let last = jobs.len().saturating_sub(1);
+        for (index, job) in jobs.iter().enumerate() {
+            log = log.child(self.job_entry(job, index == last, cx));
+        }
+        // The prompt is the last line of the ordinary terminal's scrollback.
+        if !run {
+            log = log
+                .child(self.terminal_prompt(width, running, cx))
+                .children(self.prompt_note(w, cx));
+        }
         // Nearly opaque: the dock may be laid over the conversation.
         let mut card = col()
             .bg(linear_gradient(
@@ -735,21 +929,25 @@ impl Torque {
             )
             .child(head)
             .child(rule());
-        if saving > 0.001 {
+        if !run && saving > 0.001 {
             card = card.child(unfold(
                 "saved-scripts-fold",
                 saving,
                 col().child(self.saved_scripts(cx)).child(rule()),
             ));
         }
-        card = card.child(log).children(self.prompt_popover(w, cx));
+        card = card
+            .child(log)
+            .when(!run, |el| el.children(self.prompt_popover(w, cx)));
         if menu > 0.001 {
             card = card.child(
                 glass()
                     .id("runner-menu")
                     .occlude()
                     .absolute()
-                    .left(px(96.))
+                    .left(px((width - 296.)
+                        .min(if has_runs && !compact { 206. } else { 96. })
+                        .max(4.)))
                     .top(px(38. - (1. - menu) * 8.))
                     .opacity(menu)
                     .w(px(280.))
@@ -763,5 +961,81 @@ impl Torque {
             );
         }
         div().w_full().pt(px(GAP)).child(card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Console, Job, RUN_TAG, TerminalTab, Workspace, job_tab};
+    use TerminalTab::{Run, Terminal};
+
+    fn job(id: &str, tab: TerminalTab, exit: Option<i32>) -> Job {
+        Job {
+            id: id.into(),
+            tab,
+            project: "project".into(),
+            thread: "thread".into(),
+            source: id.into(),
+            text: String::new(),
+            cwd: String::new(),
+            device: String::new(),
+            exit,
+        }
+    }
+
+    #[test]
+    fn only_menu_jobs_open_in_run() {
+        assert_eq!(job_tab(RUN_TAG), Run);
+        assert_eq!(job_tab(""), Terminal);
+        assert_eq!(job_tab("message-3-2"), Terminal);
+    }
+
+    #[test]
+    fn tabs_keep_independent_output_and_never_clear_live_or_unrelated_jobs() {
+        let mut console = Console::default();
+        let workspace = Workspace {
+            project: "project".into(),
+            thread: "thread".into(),
+            ..Default::default()
+        };
+        console.push_job(job("ordinary", Terminal, Some(0)));
+        console.push_job(job("done", Run, Some(1)));
+        console.push_job(job("busy", Run, None));
+        console.push_job(Job {
+            project: "other".into(),
+            ..job("other", Run, Some(0))
+        });
+        console.push_job(Job {
+            thread: "another".into(),
+            ..job("another", Run, Some(0))
+        });
+        let ids = |console: &Console, tab| {
+            console
+                .jobs_for(&workspace, tab)
+                .map(|j| j.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&console, Run), ["done", "busy"]);
+        assert_eq!(ids(&console, Terminal), ["ordinary"]);
+        console.clear_finished(&workspace, Run);
+        assert_eq!(ids(&console, Run), ["busy"]);
+        assert_eq!(ids(&console, Terminal), ["ordinary"]);
+        assert_eq!(console.jobs.len(), 4);
+        console.clear_finished(&workspace, Terminal);
+        assert!(ids(&console, Terminal).is_empty());
+        assert_eq!(console.jobs.len(), 3);
+    }
+
+    #[test]
+    fn a_busy_run_tab_does_not_evict_normal_scrollback() {
+        let mut console = Console::default();
+        console.push_job(job("keep", Terminal, Some(0)));
+        console.push_job(job("live", Run, None));
+        for n in 0..30 {
+            console.push_job(job(&n.to_string(), Run, Some(0)));
+        }
+        assert_eq!(console.jobs.len(), 25);
+        assert_eq!(console.jobs[0].id, "keep");
+        assert_eq!(console.jobs[1].id, "live");
     }
 }

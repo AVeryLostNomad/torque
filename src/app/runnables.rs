@@ -1,9 +1,8 @@
-//! What the open checkout can run. The engine reads it from the folder's
-//! manifests and scripts and asks the small model what else there is; the
-//! top bar's Run button lists both and starts one in the terminal.
+//! Saved project commands, tasks found in the checkout and suggestions.
+//! The top bar's Run button starts them in the dock's temporary Run tab.
 use super::*;
 use gpui::{
-    base::input::{MoveDown, MoveUp},
+    base::input::{IndentInline, MoveDown, MoveUp},
     component::tooltip::Tooltip,
 };
 
@@ -27,6 +26,65 @@ pub(super) struct Runnables {
     /// Where the Run button sits: a press on it is not a press outside its menu.
     spot: Rc<Cell<Bounds<Pixels>>>,
     scroll: ScrollHandle,
+    editor: Option<CommandEditor>,
+}
+
+#[derive(Default)]
+struct CommandEditor {
+    /// Empty for a new project script.
+    id: String,
+    /// The save ticket and, for Save & run, the exact script submitted.
+    saving: Option<(u64, Option<String>)>,
+    error: Option<String>,
+}
+
+impl Runnables {
+    pub(super) fn save_failed(&mut self, message: &str) -> bool {
+        if let Some(editor) = &mut self.editor
+            && editor.saving.take().is_some()
+        {
+            editor.error = Some(message.to_owned());
+            return true;
+        }
+        false
+    }
+}
+
+/// Borrow the two lists in place. A project edit or a late batch of
+/// suggestions can replace either one while the menu is open.
+struct Entry<'a> {
+    title: &'a str,
+    command: &'a str,
+    source: &'a str,
+    detail: &'a str,
+    suggested: bool,
+    saved: Option<&'a str>,
+}
+
+fn entries<'a>(
+    actions: &'a [QuickAction],
+    found: &'a [Runnable],
+) -> impl Iterator<Item = Entry<'a>> {
+    let saved = actions.iter().rev().map(|a| Entry {
+        title: &a.title,
+        command: &a.source,
+        source: "Saved",
+        detail: &a.author,
+        suggested: false,
+        saved: Some(&a.id),
+    });
+    let discovered = found
+        .iter()
+        .filter(|item| !item.suggested || !actions.iter().any(|a| a.source == item.command))
+        .map(|item| Entry {
+            title: &item.title,
+            command: &item.command,
+            source: &item.source,
+            detail: &item.detail,
+            suggested: item.suggested,
+            saved: None,
+        });
+    saved.chain(discovered)
 }
 
 /// One line of the menu's list.
@@ -38,18 +96,21 @@ enum Line {
 }
 
 /// The items `filter` leaves, in their order, under one caption per source.
-fn outline(items: &[Runnable], filter: &str) -> Vec<Line> {
+fn outline(items: &[Entry], filter: &str) -> Vec<Line> {
     let query = fuzzy::query(filter);
     let mut lines = Vec::new();
     let mut source = None;
     for (index, item) in items.iter().enumerate() {
-        let text = format!("{} {} {}", item.title, item.command, item.source);
-        if !query.is_empty() && query.score(&text).is_none() {
+        if !query.is_empty()
+            && query
+                .score(&format!("{} {} {}", item.title, item.command, item.source))
+                .is_none()
+        {
             continue;
         }
-        if source != Some(&item.source) {
+        if source != Some(item.source) {
             lines.push(Line::Caption(index));
-            source = Some(&item.source);
+            source = Some(item.source);
         }
         lines.push(Line::Item(index));
     }
@@ -68,6 +129,9 @@ fn picked_line(lines: &[Line], pick: usize) -> Option<(usize, usize)> {
 }
 
 impl Torque {
+    fn run_items(&self) -> Vec<Entry<'_>> {
+        entries(&self.workspace.actions, &self.runnables.items).collect()
+    }
     /// Whether the list is the one for the conversation on screen.
     fn runnables_current(&self) -> bool {
         let (project, thread, cwd) = &self.runnables.asked;
@@ -99,6 +163,7 @@ impl Torque {
         if self.popup == Popup::Runnables {
             return self.close_runnables(w, cx);
         }
+        self.runnables.editor = None;
         self.fields.set("runnable", "", w, cx);
         self.fields.focus("runnable", w, cx);
         self.runnables.pick = 0;
@@ -106,20 +171,32 @@ impl Torque {
         self.list_runnables(true, cx);
         self.set_popup(Popup::Runnables, cx)
     }
-    /// The keyboard goes back to the terminal's prompt, or to the message box
-    /// while the terminal is shut.
+    fn editing_runnables(&self, w: &Window, cx: &App) -> bool {
+        self.fields.focused("runnable", w, cx)
+            || self.fields.focused("runName", w, cx)
+            || self.fields.run_command.focus_handle(cx).is_focused(w)
+    }
     fn leave_runnables(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let field = if self.dock {
-            &self.fields.script
+        if self.dock {
+            self.focus_terminal(w, cx)
         } else {
-            &self.composer.field
-        };
-        field.update(cx, |field, cx| field.focus(w, cx))
+            self.composer
+                .field
+                .update(cx, |field, cx| field.focus(w, cx))
+        }
     }
     /// Shuts the menu and hands the keyboard back.
-    fn close_runnables(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_runnables(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.leave_runnables(w, cx);
         self.set_popup(Popup::None, cx)
+    }
+    pub(super) fn escape_runnables(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.runnables.editor.take().is_some() {
+            self.fields.focus("runnable", w, cx);
+            cx.notify();
+        } else {
+            self.close_runnables(w, cx)
+        }
     }
     /// What a frame found out of step: a list for another conversation, or
     /// the menu's filter still holding the keyboard after Escape shut it.
@@ -127,37 +204,105 @@ impl Torque {
         if !self.runnables_current() {
             self.list_runnables(self.popup == Popup::Runnables, cx)
         }
-        if self.popup != Popup::Runnables && self.fields.focused("runnable", w, cx) {
+        if self.popup != Popup::Runnables && self.editing_runnables(w, cx) {
             self.leave_runnables(w, cx)
         }
     }
-    /// Runs it in the terminal, opened if it was shut, on the device the
-    /// terminal runs on.
-    fn run_runnable(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.runnables.items.get(index) else {
+    fn edit_runnable(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let (name, source) = if id.is_empty() {
+            (String::new(), self.fields.get("runnable", cx))
+        } else if let Some(action) = self.workspace.actions.iter().find(|a| a.id == id) {
+            (action.title.clone(), action.source.clone())
+        } else {
             return;
         };
-        let command = item.command.clone();
-        if self.console.history.last() != Some(&command) {
-            self.console.history.push(command.clone());
+        self.runnables.editor = Some(CommandEditor {
+            id: id.into(),
+            ..Default::default()
+        });
+        self.fields.set("runName", name, w, cx);
+        self.fields.run_command.update(cx, |field, cx| {
+            field.set_text(source, w, cx);
+            field.focus(w, cx);
+        });
+        cx.notify()
+    }
+    pub(super) fn save_runnable(&mut self, run: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.runnables.editor else {
+            return;
+        };
+        if self.popup != Popup::Runnables || self.readonly() || self.busy("action") {
+            return;
         }
-        self.console.recall = None;
-        self.console.scroll.scroll_to_bottom();
-        self.dock = true;
+        let source = self.fields.run_command.read(cx).text().to_owned();
+        if source.trim().is_empty() {
+            self.fields
+                .run_command
+                .update(cx, |field, cx| field.focus(w, cx));
+            return;
+        }
+        let name = self.fields.get("runName", cx);
+        let title = if name.trim().is_empty() {
+            short(source.trim().lines().next().unwrap_or_default(), 40)
+        } else {
+            name.trim().to_owned()
+        };
+        self.issue(json!({
+            "op":"action", "project":self.workspace.project, "id":editor.id, "title":title, "source":source
+        }), cx);
+        if let Some(editor) = &mut self.runnables.editor {
+            editor.error = None;
+            editor.saving = Some((self.sequence, run.then_some(source)));
+        }
+    }
+    pub(super) fn runnable_saved(&mut self, ticket: u64, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.runnables.editor else {
+            return;
+        };
+        if self.popup != Popup::Runnables || !matches!(editor.saving, Some((id, _)) if id == ticket)
+        {
+            return;
+        }
+        if let Some((_, Some(command))) = editor.saving.take() {
+            self.run_runnable(command, w, cx);
+        } else {
+            self.runnables.pick = self
+                .workspace
+                .actions
+                .iter()
+                .rev()
+                .position(|a| a.id == editor.id)
+                .unwrap_or(0);
+            self.runnables
+                .scroll
+                .scroll_to_item(self.runnables.pick + 1);
+            self.fields.set("runnable", "", w, cx);
+            self.escape_runnables(w, cx);
+        }
+    }
+    fn run_runnable(&mut self, command: String, w: &mut Window, cx: &mut Context<Self>) {
         self.close_runnables(w, cx);
-        self.run_script(command, self.console.device.clone(), String::new(), cx);
+        self.run_configuration(command, cx);
     }
     /// Enter in the filter runs the row under the cursor.
     pub(super) fn run_picked(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.popup != Popup::Runnables || self.runnables.editor.is_some() {
+            return;
+        }
         let filter = self.fields.get("runnable", cx);
-        let lines = outline(&self.runnables.items, &filter);
-        if let Some((_, index)) = picked_line(&lines, self.runnables.pick) {
-            self.run_runnable(index, w, cx)
+        let items = self.run_items();
+        let lines = outline(&items, &filter);
+        if let Some((_, index)) =
+            picked_line(&lines, self.runnables.pick).or_else(|| picked_line(&lines, 0))
+        {
+            self.run_runnable(items[index].command.to_owned(), w, cx)
+        } else if !filter.trim().is_empty() {
+            self.edit_runnable("", w, cx)
         }
     }
     fn step_runnable(&mut self, down: bool, cx: &mut Context<Self>) {
         let filter = self.fields.get("runnable", cx);
-        let lines = outline(&self.runnables.items, &filter);
+        let lines = outline(&self.run_items(), &filter);
         let count = lines
             .iter()
             .filter(|line| matches!(line, Line::Item(_)))
@@ -185,11 +330,11 @@ impl Torque {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self.popup == Popup::Runnables;
-        if !self.runnables_current() || !open && self.fields.focused("runnable", w, cx) {
+        if !self.runnables_current() || !open && self.editing_runnables(w, cx) {
             cx.defer_in(w, |this, w, cx| this.settle_runnables(w, cx));
         }
         let shown = reveal("menu-runnables", open, 200, w, cx);
-        let count = self.runnables.items.len();
+        let count = entries(&self.workspace.actions, &self.runnables.items).count();
         let spot = self.runnables.spot.clone();
         let bare = width < 640.;
         div()
@@ -242,11 +387,26 @@ impl Torque {
             })
             .into_any_element()
     }
-    fn runnable_row(&self, index: usize, selected: bool, cx: &mut Context<Self>) -> Div {
-        let item = &self.runnables.items[index];
+    fn runnable_row(
+        &self,
+        index: usize,
+        item: &Entry,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let group = SharedString::from(format!("runnable-{index}"));
-        let (title, command) = (item.title.clone(), item.command.clone());
-        let hint = item.detail.clone();
+        let title = item.title.to_owned();
+        let command = SharedString::from(item.command.to_owned());
+        let prompt = command.clone();
+        let mut lines = item.command.trim().lines();
+        let first = lines.next().unwrap_or_default();
+        let extra = lines.count();
+        let named = title != first;
+        let hint = if item.saved.is_some() {
+            format!("Saved by {}", item.detail)
+        } else {
+            item.detail.to_owned()
+        };
         let tone = if item.suggested { CYAN } else { MUTED };
         let actions = hover_actions(group.clone())
             .right(px(6.))
@@ -260,13 +420,21 @@ impl Torque {
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.fields
                         .script
-                        .update(cx, |field, cx| field.set_text(command.clone(), w, cx));
-                    this.dock = true;
-                    this.close_runnables(w, cx)
+                        .update(cx, |field, cx| field.set_text(prompt.to_string(), w, cx));
+                    this.set_popup(Popup::None, cx);
+                    this.show_terminal(TerminalTab::Terminal, w, cx)
                 })),
             )
+            .when_some(item.saved, |el, id| {
+                let id = id.to_owned();
+                el.child(
+                    icon_button(format!("runnable-edit-{index}"), "Edit command", "pencil")
+                        .size(px(26.))
+                        .on_click(cx.listener(move |this, _, w, cx| this.edit_runnable(&id, w, cx))),
+                )
+            })
             .when(item.suggested, |el| {
-                let (title, source) = (item.title.clone(), item.command.clone());
+                let (title, source) = (title.clone(), item.command.to_owned());
                 el.child(
                     icon_button(
                         format!("runnable-save-{index}"),
@@ -275,15 +443,9 @@ impl Torque {
                     )
                     .size(px(26.))
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        let save = json!({"op":"action","id":"","title":title,"source":source});
+                        let save = json!({"op":"action","project":this.workspace.project,"id":"","title":title,"source":source});
                         this.issue(save, cx);
-                        this.console.saving = true;
-                        this.fields.focus("runnable", w, cx);
-                        this.notify(
-                            format!("Saved “{title}” with this project's scripts."),
-                            false,
-                            cx,
-                        )
+                        this.fields.focus("runnable", w, cx)
                     })),
                 )
             });
@@ -318,24 +480,144 @@ impl Torque {
                     .child(
                         col()
                             .flex_1()
-                            .child(div().truncate().text_color(rgb(FG)).child(title))
+                            .when(named, |el| {
+                                el.child(div().truncate().text_color(rgb(FG)).child(title))
+                            })
                             .child(
                                 div()
                                     .truncate()
                                     .font_family(MONO)
-                                    .text_size(px(11.5))
+                                    .text_size(px(if named { 11.5 } else { 12.5 }))
                                     .line_height(px(16.))
-                                    .text_color(rgb(MUTED))
-                                    .child(item.command.clone()),
+                                    .text_color(rgb(if named { MUTED } else { FG }))
+                                    .child(short(first, 100)),
                             ),
                     )
+                    .when(extra > 0, |el| {
+                        let unit = if extra == 1 { "line" } else { "lines" };
+                        el.child(
+                            dim(format!("+{extra} {unit}"))
+                                .text_size(px(11.))
+                                .flex_shrink_0(),
+                        )
+                    })
                     .when(selected, |el| el.child(kbd("↵")))
                     .when(!hint.is_empty(), |el| {
                         el.tooltip(move |w, c| Tooltip::new(hint.clone()).build(w, c))
                     })
-                    .on_click(cx.listener(move |this, _, w, cx| this.run_runnable(index, w, cx))),
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.run_runnable(command.to_string(), w, cx)
+                    })),
             )
             .child(actions)
+    }
+    fn command_editor(&self, editor: &CommandEditor, cx: &mut Context<Self>) -> Div {
+        let new = editor.id.is_empty();
+        let saving = editor.saving.is_some();
+        let enabled =
+            !self.busy("action") && !self.fields.run_command.read(cx).text().trim().is_empty();
+        let scope = if self.local_project() {
+            "Saved in this project on this device."
+        } else {
+            "Shared with everyone on this project."
+        };
+        col()
+            .p(px(8.))
+            .gap(px(9.))
+            .child(
+                row()
+                    .h(px(24.))
+                    .gap(px(7.))
+                    .child(
+                        eyebrow(if new { "Add command" } else { "Edit command" })
+                            .text_color(rgb(ACCENT)),
+                    )
+                    .child(space())
+                    .when(!new && !saving, |el| {
+                        let id = editor.id.clone();
+                        el.child(
+                            icon_button("delete-runnable", "Delete command", "trash")
+                                .size(px(26.))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.close_runnables(w, cx);
+                                    this.delete_script(&id, cx)
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                inset()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .gap(px(5.))
+                    .child(
+                        row()
+                            .child(eyebrow("Command"))
+                            .child(space())
+                            .child(dim("Shift + Enter for a new line").text_size(px(11.))),
+                    )
+                    .child(self.fields.run_command.clone())
+                    .capture_action(cx.listener(|this, _: &IndentInline, w, cx| {
+                        this.fields.focus("runName", w, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, w, cx| {
+                            this.fields
+                                .run_command
+                                .update(cx, |field, cx| field.focus(w, cx))
+                        }),
+                    ),
+            )
+            .child(
+                inset().px(px(4.)).py(px(1.)).child(
+                    self.fields
+                        .input("runName")
+                        .appearance(false)
+                        .bordered(false),
+                ),
+            )
+            .child(dim(scope).px(px(3.)).text_size(px(11.5)))
+            .when_some(editor.error.as_deref(), |el, message| {
+                el.child(dim(short(message, 180)).px(px(3.)).text_color(rgb(RED)))
+            })
+            .child(
+                row()
+                    .gap(px(6.))
+                    .child(
+                        button("cancel-runnable", "Cancel", "")
+                            .px(px(10.))
+                            .on_click(cx.listener(|this, _, w, cx| this.escape_runnables(w, cx))),
+                    )
+                    .child(space())
+                    .child(
+                        button("save-run-runnable", "Save & run", "play")
+                            .px(px(10.))
+                            .when(!enabled, |el| el.still().opacity(0.45))
+                            .when(enabled, |el| {
+                                el.on_click(
+                                    cx.listener(|this, _, w, cx| this.save_runnable(true, w, cx)),
+                                )
+                            }),
+                    )
+                    .child(
+                        if enabled {
+                            primary("save-runnable", "Save", "check").on_click(
+                                cx.listener(|this, _, w, cx| this.save_runnable(false, w, cx)),
+                            )
+                        } else {
+                            button(
+                                "save-runnable",
+                                if saving { "Saving…" } else { "Save" },
+                                "check",
+                            )
+                            .still()
+                            .opacity(0.5)
+                        }
+                        .px(px(12.)),
+                    ),
+            )
     }
     fn runnables_menu(
         &self,
@@ -344,19 +626,39 @@ impl Torque {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let menu = glass()
+            .id("runnables-menu")
+            .occlude()
+            .absolute()
+            .right(px(0.))
+            .top(relative(1.))
+            .mt(px(8. - (1. - shown) * 10.))
+            .opacity(shown)
+            .w(px(WIDTH.min(width - 24.)))
+            .rounded(px(24.))
+            .on_mouse_down_out(cx.listener(|this, press: &MouseDownEvent, w, cx| {
+                let button = this.runnables.spot.get();
+                if this.popup == Popup::Runnables && !button.contains(&press.position) {
+                    this.close_runnables(w, cx)
+                }
+            }));
+        if let Some(editor) = &self.runnables.editor {
+            return menu.child(self.command_editor(editor, cx));
+        }
+        let items = self.run_items();
         let state = &self.runnables;
         let filter = self.fields.get("runnable", cx);
-        let lines = outline(&state.items, &filter);
+        let lines = outline(&items, &filter);
         let cursor = picked_line(&lines, state.pick).or_else(|| picked_line(&lines, 0));
         // Suggestions end the list, usually below its fold: the header says
         // when they are being asked for, and then how many came.
         let suggested = lines
             .iter()
-            .filter(|line| matches!(line, Line::Item(index) if state.items[*index].suggested))
+            .filter(|line| matches!(line, Line::Item(index) if items[*index].suggested))
             .count();
         let first = lines
             .iter()
-            .position(|line| matches!(line, Line::Caption(index) if state.items[*index].suggested));
+            .position(|line| matches!(line, Line::Caption(index) if items[*index].suggested));
         let folder = self
             .workspace
             .cwd
@@ -414,8 +716,7 @@ impl Torque {
                 }
             });
         let search = row()
-            .mx(px(3.))
-            .mb(px(4.))
+            .flex_1()
             .pl(px(11.))
             .pr(px(6.))
             .h(px(36.))
@@ -445,7 +746,7 @@ impl Torque {
         for line in &lines {
             list = match *line {
                 Line::Caption(index) => {
-                    let item = &state.items[index];
+                    let item = &items[index];
                     tall += CAPTION;
                     list.child(
                         row()
@@ -457,14 +758,14 @@ impl Torque {
                             .when(item.suggested, |el| {
                                 el.child(glyph("sparkles", 11.).text_color(rgb(CYAN)))
                             })
-                            .child(eyebrow(&item.source)),
+                            .child(eyebrow(item.source)),
                     )
                 }
                 Line::Item(index) => {
                     tall += ROW;
                     let selected = cursor.is_some_and(|(_, at)| at == index);
-                    let entry = self.runnable_row(index, selected, cx);
-                    if !state.items[index].suggested {
+                    let entry = self.runnable_row(index, &items[index], selected, cx);
+                    if !items[index].suggested {
                         list.child(entry)
                     } else {
                         // A suggestion arrives after the list is on screen.
@@ -481,11 +782,9 @@ impl Torque {
                 dim(if !state.loaded {
                     "Reading the folder…".to_owned()
                 } else if !filter.trim().is_empty() {
-                    format!("Nothing here matches “{}”.", filter.trim())
+                    "No matches. Press Enter to add this command.".to_owned()
                 } else {
-                    "Nothing to run was found here. Add a script to package.json, a Makefile \
-                     target or a file in scripts/ and it shows up."
-                        .to_owned()
+                    "Add a command to run it from this project.".to_owned()
                 })
                 .px(px(9.))
                 .py(px(10.)),
@@ -494,26 +793,21 @@ impl Torque {
         // Whatever the window leaves under the bar, less the menu's own frame.
         let room = (w.viewport_size().height.as_f32() - TOP - 4. * GAP).clamp(220., 470.);
         let tall = glide("runnables-height", tall.min(room - 118.), 180, w, cx);
-        let hints = [("↑↓", "move"), ("↵", "run"), ("esc", "close")]
-            .into_iter()
-            .skip(if lines.is_empty() { 2 } else { 0 })
-            .flat_map(|(key, hint)| [kbd(key), div().mr(px(6.)).child(hint)]);
-        glass()
-            .id("runnables-menu")
-            .occlude()
-            .absolute()
-            .right(px(0.))
-            .top(relative(1.))
-            .mt(px(8. - (1. - shown) * 10.))
-            .opacity(shown)
-            .w(px(WIDTH.min(width - 24.)))
-            .rounded(px(24.))
-            .on_mouse_down_out(cx.listener(|this, press: &MouseDownEvent, w, cx| {
-                let button = this.runnables.spot.get();
-                if this.popup == Popup::Runnables && !button.contains(&press.position) {
-                    this.close_runnables(w, cx)
-                }
-            }))
+        let hints = [
+            ("↑↓", "move"),
+            ("↵", if lines.is_empty() { "add" } else { "run" }),
+            ("esc", "close"),
+        ]
+        .into_iter()
+        .skip(if !lines.is_empty() {
+            0
+        } else if filter.trim().is_empty() {
+            2
+        } else {
+            1
+        })
+        .flat_map(|(key, hint)| [kbd(key), div().mr(px(6.)).child(hint)]);
+        menu
             // The filter binds ↑ and ↓ itself; the menu takes them first.
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_runnable(false, cx)))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step_runnable(true, cx)))
@@ -524,7 +818,16 @@ impl Torque {
                 }
             }))
             .child(head)
-            .child(search)
+            .child(
+                row().mx(px(3.)).mb(px(4.)).gap(px(6.)).child(search).child(
+                    button("add-runnable", "Add command", "plus")
+                        .h(px(34.))
+                        .px(px(10.))
+                        .text_size(px(12.))
+                        .text_color(rgb(ACCENT))
+                        .on_click(cx.listener(|this, _, w, cx| this.edit_runnable("", w, cx))),
+                ),
+            )
             .child(list.h(px(tall)))
             .child(
                 row()
@@ -543,7 +846,7 @@ impl Torque {
 mod tests {
     // Named one by one: a glob would bring in the toolkit's own `test`
     // attribute in place of the standard one.
-    use super::{Line, Runnable, outline, picked_line};
+    use super::{Line, QuickAction, Runnable, entries, outline, picked_line};
 
     fn item(title: &str, command: &str, source: &str) -> Runnable {
         Runnable {
@@ -566,7 +869,7 @@ mod tests {
     fn items_are_grouped_under_their_source() {
         use Line::*;
         assert_eq!(
-            outline(&sample(), ""),
+            outline(&entries(&[], &sample()).collect::<Vec<_>>(), ""),
             [
                 Caption(0),
                 Item(0),
@@ -581,7 +884,8 @@ mod tests {
     #[test]
     fn a_filter_keeps_matches_by_title_command_or_source_with_their_captions() {
         use Line::*;
-        let items = sample();
+        let found = sample();
+        let items = entries(&[], &found).collect::<Vec<_>>();
         assert_eq!(
             outline(&items, "build"),
             [Caption(1), Item(1), Caption(2), Item(2)]
@@ -592,12 +896,43 @@ mod tests {
     }
     #[test]
     fn the_cursor_counts_rows_not_captions() {
-        let items = sample();
+        let found = sample();
+        let items = entries(&[], &found).collect::<Vec<_>>();
         let all = outline(&items, "");
         assert_eq!(picked_line(&all, 0), Some((1, 0)));
         assert_eq!(picked_line(&all, 2), Some((4, 2)));
         assert_eq!(picked_line(&all, 4), None);
         let some = outline(&items, "build");
         assert_eq!(picked_line(&some, 1), Some((3, 2)));
+    }
+    #[test]
+    fn saved_commands_lead_the_list_and_replace_their_suggestions() {
+        use Line::*;
+        let saved = [
+            QuickAction {
+                id: "one".into(),
+                title: "Check".into(),
+                source: "cargo check".into(),
+                author: "me".into(),
+            },
+            QuickAction {
+                id: "two".into(),
+                title: "Demo".into(),
+                source: "echo start\nbun run dev".into(),
+                author: "me".into(),
+            },
+        ];
+        let mut found = sample();
+        let mut idea = item("Try checking", "cargo check", "Suggested");
+        idea.suggested = true;
+        found.push(idea);
+        let items = entries(&saved, &found).collect::<Vec<_>>();
+        assert_eq!(items.len(), 6);
+        assert_eq!(items[0].saved, Some("two"));
+        assert_eq!(items[0].command, "echo start\nbun run dev");
+        assert_eq!(outline(&items, "saved"), [Caption(0), Item(0), Item(1)]);
+        assert_eq!(outline(&items, "cargo"), [Caption(1), Item(1)]);
+        assert_eq!(picked_line(&outline(&items, "demo"), 0), Some((1, 0)));
+        assert_eq!(entries(&[], &found).count(), 5);
     }
 }

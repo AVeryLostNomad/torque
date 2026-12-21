@@ -4,6 +4,7 @@ use gpui::component::input::{Input, InputState};
 pub struct Fields {
     single: HashMap<&'static str, Entity<InputState>>,
     pub script: Entity<RichEditor>,
+    pub run_command: Entity<RichEditor>,
     /// The prompt holds plain English to draft a command from: it is not
     /// coloured as a command.
     pub plain: Rc<Cell<bool>>,
@@ -39,6 +40,7 @@ impl Fields {
             ("roleModel", "provider/model"),
             ("assistModel", "Search models"),
             ("runnable", "Filter commands"),
+            ("runName", "Name (optional)"),
             ("harnessBinary", "Found automatically"),
             ("harnessProfile", "Path to a profile folder"),
             ("switch", "Search"),
@@ -130,6 +132,25 @@ impl Fields {
         .detach();
         cx.observe(&script, |this, _, cx| this.prompt_moved(cx))
             .detach();
+        // Editing a Run command never borrows the terminal's draft or history.
+        let run_command = cx.new(|cx| {
+            RichEditor::new(window, cx)
+                .markdown(false)
+                .rows(2, 6)
+                .font(MONO, px(12.5), px(20.))
+                .highlighter(syntax::prompt)
+                .name("Run command")
+                .placeholder("Enter a command or script")
+        });
+        cx.subscribe_in(
+            &run_command,
+            window,
+            |this, _, event, window, cx| match event {
+                EditorEvent::Submit => this.save_runnable(false, window, cx),
+                _ => cx.notify(),
+            },
+        )
+        .detach();
         let automation = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 7)
@@ -138,6 +159,7 @@ impl Fields {
         Self {
             single,
             script,
+            run_command,
             plain,
             automation,
         }
