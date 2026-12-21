@@ -13,6 +13,8 @@ Review the changes, then commit and push to `main` to publish the update.
 
 ## Unreleased
 
+## 1.0.0 — 2026-12-20
+
 ### New
 
 - **What’s new.** Torque tells you what changed: on the update banner before a
@@ -54,6 +56,9 @@ Review the changes, then commit and push to `main` to publish the update.
   exit status and working folder.
 - The model menu opens and scrolls more smoothly.
 - New logo colors, and Torque’s icon in the Dock.
+- Get Torque’s desktop apps from account sign-in, device setup or pairing.
+- Download verified releases with short-lived links.
+- Use desktop downloads built for GitHub releases.
 
 ### Fixed
 
