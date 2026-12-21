@@ -38,8 +38,13 @@ export function claudeUsage(found: (answer: Frame) => void): Protocol {
   }
 }
 
+function userText(text: string) {
+  return { type: 'text', text: /^\s*\//.test(text) ? `User message:\n${text}` : text }
+}
+
 export function claude(req?: HarnessRequest, account?: (name: string) => void): Protocol {
   const events = req && new Activities(req)
+  const steering = req?.nativeSteering
   const streamed = new Set<string>()
   let messageId = ''
   return {
@@ -76,9 +81,23 @@ export function claude(req?: HarnessRequest, account?: (name: string) => void): 
               type: 'image',
               source: { type: 'base64', media_type: image.mime, data: image.base64 },
             })),
-            { type: 'text', text: /^\s*\//.test(req.prompt) ? `User message:\n${req.prompt}` : req.prompt },
+            userText(req.prompt),
           ]
           send({ type: 'user', session_id: '', parent_tool_use_id: null, message: { role: 'user', content } })
+          // A human priority message lets Claude redirect generation or move a
+          // running tool to the background. An explicit interrupt is for Stop.
+          steering?.connect((uuid, text) =>
+            send({
+              type: 'user',
+              session_id: '',
+              parent_tool_use_id: null,
+              uuid,
+              priority: 'now',
+              origin: { kind: 'human' },
+              client_composed: true,
+              message: { role: 'user', content: [userText(text)] },
+            })
+          )
         }
         return
       }
@@ -99,11 +118,32 @@ export function claude(req?: HarnessRequest, account?: (name: string) => void): 
         return
       }
       if (!req || !events) return
+      if (frame.type === 'user' && frame.isReplay) {
+        events.guidance(frame.uuid)
+        return
+      }
+      // Claude can merge several inputs into one response or pick up a
+      // message between tools. Each UUID is acknowledged at most once.
+      if (steering?.waiting && !frame.parent_tool_use_id) {
+        if (Array.isArray(frame.user_message_uuids)) {
+          for (const id of frame.user_message_uuids) events.guidance(id)
+        } else if (frame.user_message_uuid) events.guidance(frame.user_message_uuid)
+      }
       if (frame.type === 'result') {
-        if (frame.is_error || frame.subtype !== 'success') {
+        // Priority input may end the old response (even before its first
+        // token) with a separate result. Keep reading the same CLI session.
+        const redirected =
+          steering?.waiting && (frame.terminal_reason === 'aborted_streaming' || frame.terminal_reason === 'aborted_tools')
+        if (!redirected && (frame.is_error || frame.subtype !== 'success')) {
           throw new Error(frame.errors?.join('\n') || frame.result || `Claude: ${frame.subtype}`)
         }
-        if (!events.hasText) events.text(frame.result)
+        if (!redirected && !events.hasText) events.text(frame.result)
+        if (steering?.waiting && (redirected || frame.queued_turn_count !== 0)) {
+          streamed.clear()
+          messageId = ''
+          events.hasText = false
+          return
+        }
         return []
       }
       if (frame.type === 'stream_event') {

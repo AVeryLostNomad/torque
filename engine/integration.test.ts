@@ -15,7 +15,8 @@ import { Outputs } from './output.ts'
 import type { Profile } from './profile.ts'
 import { id, text, type Hardware, type Identity } from './protocol.ts'
 import { Store } from './storage.ts'
-import type { PeerRow } from './providers/process.ts'
+import { codex } from './providers/codex.ts'
+import type { Frame, PeerRow } from './providers/process.ts'
 import type { GitView, HarnessRequest, Repo } from './types.ts'
 import { Worktrees } from './worktrees.ts'
 import * as vault from './vault/index.ts'
@@ -590,6 +591,60 @@ test('remote model discovery and live steering use the target computer and never
   expect(JSON.stringify(message)).not.toContain(key)
   expect([...a.errors, ...b.errors]).toEqual([])
 }, 20_000)
+
+test('remote Codex steering waits for acceptance and keeps the correction on the original answer', async () => {
+  const { root, url } = hub()
+  const { left, right } = clones(root)
+  const a = await session(root, url, 'Laptop')
+  const first = Promise.withResolvers<Frame>()
+  const second = Promise.withResolvers<Frame>()
+  const b = await session(root, url, 'Studio', async (req) => {
+    const wire = codex(req)
+    let next = first
+    const send = (frame: Frame) => {
+      if (frame.method === 'turn/steer') next.resolve(frame)
+    }
+    await wire.receive({ id: 2, result: { thread: { id: 'studio' } } }, send)
+    await wire.receive({ id: 3, result: { turn: { id: 'active' } } }, send)
+    const refused = await first.promise
+    next = second
+    await wire.receive({ id: refused.id, error: { message: 'not accepted' } }, send)
+    const accepted = await second.promise
+    await wire.receive({ id: accepted.id, result: { turnId: 'active' } }, send)
+    req.emit({ kind: 'text', text: 'Updated.' })
+  })
+  cleanup.push(async () => {
+    first.resolve({})
+    second.resolve({})
+  })
+  a.room.setPath(left, '')
+  b.room.setPath(right, '')
+  const t = await a.room.create()
+  a.room.select(t.id)
+  await until(() => a.mesh.devices.length === 2 && b.mesh.devices.length === 2, 'both devices')
+  const mid = await a.agents.submit(a.room, t, {
+    prompt: 'First task',
+    images: [],
+    provider: 'codex',
+    model: 'default',
+    device: b.hardware.id,
+  })
+  const sent = () => a.events.filter(([event, body]) => event === 'sent' && body.message === mid)
+  await expect(a.agents.steer(a.room, mid, 'Rejected correction.')).rejects.toThrow('did not accept')
+  expect(sent()).toHaveLength(1)
+  await a.agents.steer(a.room, mid, 'Keep the tests.')
+  await until(() => a.room.messages.get(mid)?.state !== 'running', 'guided answer')
+  expect(sent()).toHaveLength(2)
+  expect(a.room.thread?.head).toBe(mid)
+  const message = a.room.messages.get(mid)!
+  expect(message.state).toBe('done')
+  expect(text(message)).toBe('Updated.')
+  expect(message.parts.filter((p) => p.title === 'Guidance')).toEqual([
+    { kind: 'status', title: 'Guidance', text: 'User guidance: Keep the tests.', sender: a.hardware.id, senderName: 'Laptop' },
+  ])
+  await expect(a.agents.steer(a.room, mid, 'Too late.')).rejects.toThrow('running')
+  expect([...a.errors, ...b.errors]).toEqual([])
+}, 18_000)
 
 test('an explicitly targeted local worker isolates inherited changes and can request a prior attachment', async () => {
   const { root, url } = hub()

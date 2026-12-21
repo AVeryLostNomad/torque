@@ -1,29 +1,56 @@
 use super::*;
 use syntax::{Code, unroot};
 
-// IDs are local to a call batch. Consume a match immediately so a later batch
-// can reuse an ID, and never guess a pairing for events without IDs.
-fn pairs(parts: &[Part]) -> HashMap<usize, usize> {
+mod checklist;
+use checklist::Checklist;
+
+enum Row {
+    WithOutput(usize),
+    Hidden,
+}
+
+struct Log<'a> {
+    rows: HashMap<usize, Row>,
+    checklist: Option<(usize, Checklist<'a>)>,
+}
+
+fn failed(part: &Part) -> bool {
+    part.title
+        .as_deref()
+        .is_some_and(|t| t == "Failed" || t.starts_with("Failed · "))
+}
+
+// Rebuild from the turn's parts, in completion order. IDs are local to a
+// call batch: consume each match immediately, and never guess a pairing.
+fn log(parts: &[Part]) -> Log<'_> {
     let mut pending = HashMap::new();
-    let mut pairs = HashMap::new();
+    let mut rows = HashMap::new();
+    let mut checklist = None;
     for (i, part) in parts.iter().enumerate() {
-        let Some(id) = part.id.as_deref().filter(|id| !id.is_empty()) else {
-            continue;
-        };
-        match part.kind.as_str() {
+        let id = part.id.as_deref().filter(|id| !id.is_empty());
+        let call = match part.kind.as_str() {
             "tool" => {
-                pending.insert(id, i);
-            }
-            "result" if part.image.is_none() => {
-                if let Some(call) = pending.remove(id) {
-                    pairs.insert(call, i);
-                    pairs.insert(i, call);
+                if let Some(id) = id {
+                    pending.insert(id, i);
                 }
+                continue;
             }
-            _ => {}
+            "result" if part.image.is_none() => id.and_then(|id| pending.remove(id)),
+            "status" if part.title.as_deref() == Some("Checklist") && part.image.is_none() => None,
+            _ => continue,
+        };
+        if let Some(list) = Checklist::read(parts, i, call) {
+            rows.insert(i, Row::Hidden);
+            if let Some(c) = call {
+                rows.insert(c, Row::Hidden);
+            }
+            checklist = (!list.is_empty()).then_some((i, list));
+        } else if let Some(c) = call {
+            rows.insert(c, Row::WithOutput(i));
+            rows.insert(i, Row::Hidden);
         }
     }
-    pairs
+    Log { rows, checklist }
 }
 
 fn note(icon: &'static str, color: u32, title: &'static str, text: Option<AnyElement>) -> Div {
@@ -153,14 +180,24 @@ impl Torque {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let pairs = pairs(&msg.parts);
+        let Log { rows, checklist } = log(&msg.parts);
+        let running = msg.state == "running";
         let mut cancelled = msg.state == "cancelled";
         let mut failed = msg.state == "failed";
         for (index, part) in msg.parts.iter().enumerate() {
-            let pair = pairs.get(&index).copied();
-            if part.kind == "result" && pair.is_some() {
-                continue;
+            // Follow the live tail, then leave the checklist at its last
+            // update in history, before the answer or a later error.
+            if !running
+                && let Some((at, list)) = &checklist
+                && *at == index
+            {
+                content = content.child(list.card(self, msg, w, cx));
             }
+            let pair = match rows.get(&index) {
+                Some(Row::Hidden) => continue,
+                Some(Row::WithOutput(i)) => Some(*i),
+                None => None,
+            };
             let key = format!("part-{}-{index}", msg.id);
             if let Some(photo) = &part.image {
                 content = content.child(self.image_tile(
@@ -184,7 +221,6 @@ impl Torque {
             content = match part.kind.as_str() {
                 "text" => {
                     // Prose renders as Markdown; Torque Script becomes a block to run.
-                    let streaming = msg.state == "running";
                     for (n, segment) in blocks::segments(&part.text).into_iter().enumerate() {
                         content = match segment {
                             blocks::Segment::Prose(text) => {
@@ -194,7 +230,7 @@ impl Torque {
                                     self.message_key(msg),
                                     self.workspace.cwd
                                 );
-                                let writing = streaming && index + 1 == msg.parts.len();
+                                let writing = running && index + 1 == msg.parts.len();
                                 content.child(self.linked_message(id, text, writing, w, cx))
                             }
                             blocks::Segment::Script { source, closed } => {
@@ -213,13 +249,20 @@ impl Torque {
                     };
                     content.child(note("circle-stop", AMBER, "Cancelled", note_text(reason)))
                 }
+                "status" if part.title.as_deref() == Some("Handoff") => {
+                    content.child(self.handoff_status(key, part, cx))
+                }
                 "status" => content.child(status(part, note_text)),
+                "image" => content.child(note("circle-alert", AMBER, "Image unavailable", None)),
                 "error" => {
                     failed = false;
                     content.child(note("circle-alert", RED, "Error", note_text(&part.text)))
                 }
                 _ => content.child(self.tool_card(key, msg, index, pair, w, cx)),
             };
+        }
+        if running && let Some((_, list)) = checklist {
+            content = content.child(list.card(self, msg, w, cx));
         }
         if cancelled {
             content = content.child(note("circle-stop", AMBER, "Cancelled", None));
@@ -228,6 +271,48 @@ impl Torque {
             content = content.child(note("circle-alert", RED, "Turn failed", None));
         }
         content
+    }
+
+    fn handoff_status(&self, key: String, part: &Part, cx: &mut Context<Self>) -> Div {
+        let line = row()
+            .w_full()
+            .gap(px(6.))
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .child(glyph("route", 14.));
+        // Resolve both names in this viewer's catalog. The shared log carries
+        // no private title, and a rename is reflected here too.
+        let Some((project, thread)) = part.id.as_deref().and_then(|id| id.split_once(':')) else {
+            return line.child(part.text.clone());
+        };
+        let Some(p) = self.projects.iter().find(|p| p.id == project) else {
+            return line.child(part.text.clone());
+        };
+        let title = if thread.is_empty() {
+            "New conversation"
+        } else {
+            self.chats(project)
+                .iter()
+                .find(|t| t.id == thread)
+                .map_or("Source conversation", |t| t.title.as_str())
+        };
+        let name = format!("{} · {title}", p.title());
+        let (project, thread) = (project.to_owned(), thread.to_owned());
+        line.child(div().flex_shrink_0().child("Changes inserted by"))
+            .child(
+                control(format!("handoff-{key}"), format!("Open {name}"))
+                    .min_w_0()
+                    .h(px(23.))
+                    .px(px(4.))
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .text_color(rgb(CYAN))
+                    .child(div().truncate().min_w_0().child(name))
+                    .child(glyph("arrow-up-right", 12.).flex_shrink_0())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.issue(json!({"op":"open","project":project,"id":thread}), cx)
+                    })),
+            )
     }
 
     fn tool_card(
@@ -246,9 +331,7 @@ impl Torque {
             pair
         };
         let output = result.map(|i| &msg.parts[i]);
-        let failed = output
-            .and_then(|p| p.title.as_deref())
-            .is_some_and(|t| t == "Failed" || t.starts_with("Failed · "));
+        let failed = output.is_some_and(failed);
         let name =
             part.title
                 .as_deref()
@@ -263,9 +346,6 @@ impl Torque {
         let input = (part.kind == "tool" && part.text.trim_start().starts_with('{'))
             .then(|| serde_json::from_str::<Value>(&part.text).ok())
             .flatten();
-        let tasks = output
-            .filter(|_| name == "todo" && !failed)
-            .and_then(|p| details::checklist(&p.text));
         let title = match name {
             "todo" => "Checklist",
             "git_diff" => "Git diff",
@@ -277,15 +357,7 @@ impl Torque {
         let (icon, color, state) = if failed {
             ("circle-alert", RED, "Failed")
         } else if output.is_some() {
-            (
-                if tasks.is_some() {
-                    "list-checks"
-                } else {
-                    "circle-check"
-                },
-                MINT,
-                "",
-            )
+            ("circle-check", MINT, "")
         } else {
             match msg.state.as_str() {
                 "running" => ("circle-dashed", ACCENT, "Running"),
@@ -295,11 +367,7 @@ impl Torque {
             }
         };
         let roots = &self.workspace.roots;
-        let (preview, command) = if let Some(tasks) = &tasks {
-            (tasks.summary(), false)
-        } else {
-            summary(name, input.as_ref(), &part.text, roots)
-        };
+        let (preview, command) = summary(name, input.as_ref(), &part.text, roots);
         // `%ROOT%` is in the line by now, so no roots are needed to colour it.
         let line = if command {
             Code::shell(&preview, &[])
@@ -323,15 +391,13 @@ impl Torque {
             )
             .child(
                 div()
-                    .text_size(px(12.))
+                    .font_family(MONO)
+                    .text_size(px(11.))
                     .line_height(px(19.))
                     .text_color(rgb(MUTED))
                     .truncate()
                     .min_w_0()
                     .flex_1()
-                    .when(tasks.is_none(), |el| {
-                        el.font_family(MONO).text_size(px(11.))
-                    })
                     .child(self.linked_code(format!("summary-{key}"), line, true, cx)),
             )
             .when(!state.is_empty() && state != title, |el| {
@@ -361,11 +427,8 @@ impl Torque {
             .border_color(rgba(LINE))
             .bg(rgba(0xffffff04))
             .child(header);
-        if let Some(tasks) = &tasks {
-            card = card.child(tasks.progress());
-        }
         if expanded {
-            if part.kind == "tool" && !part.text.is_empty() && tasks.is_none() {
+            if part.kind == "tool" && !part.text.is_empty() {
                 card = card.child(self.tool_section(
                     msg,
                     index,
@@ -377,11 +440,7 @@ impl Torque {
             }
             if let Some(i) = result {
                 let text = &msg.parts[i].text;
-                let body = if let Some(tasks) = tasks {
-                    tasks.rows().into_any_element()
-                } else {
-                    details::output(self, name, &key, text, cx)
-                };
+                let body = details::output(self, name, &key, text, cx);
                 card = card.child(self.tool_section(
                     msg,
                     i,

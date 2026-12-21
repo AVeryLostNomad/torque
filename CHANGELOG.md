@@ -13,6 +13,25 @@ Review the changes, then commit and push to `main` to publish the update.
 
 ## Unreleased
 
+### New
+
+- **Project handoffs.** Type `@`, pick another sidebar project and send your
+  feedback to start a new chat in its own worktree. Follow the link in the
+  new chat to return, or choose **Use as context only** before sending to
+  stay in the current chat.
+- **Live checklist.** Follow completed, active and blocked tasks in one
+  expandable list as the agent works.
+- **Guide Codex and Claude Code.** Type a correction and press Enter while
+  the agent is working. It stays in the same chat, even on another device.
+
+### Improved
+
+- Torque restores your projects and conversations without waiting for
+  background refreshes.
+- Codex’s **View image** shows a clickable preview in the conversation.
+  If a screenshot is in the system temp folder rather than the checkout,
+  Torque asks before sharing it.
+
 ## 1.0.0 — 2026-12-20
 
 ### New

@@ -7,11 +7,44 @@ pub(super) struct Submission {
     pub(super) key: String,
     pub(super) ticket: u64,
     draft: Draft,
-    // A steer belongs to the running answer and doesn't add another turn.
+    // Neither a steer nor a cross-project send adds a turn to the current log.
     pair: Option<Box<[Message; 2]>>,
 }
 
+pub(super) fn handoff(atoms: &[editor::Atom]) -> Option<(&editor::Atom, &str)> {
+    atoms.iter().find_map(|atom| {
+        let id = atom.id.strip_prefix("handoff:")?;
+        Some((atom, id))
+    })
+}
+
+impl Submission {
+    pub(super) fn is_handoff(&self) -> bool {
+        handoff(&self.draft.document.atoms).is_some()
+    }
+}
+
 impl Draft {
+    // Remove only the completed chip and its separator, not pasted lookalikes.
+    // The original document (including the chip) stays intact until `sent`.
+    fn feedback(&self, chip: &editor::Atom) -> String {
+        let text = &self.document.text;
+        let mut end = chip.range.end;
+        if text[end..].starts_with(' ') && text[..chip.range.start].ends_with(char::is_whitespace) {
+            end += 1;
+        }
+        let mut prompt = String::with_capacity(text.len() - (end - chip.range.start));
+        prompt.push_str(&text[..chip.range.start]);
+        prompt.push_str(&text[end..]);
+        prompt
+    }
+
+    fn photos(&self) -> impl Iterator<Item = &Photo> {
+        self.document
+            .atoms
+            .iter()
+            .filter_map(|a| self.pictures.get(a.id.as_ref()))
+    }
     /// Keep the newer draft last, including its atoms at their new byte offsets.
     fn followed_by(mut self, next: Draft) -> Self {
         if !next.document.text.is_empty() {
@@ -143,12 +176,7 @@ impl Torque {
         });
         // The image order comes from the document, not the attachment map.
         let mut images = Vec::with_capacity(draft.pictures.len());
-        for photo in draft
-            .document
-            .atoms
-            .iter()
-            .filter_map(|a| draft.pictures.get(a.id.as_ref()))
-        {
+        for photo in draft.photos() {
             images.push(photo.wire());
             parts.push(Part {
                 kind: "image".into(),
@@ -186,22 +214,32 @@ impl Torque {
             document,
             pictures: std::mem::take(&mut self.composer.pictures),
         };
-        let pair = (!steer).then(|| self.optimistic_pair(&draft, &mut command));
-        let destination = match &pair {
-            Some(pair) => pair[0].id.clone(),
-            None => self.message_key(self.messages.last().unwrap()).to_owned(),
+        let pair = if let Some((chip, project)) = handoff(&draft.document.atoms) {
+            command["handoff"] = json!(project);
+            command["thread"] = json!(self.workspace.thread);
+            command["prompt"] = Value::String(draft.feedback(chip));
+            command["images"] = Value::Array(draft.photos().map(Photo::wire).collect());
+            self.composer.flight = None;
+            None
+        } else {
+            command["prompt"] = Value::String(draft.document.text.clone());
+            let pair = (!steer).then(|| self.optimistic_pair(&draft, &mut command));
+            let destination = match &pair {
+                Some(pair) => pair[0].id.clone(),
+                None => self.message_key(self.messages.last().unwrap()).to_owned(),
+            };
+            self.composer.flight = Some(Flight {
+                rows: Rc::new(rows),
+                destination,
+                target: Rc::default(),
+                steer,
+                start: Instant::now(),
+                scroll: self.chat_scroll.offset().y,
+                progress: 0.,
+            });
+            pair
         };
-        self.composer.flight = Some(Flight {
-            rows: Rc::new(rows),
-            destination,
-            target: Rc::default(),
-            steer,
-            start: Instant::now(),
-            scroll: self.chat_scroll.offset().y,
-            progress: 0.,
-        });
         self.popup = Popup::None;
-        command["prompt"] = Value::String(draft.document.text.clone());
         self.issue(command, cx);
         self.composer.submitted = Some(Submission {
             key: composer::draft_key(&self.workspace),
@@ -326,6 +364,17 @@ mod tests {
             },
             ..Draft::default()
         }
+    }
+
+    #[test]
+    fn only_the_destination_atom_is_removed_from_feedback() {
+        let mut message = draft("请 @repo:Torque fix @repo:Torque", "@repo:Torque");
+        assert!(super::handoff(&message.document.atoms).is_none());
+        message.document.atoms[0].id = "handoff:local-one".into();
+        let (chip, project) = super::handoff(&message.document.atoms).unwrap();
+        assert_eq!(project, "local-one");
+        assert_eq!(message.feedback(chip), "请 fix @repo:Torque");
+        assert_eq!(message.document.text, "请 @repo:Torque fix @repo:Torque");
     }
 
     #[test]

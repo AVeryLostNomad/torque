@@ -111,6 +111,37 @@ impl Suggestion {
             checked: false,
         }
     }
+    fn repository(p: &Project, atoms: &[editor::Atom], destination: Option<&str>) -> Self {
+        // One destination per draft. Other repositories, including a project
+        // explicitly changed to "Context only", remain ordinary references.
+        let route = match destination {
+            Some(id) => id == p.id,
+            None => {
+                p.listed()
+                    && p.role != "viewer"
+                    && !atoms
+                        .iter()
+                        .any(|a| a.id.strip_prefix("repo:") == Some(&p.id))
+            }
+        };
+        let place = p
+            .owner()
+            .unwrap_or(if p.local { "Local folder" } else { "GitHub" });
+        let (kind, action) = if route {
+            ("handoff", "New chat")
+        } else {
+            ("repo", "Context only")
+        };
+        Self {
+            kind: Repositories,
+            id: format!("{kind}:{}", p.id),
+            value: format!("@repo:{}", p.name),
+            label: p.title().into(),
+            detail: format!("{action} · {place}"),
+            icon: if p.local { "folder-git-2" } else { "github" },
+            checked: false,
+        }
+    }
     pub(super) fn key(&self) -> Key {
         hashed((4u8, self.kind, &self.id))
     }
@@ -151,9 +182,12 @@ fn arrange_context(
             let Some(score) = query.score(&text) else {
                 continue;
             };
-            (query.tier(&s.label), score.round() as i32, s.label.len())
+            // A late file search must not displace an exact @project match.
+            let tier = query.tier(&s.label);
+            let project = tier == 0 && s.id.starts_with("handoff:");
+            (!project, tier, score.round() as i32, s.label.len())
         } else {
-            (0, 0, 0)
+            (false, 0, 0, 0)
         };
         groups[s.kind as usize].1.push((rank, s));
     }
@@ -248,6 +282,7 @@ impl Torque {
                     .files
                     .iter()
                     .map(|entry| Suggestion::file(&entry.path, entry.kind == "dir"));
+                let destination = send::handoff(field.atoms()).map(|(_, id)| id);
                 let projects = self
                     .projects
                     .iter()
@@ -256,18 +291,7 @@ impl Torque {
                             && p.hidden != Some(true)
                             && (p.local || p.repo.is_some())
                     })
-                    .map(|p| Suggestion {
-                        kind: Repositories,
-                        id: format!("repo:{}", p.id),
-                        value: format!("@repo:{}", p.name),
-                        label: p.title().into(),
-                        detail: p
-                            .owner()
-                            .unwrap_or(if p.local { "Local folder" } else { "GitHub" })
-                            .into(),
-                        icon: if p.local { "folder-git-2" } else { "github" },
-                        checked: false,
-                    });
+                    .map(|p| Suggestion::repository(p, field.atoms(), destination));
                 let devices = self
                     .workspace
                     .devices
@@ -337,6 +361,59 @@ impl Torque {
             .clone()
     }
 
+    pub(super) fn handoff_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let field = self.composer.field.read(cx);
+        let (chip, id) = send::handoff(field.atoms())?;
+        let project = self.projects.iter().find(|p| p.id == id);
+        let name = project.map_or(chip.label.as_ref(), |p| p.name.as_str());
+        Some(
+            row()
+                .w_full()
+                .pt(px(6.))
+                .pl(px(13.))
+                .pr(px(5.))
+                .gap(px(7.))
+                .text_color(rgb(CYAN))
+                .child(glyph("git-branch", 14.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .child(format!("New chat and worktree in {name}")),
+                )
+                .child(
+                    control("handoff-reference", "Use as context only")
+                        .h(px(26.))
+                        .px(px(9.))
+                        .rounded_full()
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child("Use as context only")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.composer.field.update(cx, |field, cx| {
+                                let Some((chip, id)) = send::handoff(field.atoms()) else {
+                                    return;
+                                };
+                                let cursor = field.cursor();
+                                let text = field.text()[chip.range.clone()].to_owned();
+                                field.insert_atom(
+                                    Some(chip.range.clone()),
+                                    format!("repo:{id}"),
+                                    &text,
+                                    chip.label.clone(),
+                                    chip.kind.clone(),
+                                    w,
+                                    cx,
+                                );
+                                field.select(cursor..cursor, cx);
+                                field.focus(w, cx);
+                            });
+                        })),
+                ),
+        )
+    }
     pub(super) fn focus_picker(&self, w: &mut Window, cx: &mut Context<Self>) {
         match self.popup {
             Popup::Model => self.fields.focus("model", w, cx),
@@ -437,7 +514,30 @@ impl Torque {
 #[cfg(test)]
 mod tests {
     use super::{ContextMenu, Kind, Pick, Suggestion, arrange_context};
-    use crate::model::FileEntry;
+    use crate::model::{FileEntry, Project};
+
+    #[test]
+    fn an_exact_project_beats_a_matching_folder_but_only_one_can_receive_a_message() {
+        let mut project = Project {
+            id: "a".into(),
+            name: "torque".into(),
+            local: true,
+            role: "owner".into(),
+            ..Default::default()
+        };
+        let choices = [
+            Suggestion::file("torque", true),
+            Suggestion::repository(&project, &[], None),
+        ];
+        let rows = arrange_context(vec![], choices.into_iter(), "Torque", &[], true);
+        assert!(matches!(&rows[0], Pick::Mention(s) if s.id == "handoff:a"));
+        assert_eq!(
+            Suggestion::repository(&project, &[], Some("b")).id,
+            "repo:a"
+        );
+        project.role = "viewer".into();
+        assert_eq!(Suggestion::repository(&project, &[], None).id, "repo:a");
+    }
 
     #[test]
     fn sections_hide_their_rows_but_not_search_matches() {

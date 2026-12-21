@@ -101,7 +101,7 @@ export class Connection implements Channel {
     if (this.url === globalHub && !this.key) throw Error('Use Connect to Torque to pair this device first.')
     return (this.login ??= this.post<Login>('login', { token: this.token, device: this.hardware, key: this.key })
       .then(async (login) => {
-        if (login.user.id !== this.uid || !login.session) throw Error('The hub returned a different account.')
+        if (login.user.id !== this.uid || !login.session) throw new Rejected('The hub returned a different account.', 403)
         if (this.closed) {
           await post(this.url, 'logout', {}, login.session)
           throw Error('Disconnected from hub.')

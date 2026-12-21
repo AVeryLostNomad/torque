@@ -2,6 +2,7 @@ import {
   ancestry,
   id,
   type Channel,
+  type Document,
   type Edit,
   type Message,
   type Project,
@@ -12,14 +13,34 @@ import {
 } from './protocol.ts'
 import type { Store } from './storage.ts'
 
+// Messages (including attachments) dwarf the thread index. Load only the
+// ancestry actually visited, and let newer incoming edits replace those reads.
+class Messages extends Map<string, Message> {
+  constructor(private read: (id: string) => Message | undefined) {
+    super()
+  }
+  override get(id: string) {
+    let message = super.get(id)
+    if (!message && id) {
+      message = this.read(id)
+      if (message) this.set(id, message)
+    }
+    return message
+  }
+}
+
 export class Room {
   threads = new Map<string, Thread>()
-  messages = new Map<string, Message>()
-  actions = new Map<string, QuickAction>()
-  versions = new Map<string, Version>()
+  messages: Map<string, Message>
+  private commands?: Map<string, QuickAction>
+  private vault?: Map<string, Version>
   private revisions = new Map<string, number>()
-  private pulling?: Promise<void>
-  after = 0
+  pulling?: Promise<void>
+  private readonly scope: string
+  after: number
+  // A partial first download is resumable, but must not replace the saved
+  // selection with a fallback from an incomplete list.
+  ready: boolean
   selected: string
   root: string
   constructor(
@@ -27,10 +48,54 @@ export class Room {
     readonly channel: Channel,
     readonly store: Store,
     readonly local: string,
-    readonly changed: (room: Room, changes: Edit[]) => void
+    readonly changed: (room: Room, changes: Edit[]) => void,
+    private ledger: Store | undefined,
+    private current: () => boolean
   ) {
     this.selected = store.get<string>(local, 'selected') || ''
     this.root = store.get<string>(local, 'root') || ''
+    // The local ledger already is a durable snapshot. Only a hub needs a
+    // mirror, scoped just like the selection (account, hub and project).
+    this.scope = ledger ? `project:${project.id}` : `mirror:${local}`
+    if (ledger) {
+      this.after = ledger.latest(this.scope)
+      this.ready = true
+    } else {
+      const cursor = store.get<{ after: number; ready: boolean }>(this.scope, 'cursor')
+      this.after = cursor?.after ?? 0
+      this.ready = cursor?.ready ?? false
+    }
+    this.load('thread')
+    this.messages = new Messages((id) => {
+      const name = `message:${id}`
+      if (ledger) return ledger.get<Message>(this.scope, name)
+      const edit = store.get<Edit>(this.scope, name)
+      if (edit?.value.kind === 'message') {
+        this.revisions.set(name, edit.rev)
+        return edit.value
+      }
+    })
+  }
+  private load(kind: 'thread' | 'action' | 'env') {
+    if (this.ledger) {
+      for (const edit of this.ledger.documents<Document>(this.scope, kind)) this.apply(edit)
+    } else {
+      for (const { value } of this.store.documents<Edit>(this.scope, kind)) this.apply(value)
+    }
+  }
+  get actions() {
+    if (!this.commands) {
+      this.commands = new Map<string, QuickAction>()
+      this.load('action')
+    }
+    return this.commands
+  }
+  get versions() {
+    if (!this.vault) {
+      this.vault = new Map<string, Version>()
+      this.load('env')
+    }
+    return this.vault
   }
   get thread() {
     const thread = this.threads.get(this.selected)
@@ -68,31 +133,50 @@ export class Room {
     this.selected = thread
     this.store.put(this.local, 'selected', thread)
   }
-  ingest(changes: Edit[], ordered: boolean) {
+  private apply({ name, rev, value }: Edit) {
+    this.revisions.set(name, rev)
+    switch (value.kind) {
+      case 'thread':
+        this.threads.set(value.id, value)
+        break
+      case 'message':
+        this.messages.set(value.id, value)
+        break
+      case 'action':
+        this.commands?.set(value.id, value)
+        break
+      case 'env':
+        // Until first use the store already contains the latest version.
+        this.vault?.set(value.id, value)
+        break
+    }
+  }
+  ingest(changes: Edit[], ordered: boolean, complete = false) {
+    if (!this.current()) return
     const fresh: Edit[] = []
+    let after = this.after
     for (const change of changes) {
-      const { rev, value, name } = change
+      const { rev, name } = change
       // Immediate replies can overtake incremental reads. Only advance the
       // shared cursor on an ordered page; never skip another author's writes.
-      if (ordered) this.after = Math.max(rev, this.after)
-      if (rev <= (this.revisions.get(name) || 0)) continue
-      this.revisions.set(name, rev)
-      switch (value.kind) {
-        case 'thread':
-          this.threads.set(value.id, value)
-          break
-        case 'message':
-          this.messages.set(value.id, value)
-          break
-        case 'action':
-          this.actions.set(value.id, value)
-          break
-        case 'env':
-          this.versions.set(value.id, value)
-          break
-      }
-      fresh.push(change)
+      if (ordered) after = Math.max(rev, after)
+      if (rev <= this.after) continue
+      // A reply ahead of the cursor may still be on disk, not yet visited.
+      const seen = this.revisions.get(name) ?? (!this.ledger && this.store.get<Edit>(this.scope, name)?.rev)
+      if (rev > (seen || 0)) fresh.push(change)
     }
+    const ready = this.ready || complete
+    const advanced = after !== this.after || ready !== this.ready
+    if (!this.ledger && (fresh.length || advanced)) {
+      // Never persist a cursor past an edit missing from the encrypted mirror.
+      this.store.transaction(() => {
+        for (const edit of fresh) this.store.put(this.scope, edit.name, edit)
+        if (advanced) this.store.put(this.scope, 'cursor', { after, ready })
+      })
+    }
+    this.after = after
+    this.ready = ready
+    for (const edit of fresh) this.apply(edit)
     if (fresh.length) this.changed(this, fresh)
   }
   pull() {
@@ -103,8 +187,10 @@ export class Room {
           project: this.project.id,
           after: this.after,
         })
-        this.ingest(changes, true)
-        if (!(more ?? changes.length === 100)) return
+        if (!this.current()) return
+        const complete = !(more ?? changes.length === 100)
+        this.ingest(changes, true, complete)
+        if (complete) return
       }
     })().finally(() => {
       this.pulling = undefined

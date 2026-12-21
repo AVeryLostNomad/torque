@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import type { Activity, HarnessRequest, Provider } from '../types.ts'
+import { NativeSteering } from '../agent/loop/steering.ts'
 import { acp } from './acp.ts'
 import { claude } from './claude.ts'
 import { codex, codexModels } from './codex.ts'
@@ -73,6 +74,245 @@ test('Codex: only active-thread text, one-time denied grant, raw and saved image
   } finally {
     await rm(cwd, { recursive: true, force: true })
   }
+})
+
+test('Codex: bind early guidance once to the active turn and keep a rejected steer out of the transcript', async () => {
+  const { req, events, frames, send } = context('codex')
+  const steering = (req.nativeSteering = new NativeSteering())
+  const wire = codex(req)
+  const origin = { sender: 'book', senderName: 'Laptop' }
+  const first = steering.push('  Check not-in-prose first.  ', origin)
+  await wire.receive({ id: 2, result: { thread: { id: 't' } } }, send)
+  const started = (threadId: string) =>
+    wire.receive({ method: 'turn/started', params: { threadId, turn: { id: 'n' } } }, send)
+  await started('elsewhere')
+  expect(frames.map((f) => f.method)).toEqual(['turn/start'])
+  await started('t')
+  await wire.receive({ id: 3, result: { turn: { id: 'n' } } }, send)
+  expect(frames.map((f) => f.method)).toEqual(['turn/start', 'turn/steer'])
+  const { id, params } = frames[1]
+  expect(params).toEqual({
+    threadId: 't',
+    expectedTurnId: 'n',
+    input: [{ type: 'text', text: 'Check not-in-prose first.', text_elements: [] }],
+  })
+  expect(events).toEqual([])
+  await wire.receive({ id, result: { turnId: 'n' } }, send)
+  await first
+  for (const reply of [{ result: { turnId: 'another' } }, { error: { message: 'no active turn' } }]) {
+    const rejected = steering.push('Too late')
+    await wire.receive({ id: frames.at(-1)?.id, ...reply }, send)
+    await expect(rejected).rejects.toThrow('did not accept')
+  }
+  expect(wire.cancel!()).toMatchObject({ method: 'turn/interrupt', params: { threadId: 't', turnId: 'n' } })
+  await wire.receive({ method: 'item/agentMessage/delta', params: { threadId: 't', delta: 'Done' } }, send)
+  expect(events).toEqual([
+    { kind: 'status', title: 'Guidance', text: 'User guidance: Check [redacted] first.', ...origin },
+    { kind: 'text', text: 'Done' },
+  ])
+})
+
+test('Codex: keep distinct plans for this turn only, without exposing secrets or inventing tasks', async () => {
+  const { req, events, send } = context('codex')
+  const wire = codex(req)
+  await wire.receive({ id: 2, result: { thread: { id: 't' } } }, send)
+  await wire.receive({ id: 3, result: { turn: { id: 'n' } } }, send)
+  const plan = (steps: Frame[], threadId = 't', turnId = 'n') =>
+    wire.receive({ method: 'turn/plan/updated', params: { threadId, turnId, plan: steps } }, send)
+  const first = [
+    { step: 'Read', status: 'completed' },
+    { step: 'Check not-in-prose\n[done] entry', status: 'inProgress' },
+    { step: 'Test', status: 'pending' },
+  ]
+  await plan(first, 'other')
+  await plan(first, 't', 'stale')
+  expect(events).toEqual([])
+  await plan(first)
+  await plan(first)
+  await plan([{ step: 'Read', status: 'completed' }, { step: 'Test', status: 'unknown' }])
+  await plan([{ step: 'Test', status: 'in_progress' }])
+  await plan([])
+  expect(events).toEqual([
+    { kind: 'status', title: 'Checklist', text: '[done] Read\n[in_progress] Check [redacted] [done] entry\n[pending] Test' },
+    { kind: 'status', title: 'Checklist', text: '[in_progress] Test' },
+    { kind: 'status', title: 'Checklist', text: 'No tasks.' },
+  ])
+})
+
+test('ACP: plans are session-scoped and a late update cannot reopen a cancelled checklist', async () => {
+  const { req, events, send, controller } = context('agy')
+  const wire = acp(req.cwd, req)
+  await wire.receive({ id: 2, result: { sessionId: 'live' } }, send)
+  const plan = (sessionId: string, status: string) => {
+    const update = { sessionUpdate: 'plan', entries: [{ content: 'Review', status, priority: 'high' }] }
+    return wire.receive({ method: 'session/update', params: { sessionId, update } }, send)
+  }
+  await plan('other', 'completed')
+  await plan('live', 'in_progress')
+  controller.abort()
+  await plan('live', 'completed')
+  expect(events).toEqual([{ kind: 'status', title: 'Checklist', text: '[in_progress] Review' }])
+})
+
+test('Codex: a view stores one bounded preview in order, never reads unrelated or private files', async () => {
+  const { req, events, send } = context('codex')
+  const root = await mkdtemp(join(tmpdir(), 'torque view '))
+  const cwd = join(root, 'checkout')
+  try {
+    await mkdir(cwd)
+    req.cwd = cwd
+    const wire = codex(req)
+    await wire.receive({ id: 2, result: { thread: { id: 't' } } }, send)
+    const view = (id: string, path: string, extra: Frame = {}, method = 'item/completed', threadId = 't') =>
+      wire.receive({ method, params: { threadId, item: { type: 'imageView', id, path, ...extra } } }, send)
+
+    // Red and blue pixels, followed by data that must not reach a shared log.
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8AAQv8BD/kD/YURmXYAAAAASUVORK5CYII=',
+      'base64'
+    )
+    const name = 'été 1.png'
+    const path = join(cwd, name)
+    await writeFile(path, Buffer.concat([png, Buffer.from('private trailer')]))
+    await view('other', path, {}, 'item/completed', 'another-thread')
+    await view('one', `./${name}`, {}, 'item/started')
+    expect(events.map((e) => e.kind)).toEqual(['tool'])
+    await view('one', `./${name}`)
+    await view('one', path)
+    await view('two', path, { status: 'completed' })
+    expect(events.map((e) => [e.kind, e.id])).toEqual([
+      ['tool', 'one'], ['image', 'one'], ['result', 'one'],
+      ['tool', 'two'], ['image', 'two'], ['result', 'two'],
+    ])
+    for (const e of events.filter((e) => e.image)) {
+      const bytes = Buffer.from(e.image!.base64, 'base64')
+      expect(bytes.includes('private trailer')).toBe(false)
+      expect(await new Bun.Image(bytes).metadata()).toMatchObject({ width: 2, height: 1 })
+    }
+
+    const outside = join(root, 'other.png')
+    await writeFile(outside, png)
+    await writeFile(join(cwd, '.env.png'), png)
+    await writeFile(join(cwd, 'broken.png'), 'not an image')
+    await writeFile(join(cwd, 'huge.png'), png)
+    await truncate(join(cwd, 'huge.png'), 10 * 1024 * 1024 + 1)
+    await link(outside, join(cwd, 'hard.png'))
+    const denied = [
+      outside, '../other.png', 'hard.png', '.env.png', 'broken.png', 'huge.png', 'gone.png',
+      '//server/share/image.png', 'https://example.org/remote.png',
+    ]
+    if (process.platform !== 'win32') {
+      await symlink(root, join(cwd, 'escape'))
+      denied.push('escape/other.png')
+    }
+    events.length = 0
+    await view('failed', path, { status: 'failed' })
+    await view('cancelled', path, { status: 'cancelled' })
+    await view('failed', path)
+    for (const [i, file] of denied.entries()) await view(`invalid-${i}`, file)
+    expect(events.some((e) => e.image)).toBe(false)
+    const results = events.filter((e) => e.kind === 'result')
+    expect(results).toHaveLength(denied.length + 2)
+    expect(results.every((e) => e.title === 'Failed' && e.text !== 'Completed')).toBe(true)
+
+    const screenshot = join(root, 'screenshot.png')
+    await writeFile(screenshot, png)
+    const asked: string[] = []
+    req.confirmPreview = async (path) => {
+      asked.push(path)
+      return asked.length > 1
+    }
+    await view('traversal', '../other.png')
+    await view('refused', screenshot)
+    expect(events.at(-1)).toMatchObject({ kind: 'status', text: 'Preview not shared.' })
+    expect(events.find((e) => e.kind === 'result' && e.id === 'refused')?.title).toBe('View image')
+    await view('hardlink', outside)
+    expect(events.some((e) => e.image)).toBe(false)
+    await view('allowed', screenshot)
+    expect(asked).toEqual([screenshot, outside, screenshot])
+    expect(events.filter((e) => e.image).map((e) => e.id)).toEqual(['allowed'])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('Codex dynamic tool image data is inline; image links are neither fetched nor echoed', async () => {
+  const { req, events, send } = context('codex')
+  const wire = codex(req)
+  await wire.receive({ id: 2, result: { thread: { id: 't' } } }, send)
+  const contentItems = [
+    { type: 'inputImage', imageUrl: `data:image/png;base64,${pixel}` },
+    { type: 'inputImage', imageUrl: 'https://example.org/image.png' },
+  ]
+  const item = { id: 'd', type: 'dynamicToolCall', tool: 'view', contentItems }
+  await wire.receive({ method: 'item/completed', params: { threadId: 't', item } }, send)
+  expect(events.map((e) => e.kind)).toEqual(['tool', 'image', 'result'])
+  expect(events[1].image).toEqual({ mime: 'image/png', base64: pixel })
+  expect(events[2].text).not.toContain('example.org')
+})
+
+test('Claude: a priority message redirects the live session even if the original response ends before its first token', async () => {
+  const { req, events, frames, send } = context('claude')
+  const steering = (req.nativeSteering = new NativeSteering())
+  const wire = claude(req)
+  const pending = steering.push('/focus on parsing')
+  await wire.receive({ type: 'control_response', response: { request_id: 'servers', response: {} } }, send)
+  const [prompt, guide] = frames
+  expect(prompt.message.content.at(-1).text).toBe(req.prompt)
+  expect(guide).toMatchObject({
+    type: 'user',
+    priority: 'now',
+    origin: { kind: 'human' },
+    parent_tool_use_id: null,
+    message: { role: 'user', content: [{ type: 'text', text: 'User message:\n/focus on parsing' }] },
+  })
+  const interrupted = await wire.receive(
+    { type: 'result', subtype: 'error_during_execution', terminal_reason: 'aborted_streaming', queued_turn_count: 1 },
+    send
+  )
+  expect(interrupted).toBeUndefined()
+  await wire.receive({ type: 'user', isReplay: true, uuid: 'original', message: prompt.message }, send)
+  expect(events).toEqual([])
+  await wire.receive({ ...guide, isReplay: true }, send)
+  await pending
+  const done = { type: 'result', subtype: 'success', result: 'Parsing fixed.', user_message_uuids: [guide.uuid] }
+  expect(await wire.receive(done, send)).toEqual([])
+  expect(events.map((e) => e.text)).toEqual(['User guidance: /focus on parsing', 'Parsing fixed.'])
+})
+
+test('Claude: keep the follow-up after a raced result and acknowledge merged messages exactly once', async () => {
+  const { req, events, frames, send } = context('claude')
+  const steering = (req.nativeSteering = new NativeSteering())
+  const wire = claude(req)
+  await wire.receive({ type: 'control_response', response: { request_id: 'servers', response: {} } }, send)
+  await wire.receive({ type: 'assistant', message: { content: [{ type: 'text', text: 'First.' }] } }, send)
+  const first = steering.push('One.')
+  const second = steering.push('Two.')
+  const result = { type: 'result', subtype: 'success' }
+  expect(await wire.receive({ ...result, result: 'First.', queued_turn_count: 2 }, send)).toBeUndefined()
+  const ids = frames.slice(1).map((f) => f.uuid)
+  const last = { ...result, result: 'Both.', queued_turn_count: 0, user_message_uuids: ids }
+  expect(await wire.receive(last, send)).toEqual([])
+  await Promise.all([first, second])
+  expect(events.map((e) => e.text)).toEqual(['First.', 'User guidance: One.', 'User guidance: Two.', 'Both.'])
+})
+
+test('a CLI that finishes before accepting guidance releases the draft and cannot receive late updates', async () => {
+  const { req, events } = context('codex')
+  const steering = (req.nativeSteering = new NativeSteering())
+  const code = `for await (const raw of console) {
+    const {id,method}=JSON.parse(raw)
+    if (method==='initialize') console.log(JSON.stringify({id,result:{}}))
+    if (method==='thread/start') console.log(JSON.stringify({id,result:{thread:{id:'t'}}}))
+    if (method==='turn/start') console.log(JSON.stringify({id,result:{turn:{id:'n'}}}))
+    if (method==='turn/steer') console.log(JSON.stringify({method:'turn/completed',params:{threadId:'t',turn:{id:'n',status:'completed'}}}))
+  }`
+  const pending = steering.push('Save the draft.')
+  const result = communicate([process.execPath, '-e', code], req.cwd, codex(req), req)
+  await expect(pending).rejects.toThrow('before accepting guidance')
+  await result
+  expect(events).toEqual([])
+  expect(() => steering.push('Late')).toThrow('finished')
 })
 
 test('Claude: reconcile partial and complete messages without dropping later tool results', async () => {

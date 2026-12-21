@@ -369,8 +369,9 @@ impl Torque {
             div()
                 .id("usage-zone")
                 .absolute()
-                .top(px(14.))
-                .right(px(RIGHT))
+                // Anchor to the first text line, below any handoff banner.
+                .top(px(12.))
+                .right(px(RIGHT - 6.))
                 .opacity(shown)
                 // Resting the pointer here is enough to see every limit.
                 .on_hover(cx.listener(|this, over: &bool, _, cx| {

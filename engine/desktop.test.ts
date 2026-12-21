@@ -11,7 +11,7 @@ import type { Outlets } from './notify.ts'
 import { Ledger } from './hub/ledger.ts'
 import { service, type Directory } from './hub/service.ts'
 import type { Profile, Settings } from './profile.ts'
-import { id, type Identity } from './protocol.ts'
+import { id, type Identity, type Message } from './protocol.ts'
 import { Store } from './storage.ts'
 import type { GitView, Repo } from './types.ts'
 
@@ -66,15 +66,27 @@ async function desktop(
     async () => '',
     sources
   )
-  const app = new Desktop(
+  const launch = (connected?: () => void) => new Desktop(
     profile,
     (event, fields) => {
       events.push([event, fields])
-      if (event === 'state') states.push(fields)
+      if (event === 'state') {
+        states.push(fields)
+        if (fields.connected) connected?.()
+      }
       if (event === 'error') errors.push(fields.message)
     },
     { guard, assist, offline: true, outlets }
   )
+  let app = launch()
+  const restart = async (connected?: () => void) => {
+    await app.close()
+    events.length = states.length = 0
+    profile.store = new Store(join(directory, 'desktop.sqlite'), key)
+    app = launch(connected)
+    await app.start()
+    return app
+  }
   cleanup.push(async () => {
     await app.close()
     rmSync(directory, { recursive: true, force: true })
@@ -84,7 +96,7 @@ async function desktop(
     for (let turn = 0; turn < 50 && !ok(states.at(-1)!); turn++) await Promise.resolve()
     return states.at(-1)!
   }
-  return { app, states, errors, events, profile, settled, directory }
+  return { app, states, errors, events, profile, settled, directory, restart }
 }
 function repository() {
   const path = realpathSync(mkdtempSync(join(tmpdir(), 'torque-folder-')))
@@ -113,17 +125,19 @@ function github() {
   }) as typeof fetch)
   cleanup.push(() => mock.mockRestore())
 }
-function hub() {
+function hub(repos?: Directory['repos'], prepare?: (ledger: Ledger) => void) {
   const root = mkdtempSync(join(tmpdir(), 'torque-hub-'))
   const store = new Store(join(root, 'hub.sqlite'), randomBytes(32))
   const directory: Directory = {
     identity: async (token) => users[token] ?? Promise.reject(Error('No identity')),
-    repos: async (token) => (token === 'north' ? [shared] : []),
+    repos: repos ?? (async (token) => (token === 'north' ? [shared] : [])),
     collaborators: async () => [],
     repository: async () => shared,
     account: async (login) => users[login],
   }
-  const api = service(new Ledger(store), directory, new Set())
+  const ledger = new Ledger(store)
+  prepare?.(ledger)
+  const api = service(ledger, directory, new Set())
   const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: api.fetch, development: false })
   cleanup.push(async () => {
     await server.stop(true)
@@ -273,6 +287,92 @@ test('sync requires a fresh review, then links the folder without sharing its lo
   await app.execute({ op: 'switchAccount', id: '5' })
   expect(catalog(events)).toContainEqual(expect.objectContaining({ id: 'gh-31', linked: local }))
 }, 20_000)
+
+test('a held login cannot delay saved history or other folders; revoked grants leave the next launch', async () => {
+  const login = Promise.withResolvers<void>()
+  const grants = Promise.withResolvers<Repo[]>()
+  const connected = Promise.withResolvers<void>()
+  let returning = false
+  let ledger!: Ledger
+  const url = hub(async () => {
+    if (!returning) return [shared]
+    login.resolve()
+    return grants.promise
+  }, (hub) => { ledger = hub })
+  const { app, events, states, profile, restart, directory } = await desktop({}, {
+    identity: users.north, credential: 'north', hub: url,
+  })
+  await app.execute({ op: 'createProject', name: 'notes', parent: directory })
+  const local = states.at(-1)!.project
+  await app.execute({ op: 'action', source: 'echo local' })
+
+  const actor = { user: users.north, deviceId: profile.hardware.id }
+  const project = 'gh-31'
+  const thread = id()
+  ledger.execute(actor, { op: 'thread', project, id: thread, title: 'Clock', head: '' })
+  const { message } = ledger.execute(actor, {
+    op: 'begin', project, thread, expected: '', prompt: 'time?', images: [],
+    provider: 'omp', model: 'default', device: actor.deviceId,
+  })
+  ledger.execute(actor, {
+    op: 'output', project, id: message!.id, acquired: true, state: 'done', parts: [{ kind: 'text', text: 'nine' }],
+  })
+  await app.execute({ op: 'addRepo', id: project })
+  returning = true
+  const reopened = restart(connected.resolve)
+  try {
+    await login.promise
+    // No timer or latency threshold: the hub cannot answer until the assertions finish.
+    expect(states.at(-1)).toMatchObject({ connected: false, project, thread })
+    expect(events.findLast(([kind]) => kind === 'history')?.[1]).toMatchObject({
+      project, thread, messages: [{ parts: [{ text: 'time?' }] }, { parts: [{ text: 'nine' }] }],
+    })
+    expect(events.find(([kind, e]) => kind === 'threads' && e.project === project)?.[1].threads)
+      .toMatchObject([{ id: thread, title: 'Clock', agent: { state: 'done', prompt: 'time?' } }])
+    expect(events.find(([kind, e]) => kind === 'threads' && e.project === local)?.[1].threads).toEqual([])
+    const restored = await reopened
+    await restored.execute({ op: 'project', id: local })
+    expect(states.at(-1)).toMatchObject({ project: local, actions: [{ source: 'echo local' }] })
+    await restored.execute({ op: 'open', project, id: thread })
+    expect(states.at(-1)).toMatchObject({ connected: false, project, thread })
+    await restored.execute({ op: 'project', id: local })
+  } finally {
+    grants.resolve([])
+  }
+  await connected.promise
+  expect(states.at(-1)).toMatchObject({ project: local, connected: true })
+  expect(events.findLast(([kind]) => kind === 'projects')?.[1].projects).toMatchObject([{ id: local }])
+  await restart()
+  expect(events.some(([kind, e]) => kind === 'threads' && e.project === project)).toBe(false)
+  expect(states.at(-1)).toMatchObject({ project: local })
+})
+
+test('local startup lists projects beyond a sweep and preserves an explicit draft over old conversations', async () => {
+  const { app, events, states, profile, directory, restart } = await desktop()
+  for (let n = 0; n < 26; n++)
+    await app.execute({ op: 'createProject', parent: directory, name: `folder-${n}` })
+  const project = String(states.at(-1)!.project)
+  await app.execute({ op: 'new' })
+  const actor = { user: { id: 0, login: 'local' }, deviceId: profile.hardware.id }
+  const ledger = new Ledger(new Store(join(directory, 'local-0.sqlite'), profile.key))
+  const visible = id()
+  try {
+    const deleted = id()
+    for (const [key, title] of [[visible, 'Notes'], [deleted, 'Gone'], [id(), 'New conversation']])
+      ledger.execute(actor, { op: 'thread', project, id: key, title, head: '' })
+    ledger.execute(actor, { op: 'discard', project, thread: deleted, expected: '' })
+  } finally {
+    ledger.store.close()
+  }
+  await app.execute({ op: 'project', id: events.find(([kind]) => kind === 'threads')![1].project })
+  const next = await restart()
+  expect(events.findLast(([kind, e]) => kind === 'threads' && e.project === project)?.[1].threads)
+    .toEqual([expect.objectContaining({ id: visible, title: 'Notes' })])
+  await next.execute({ op: 'project', id: project })
+  await restart()
+  expect(states.at(-1)).toMatchObject({ project, thread: '' })
+  expect(events.findLast(([kind]) => kind === 'history')?.[1]).toMatchObject({ project, messages: [] })
+})
 
 test('several accounts stay signed in: each keeps its hub pairing and projects through a switch', async () => {
   github()
@@ -425,6 +525,89 @@ test('a turn carries the chosen checkout paths as references without reading fil
   expect(prompt).toContain('File relative to the checkout: \\"Read me.md\\"')
   expect(prompt).toContain('Folder relative to the checkout: \\"guides\\"')
   expect(prompt).not.toContain('not part of the prompt')
+})
+
+test('a project chip starts a separate worktree and links back without forwarding either chat history', async () => {
+  const requests: string[] = []
+  const model = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname === '/models') return Response.json({ data: [{ id: 'quick' }] })
+      requests.push(await req.text())
+      return Response.json({ choices: [{ message: { content: 'Done' }, finish_reason: 'stop' }] })
+    },
+  })
+  cleanup.push(() => model.stop(true))
+  const { app, events, states, directory } = await desktop({
+    OPENAI_BASE_URL: model.url.origin, OPENAI_API_KEY: 'local-test-key',
+  })
+  const target = repository()
+  execFileSync('git', ['-c', 'user.name=QA', '-c', 'user.email=qa@example.invalid', '-c',
+    'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'Initial'], { cwd: target })
+  writeFileSync(join(target, 'untracked.txt'), 'not part of the new branch')
+  const state = () => states.at(-1)!
+  const last = (event: string) => events.findLast(([kind]) => kind === event)?.[1]
+  const send = async (prompt: string, extra = {}) => {
+    await app.execute({ op: 'send', provider: 'omp', model: 'openai/quick', prompt, ...extra })
+    const id = last('sent')!.message
+    const answer = () => last('message')?.message as Message | undefined
+    await until(() => {
+      const reply = answer()
+      return reply?.id === id && reply?.state !== 'running'
+    })
+    const reply = answer()!
+    expect(reply).toMatchObject({ id, state: 'done' })
+    return reply
+  }
+  await app.execute({ op: 'add', path: target })
+  const handoff = state().project
+  await send('/chat unrelated')
+  const previous = state().thread
+  await app.execute({ op: 'add', path: repository() })
+  const project = state().project
+  // Plain pasted text has no routing authority.
+  await send(`/chat @repo:${basename(target)} private-source`)
+  const thread = state().thread
+  expect(state().project).toBe(project)
+  const result = await send('/chat fix tooltip', { project, thread, handoff, mentions: ['file:note.ts'] })
+  expect(state()).toMatchObject({ project: handoff, root: target })
+  expect(state().thread).not.toBe(previous)
+  const dest = state().thread
+  const cwd = String(state().cwd)
+  expect(cwd.startsWith(join(realpathSync(directory), 'trees', String(handoff)))).toBe(true)
+  expect(existsSync(join(cwd, 'untracked.txt'))).toBe(false)
+  expect(requests.at(-1)).toContain('fix tooltip')
+  expect(requests.at(-1)).toContain('in the source project, not this checkout')
+  expect(requests.at(-1)).not.toMatch(/private-source|unrelated/)
+  const link = { kind: 'status', title: 'Handoff', id: `${project}:${thread}` }
+  expect(result.parts[0]).toMatchObject(link)
+  await app.execute({ op: 'open', project, id: thread })
+  expect(state()).toMatchObject({ project, thread })
+  expect(last('history')?.messages).toHaveLength(2)
+  await app.execute({ op: 'open', project: handoff, id: dest })
+  expect(last('history')?.messages).toMatchObject([
+    { role: 'user', parts: [{ kind: 'text', text: '/chat fix tooltip' }] },
+    { role: 'assistant', parts: expect.arrayContaining([expect.objectContaining(link)]) },
+  ])
+})
+
+test('a failed project handoff does not redirect or send to the source draft', async () => {
+  const { app, events, states, directory } = await desktop()
+  await app.execute({ op: 'createProject', name: 'plain', parent: directory })
+  const handoff = states.at(-1)!.project
+  await app.execute({ op: 'add', path: repository() })
+  const unborn = states.at(-1)!.project
+  await app.execute({ op: 'add', path: repository() })
+  const project = states.at(-1)!.project
+  const send = { op: 'send', project, thread: '', handoff, provider: 'omp', prompt: 'fix tooltip' }
+  await expect(app.execute(send)).rejects.toThrow('Initialize Git')
+  await expect(app.execute({ ...send, handoff: unborn })).rejects.toThrow('first commit')
+  await expect(app.execute({ ...send, handoff: project })).rejects.toThrow('another writable project')
+  await expect(app.execute({ ...send, thread: 'stale' })).rejects.toThrow('source conversation changed')
+  await expect(app.execute({ ...send, handoff: 'removed' })).rejects.toThrow('access')
+  expect(events.some(([kind]) => kind === 'sent')).toBe(false)
+  expect(states.at(-1)).toMatchObject({ project, thread: '' })
 })
 
 test('opening Source Control discovers a differently named upstream and never follows stale or missing remote refs', async () => {

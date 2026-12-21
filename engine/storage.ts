@@ -46,6 +46,26 @@ export class Store {
       .map((row) => ({ rev: row.rev, name: row.name, value: this.records.open<T>(scope, row.name, row.data) }))
   }
 
+  // Use the (scope,name) index without walking over the transcript blobs.
+  documents<T>(scope: string, kind: string) {
+    return this.db
+      .query<{ rev: number; name: string; data: Uint8Array }, [string, string]>(
+        'SELECT rev,name,data FROM objects WHERE scope=? AND name GLOB ? ORDER BY rev'
+      )
+      .all(scope, `${kind}:*`)
+      .map((row) => ({ rev: row.rev, name: row.name, value: this.records.open<T>(scope, row.name, row.data) }))
+  }
+
+  latest(scope: string) {
+    return this.db.query<{ rev: number }, [string]>(
+      'SELECT rev FROM objects WHERE scope=? ORDER BY rev DESC LIMIT 1'
+    ).get(scope)?.rev ?? 0
+  }
+
+  clear(scope: string) {
+    this.db.query('DELETE FROM objects WHERE scope=?').run(scope)
+  }
+
   remove(scope: string, name: string) {
     this.db.query('DELETE FROM objects WHERE scope=? AND name=?').run(scope, name)
   }

@@ -53,14 +53,16 @@ export function current(cwd: string) {
   return text(cwd, ['symbolic-ref', '--short', '-q', 'HEAD'], { allow: [1] })
 }
 
+// Unlike tip(), this does not enumerate untracked files in the checkout.
+export function headCommit(cwd: string) {
+  return text(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], { allow: [1] })
+}
+
 /** The commit a checkout is on, '' before its first, and whether anything a
  * handoff would carry is uncommitted. */
 export async function tip(cwd: string) {
   const top = await root(cwd)
-  const [head, status] = await Promise.all([
-    text(top, ['rev-parse', '--verify', '-q', 'HEAD'], { allow: [1] }),
-    changes(top),
-  ])
+  const [head, status] = await Promise.all([headCommit(top), changes(top)])
   return { head, dirty: status.some((change) => !change.protected) }
 }
 
@@ -74,7 +76,7 @@ export async function state(cwd: string): Promise<GitState> {
   const top = await root(cwd)
   const [branch, head, remote, worktrees, status] = await Promise.all([
     current(top),
-    text(top, ['rev-parse', '--verify', '-q', 'HEAD'], { allow: [1] }),
+    headCommit(top),
     origin(top),
     trees(top),
     changes(top),

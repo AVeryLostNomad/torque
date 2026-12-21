@@ -208,9 +208,15 @@ export async function communicate(
   })().catch(stop.reject)
   const send: Send = (frame) => {
     if (finished) return
-    proc.stdin.write(JSON.stringify(frame) + '\n')
-    const flush = proc.stdin.flush()
-    if (typeof flush !== 'number') void flush.catch(stop.reject)
+    // Steering also writes from outside the read loop. A broken pipe on
+    // either path must end the session and release every outstanding draft.
+    try {
+      proc.stdin.write(JSON.stringify(frame) + '\n')
+      const flush = proc.stdin.flush()
+      if (typeof flush !== 'number') void flush.catch(stop.reject)
+    } catch (error) {
+      stop.reject(error)
+    }
   }
   async function read() {
     wire.start?.(send)
@@ -257,6 +263,7 @@ export async function communicate(
     return result
   } finally {
     finished = true
+    req?.nativeSteering?.close()
     req?.signal.removeEventListener('abort', abort)
     clearTimeout(deadline)
     clearTimeout(idle)

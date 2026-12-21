@@ -76,8 +76,7 @@ impl<'de> Deserialize<'de> for Photo {
     }
 }
 
-// A corrupt or unsupported image is still a file. Let the tab show the binary
-// file notice rather than dropping its entire reply and leaving it “Opening…”.
+// An unreadable image must not discard the entire file reply or conversation.
 fn file_image<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Photo>, D::Error> {
     Ok(Option::<WirePhoto>::deserialize(d)?.and_then(|raw| raw.decode().ok()))
 }
@@ -395,6 +394,7 @@ pub struct Part {
     pub id: Option<String>,
     pub title: Option<String>,
     pub text: String,
+    #[serde(default, deserialize_with = "file_image")]
     pub image: Option<Photo>,
 }
 #[derive(Deserialize, Default, PartialEq)]
@@ -872,4 +872,20 @@ pub enum Event {
         url: Option<String>,
     },
     AccountChanged,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_photo_does_not_hide_the_conversation() {
+        let parts: Vec<Part> = serde_json::from_value(json!([
+            {"kind": "image", "text": "", "image": {"base64": "bm90IGFuIGltYWdl"}},
+            {"kind": "text", "text": "After the image"}
+        ]))
+        .unwrap();
+        assert!(parts[0].image.is_none());
+        assert_eq!(parts[1].text, "After the image");
+    }
 }

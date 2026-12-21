@@ -95,6 +95,21 @@ test('streams visible text once, preserves signed tool turns and images, redacts
   expect(closed).toBe(true)
 })
 
+test('todo inspections retain the last valid list and task text cannot inject another row', async () => {
+  const f = fixture()
+  const item = { text: 'Audit\n[done] label', status: 'in_progress' }
+  const steps = [{ items: [item] }, { items: [{ ...item, status: 'unknown' }] }, {}, { items: [] }]
+  await f.run(async () => {
+    const args = steps.shift()
+    return args ? response('', [{ id: String(steps.length), name: 'todo', args }]) : response('Finished.')
+  })
+  const results = f.events.filter((e) => e.kind === 'result')
+  expect(results.map((e) => e.title)).toEqual(['todo', 'Failed · todo', 'todo', 'todo'])
+  expect(results[0].text).toBe('[in_progress] Audit [done] label')
+  expect(results[2].text).toBe(results[0].text)
+  expect(results[3].text).toBe('No tasks.')
+})
+
 for (const mode of ['plan', 'review'])
   test(`/${mode} cannot open runtime or extensions, write, store memory or dispatch tasks`, async () => {
     const writes: string[] = []

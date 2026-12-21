@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { todoText } from '../../todo.ts'
 import type { Inspection } from '../../types.ts'
 import type { DirectRequest, Tool, Toolbox } from '../contracts.ts'
 import { clip } from './context.ts'
@@ -116,7 +117,7 @@ export function nativeTools(req: DirectRequest): Toolbox {
       true,
       async ({ items }) => {
         if (items) list = items
-        return { text: list.map((item) => `[${item.status}] ${item.text}`).join('\n') || 'No tasks.' }
+        return { text: todoText(list) }
       }
     ),
   ]

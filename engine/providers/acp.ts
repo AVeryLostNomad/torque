@@ -52,7 +52,9 @@ export function acp(cwd: string, req?: HarnessRequest): Protocol {
       }
       if (method === 'session/update' && params.sessionId === sessionId && events) {
         const u = params.update
-        if (u.sessionUpdate === 'agent_message_chunk') {
+        if (u.sessionUpdate === 'plan') {
+          events.plan(u.entries, 'content')
+        } else if (u.sessionUpdate === 'agent_message_chunk') {
           if (u.content.type === 'text') events.text(u.content.text)
           if (u.content.type === 'image') events.image(u.content.data, u.content.mimeType, u.messageId)
         } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {

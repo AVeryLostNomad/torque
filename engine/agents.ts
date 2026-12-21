@@ -15,7 +15,7 @@ import { models, run } from './providers/index.ts'
 import { peerRow } from './providers/process.ts'
 import { builtins, engineArgs, toolHost, type ToolCall } from './tools.ts'
 import type { Chat } from './agent/contracts.ts'
-import { Steering } from './agent/loop/steering.ts'
+import { NativeSteering, Steering } from './agent/loop/steering.ts'
 import { Guard } from './guard.ts'
 import { controls } from './agent/loop/controls.ts'
 import type { Usage } from './usage.ts'
@@ -31,6 +31,9 @@ export type Turn = {
   fast?: string
   device: string
   context?: string
+  // A cross-project send starts a fresh worktree. The status links back by
+  // project:thread, never by a private title, folder name or transcript.
+  insertedBy?: string
   depth?: number
   isolate?: boolean
 }
@@ -40,6 +43,7 @@ type Dispatch = {
   files?: Snapshot
   depth: number
   context?: string
+  insertedBy?: string
   isolate?: boolean
   effort?: string
   fast?: string
@@ -96,6 +100,10 @@ function mayEdit(provider: Provider, prompt: string) {
   }
 }
 
+function supportsNativeSteering(provider: Provider) {
+  return provider === 'codex' || provider === 'claude'
+}
+
 function history(room: Room, request: Message, direct: boolean): Chat[] {
   const entries: Chat[] = []
   let left = 110_000
@@ -138,7 +146,7 @@ function history(room: Room, request: Message, direct: boolean): Chat[] {
 
 export class Agents {
   readonly running = new Map<string, AbortController>()
-  private steering = new Map<string, Steering>()
+  private steering = new Map<string, Steering | NativeSteering>()
   private approvals = new Map<string, (value: boolean | string) => void>()
   private scripts = new Map<string, AbortController>()
   private tasks = new Set<Promise<void>>()
@@ -249,11 +257,12 @@ export class Agents {
       if (
         typeof guidance !== 'string' ||
         m?.device !== me ||
+        m.state !== 'running' ||
         m.userId !== this.mesh.actor.user.id ||
         thread.head !== message
       )
         throw Error('This turn is not assigned to this device.')
-      this.guide(message, guidance, from)
+      await this.guide(message, guidance, from)
       return true
     }
     if (kind === 'snapshot') {
@@ -320,11 +329,12 @@ export class Agents {
         message: message.id,
         depth,
         context: turn.context,
+        insertedBy: turn.insertedBy,
         isolate: turn.isolate,
         effort: wanted,
         fast: turn.fast,
       }
-      if (depth || turn.isolate || holder !== turn.device) {
+      if (!turn.insertedBy && (depth || turn.isolate || holder !== turn.device)) {
         if (holder === me) {
           if (room.path(thread.id)) job.files = await snapshot(await this.trees.checkout(room, thread.id))
         } else if (turn.isolate)
@@ -387,19 +397,24 @@ export class Agents {
   // Guidance names the device it was sent from, not the one running the turn.
   private guide(message: string, guidance: string, from: string) {
     const control = this.steering.get(message)
-    if (!control) throw Error('Turn is not accepting guidance. Send a new message instead.')
+    if (!control || this.running.get(message)?.signal.aborted)
+      throw Error('Turn is not accepting guidance. Send a new message instead.')
     const me = this.mesh.profile.hardware
     const senderName = from === me.id ? me.name : (this.mesh.devices.find((d) => d.id === from)?.name ?? '')
-    control.push(guidance, { sender: from, senderName })
+    return control.push(guidance, { sender: from, senderName })
   }
   async steer(room: Room, mid: string, guidance: string) {
     const m = room.messages.get(mid)
     const thread = room.selected
-    if (!m || m.state !== 'running' || m.provider !== 'omp' || room.thread?.head !== mid)
-      throw Error('Select a running Torque turn.')
+    if (!m || m.state !== 'running' || room.thread?.head !== mid) throw Error('Select a running turn.')
     if (m.userId !== this.mesh.actor.user.id) throw Error('Only the user who started this turn may guide it.')
-    if (m.device === this.mesh.actor.deviceId) this.guide(mid, guidance, m.device)
-    else await this.mesh.ask(room, m.device, 'steer', { thread, message: mid, guidance }, 15_000)
+    if (m.provider !== 'omp' && !supportsNativeSteering(m.provider)) throw Error('This agent does not support guidance.')
+    if (m.device === this.mesh.actor.deviceId) await this.guide(mid, guidance, m.device)
+    else {
+      // A CLI may be waiting on a five-minute tool approval before it can acknowledge input.
+      const timeout = m.provider === 'omp' ? 15_000 : 320_000
+      await this.mesh.ask(room, m.device, 'steer', { thread, message: mid, guidance }, timeout)
+    }
     this.send('sent', { project: room.project.id, thread, message: mid })
   }
   async cancel(room: Room, mid: string) {
@@ -424,6 +439,7 @@ export class Agents {
       .catch((err) => this.send('error', { message: String(err) }))
       .finally(() => {
         this.running.delete(job.message)
+        this.steering.get(job.message)?.close()
         this.steering.delete(job.message)
         this.tasks.delete(task)
         if (!controller.signal.aborted && room === this.mesh.active)
@@ -474,7 +490,9 @@ export class Agents {
     const toolSignal = AbortSignal.any([signal, children.signal])
     const direct = msg.provider === 'omp' && !this.runner
     const steering = direct ? new Steering() : undefined
-    if (steering) this.steering.set(job.message, steering)
+    const nativeSteering = supportsNativeSteering(msg.provider) ? new NativeSteering() : undefined
+    const control = steering ?? nativeSteering
+    if (control) this.steering.set(job.message, control)
     const askUser = async (info: Approval) => {
       signal.throwIfAborted()
       const result = remote
@@ -523,6 +541,9 @@ export class Agents {
     const host = direct ? undefined : toolHost(invoke)
     try {
       if (job.depth > MAX_DEPTH) throw Error('Subagent nesting limit reached.')
+      if (job.insertedBy) {
+        emit({ kind: 'status', title: 'Handoff', id: job.insertedBy, text: 'Changes inserted by another chat' })
+      }
       const note = typeof job.note === 'string' ? job.note.slice(0, 512) : ''
       const unless = typeof job.unless === 'string' ? job.unless : ''
       if (note && !unless) emit({ kind: 'status', text: note })
@@ -533,8 +554,8 @@ export class Agents {
       if (job.files) emit({ kind: 'status', text: 'Restoring the Git index and working tree…' })
       cwd = job.files
         ? await this.trees.restore(room, job.thread, job.files)
-        : mayEdit(msg.provider, userText)
-          ? await this.trees.acquire(room, job.thread)
+        : job.insertedBy || mayEdit(msg.provider, userText)
+          ? await this.trees.acquire(room, job.thread, !!job.insertedBy)
           : await this.trees.prepare(room, job.thread)
       if (job.files) emit({ kind: 'status', text: 'Resumed in an isolated worktree.' })
       // A missing commit is only known once this device's checkout is.
@@ -554,6 +575,7 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
       // A level from another device is data like the rest of its request.
       const asked = effort.safeParse(job.effort).data || ''
       const input = { model: msg.model, effort: asked, cwd, prompt, images, system, signal, emit, approve }
+      const beforeHarness = parts.length
       if (!host) {
         const scope = `memory:${room.local}`
         await run({
@@ -584,7 +606,13 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
         await (this.runner || run)({
           ...input,
           provider: msg.provider,
+          nativeSteering,
           prompt: context + prompt,
+          confirmPreview: remote ? undefined : async (path) =>
+            (await askUser({
+              title: 'Share a temporary image in this chat?',
+              detail: `${path}\n\nThis file is outside the checkout. Everyone with access to this chat will see the preview.`,
+            })) === true,
           fast: identifier.safeParse(job.fast).data,
           limits: (snapshot) => this.usage?.note(msg.provider, snapshot),
           system: `${system}\nWithout MCP access, call ${cli} tool <tool_name> '<JSON arguments>'. Tool names: torque_devices {}, torque_delegate {device,prompt}, torque_action {source,background?}, torque_preview {kind?,value?}, torque_inspect {action:{kind,x?,y?}}, torque_history_image {message,index}.`,
@@ -592,7 +620,7 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
           env: { ...host.mcp.env, GIT_CEILING_DIRECTORIES: dirname(cwd) },
         })
       }
-      if (!parts.length)
+      if (parts.length === beforeHarness)
         throw Error('The harness ended without returning a message. Check the provider login and model.')
       // Commit while the message still counts as running: a finished one
       // accepts no more parts. A failed commit never fails the turn.

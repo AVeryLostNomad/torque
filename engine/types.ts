@@ -1,3 +1,5 @@
+import type { NativeSteering } from './agent/loop/steering.ts'
+
 export type Provider = 'codex' | 'claude' | 'agy' | 'omp'
 export type Role = 'owner' | 'editor' | 'viewer'
 // How hard a model should think, lowest first. Each model takes some of them.
@@ -117,6 +119,7 @@ export type HarnessRequest = {
   fast?: string
   // Subscription limits the harness reports while the turn runs.
   limits?: (snapshot: unknown) => void
+  nativeSteering?: NativeSteering
   cwd: string
   prompt: string
   images: Picture[]
@@ -126,6 +129,8 @@ export type HarnessRequest = {
   mcp: { command: string; args: string[]; env: Record<string, string> }
   env?: Record<string, string>
   approve: (title: string, detail: string) => Promise<boolean>
+  // Only the person on the executing device can share a temporary screenshot.
+  confirmPreview?: (path: string) => Promise<boolean>
 }
 export type Tree = { path: string; branch: string; head: string; detached?: boolean; locked?: boolean }
 export type Change = { path: string; index: string; work: string; from?: string; protected?: boolean }

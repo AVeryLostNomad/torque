@@ -264,9 +264,9 @@ export class Worktrees {
     return cwd
   }
   // A turn that may edit files runs in the conversation's own worktree, made
-  // on first use from the commit the project folder is on. Reading, planning
-  // and browsing stay in the project folder and never reach this.
-  async acquire(room: Room, thread: string) {
+  // on first use from the commit the project folder is on. A cross-project
+  // send requires its own worktree even if its first turn is read-only.
+  async acquire(room: Room, thread: string, requireTree = false) {
     if (thread && this.located(room, thread) === room.root && !this.plain(room, '')) {
       const main = await git.state(await this.ensure(room, ''))
       // A repository without commits has nothing to branch from.
@@ -279,6 +279,8 @@ export class Worktrees {
         this.remember(room, path, branch, main.branch === 'HEAD' ? '' : main.branch)
       }
     }
+    if (requireTree && !room.bound(thread))
+      throw Error(`Initialize Git and make a first commit in ${room.project.name} to create a worktree.`)
     return this.prepare(room, thread)
   }
   private remember(room: Room, path: string, branch: string, base: string, pr?: string) {

@@ -87,6 +87,16 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
 // Repositories an account can reach are only sources. The sidebar holds local
 // folders and the repositories a user added to it.
 const inSidebar = (p: Project) => p.local === true || p.hidden === false
+type Head = {
+  prompt?: string
+  state: Message['state']
+  device: string
+  provider: Provider
+  model: string
+  at: number
+  mine: boolean
+  usage?: string
+}
 const signedOut = { identity: undefined, credential: undefined, hub: '', deviceKey: undefined, accepting: false }
 // Every field of an account is named, so none is left over from the one before.
 const active = ({ identity, credential, hub, deviceKey, accepting }: Account) => ({
@@ -145,16 +155,20 @@ export class Desktop {
   private submitting = false
   private closing = false
   private loaded = false
-  private migrating = false
-  private sweeping = false
+  private migrating?: Mesh
+  private sweeping?: Mesh
+  private nextSweep = 0
+  private connected = false
   private resweep = false
   private unreachable = new Set<string>()
   private lists = new Map<string, string>()
+  private heads = new WeakMap<Room, Map<string, Head>>()
+  private historyHead = ''
   private ui: unknown
   private updater: Updater
   // What an update on its way changes, once its release has said.
   private incoming: Release[] = []
-  private harnesses: Harness[]
+  private harnesses: Harness[] = []
   // The integration catalogue, rebuilt only after a setting changed.
   private catalogue?: Integration[]
   private local: Record<string, string> = {}
@@ -192,7 +206,6 @@ export class Desktop {
   ) {
     this.offline = !!services.offline
     this.ui = profile.store.get('desktop', 'ui') ?? null
-    this.harnesses = harnesses(profile.settings.harness)
     this.updater = new Updater({
       directory: profile.directory,
       send: (event) => send('update', event),
@@ -216,7 +229,6 @@ export class Desktop {
     this.completer = new Completer(this.assist, send)
     this.openFiles = new OpenFiles(this.assist, send)
     this.members = new Members(profile.directory, send)
-    void this.chooseAssist()
     this.notifier = new Notifier(
       profile.directory,
       () => preferences(this.profile.settings.notifications),
@@ -230,11 +242,26 @@ export class Desktop {
     )
     // A profile from before several accounts gets its one account listed.
     if (profile.settings.identity && !profile.settings.accounts) this.save()
-    void this.chooseGuard()
     if (services.offline) return
     const wallet = openRouterWallet(() => this.profile.settings.apiKeys.OPENROUTER_API_KEY)
     this.usage = new Usage((harnesses) => send('usage', { harnesses }), undefined, undefined, wallet)
-    this.usage.start()
+  }
+  private discover() {
+    if (this.closing) return
+    const { settings, hardware } = this.profile
+    this.harnesses = harnesses(settings.harness)
+    hardware.providers = ['omp', ...this.harnesses.filter((h) => h.installed).map((h) => h.id)]
+    const local = this.mesh.devices.find((d) => d.id === hardware.id)
+    if (local) local.providers = hardware.providers
+    this.state()
+    if (!hardware.gpu)
+      void gpuName()
+        .then((name) => {
+          hardware.gpu = name
+          this.state()
+        })
+        .catch(() => {})
+    this.usage?.start()
     this.updater.start()
     void Promise.all(harnessIds.map(probe))
       .then(() => this.rescan())
@@ -330,8 +357,12 @@ export class Desktop {
     const projects = this.projects.catalog()
     const catalog = JSON.stringify(projects)
     const fresh = catalog !== this.catalog
+    const reconnected = mesh.connected && !this.connected
+    this.connected = mesh.connected
     if (fresh) {
       this.catalog = catalog
+      const visible = new Set(projects.filter(inSidebar).map((p) => p.id))
+      for (const key of this.lists.keys()) if (!visible.has(key)) this.lists.delete(key)
       this.send('projects', { projects })
     }
     const cwd = room?.path() || ''
@@ -374,8 +405,8 @@ export class Desktop {
       ui: this.ui,
     })
     // Selecting a conversation or giving it a worktree changes its own row.
-    if (room) this.threads(room)
-    if (fresh && this.loaded) void this.catalogChanged()
+    if (room && this.loaded) this.threads(room)
+    if (this.loaded && (fresh || reconnected)) void this.catalogChanged(reconnected)
   }
   // One list per sidebar project, resent only when it changed. It carries the
   // head's control metadata, never transcripts or inline images.
@@ -384,14 +415,42 @@ export class Desktop {
     const mesh = this.mesh
     const project = room.project.id
     const selected = room === mesh.active ? room.selected : undefined
+    // A finished assistant reply is immutable. Keep just its sidebar fields,
+    // not the pictures and tool output from every chat, across restarts.
+    let heads = this.heads.get(room)
+    if (!heads) {
+      heads = new Map(room.store.get<[string, Head][]>(room.local, 'sidebar'))
+      this.heads.set(room, heads)
+    }
+    let dirty = false
+    let enrich = false
     const threads = []
     for (const thread of room.sorted) {
       if (emptyDraft(thread) && thread.id !== selected) continue
-      const head = room.messages.get(thread.head)
-      const prompt =
-        head?.role === 'assistant'
-          ? room.messages.get(head.parent)?.parts[0]?.text.match(/^[^\r\n]{1,100}/u)?.[0]
-          : undefined
+      let agent = heads.get(thread.head)
+      if (!agent && thread.head && !this.loaded && !room.messages.has(thread.head)) {
+        // Older profiles have no summary yet. Publish their titles before
+        // reading even the last turn (which can contain large pictures).
+        enrich = true
+      } else if (!agent && thread.head) {
+        const head = room.messages.get(thread.head)
+        if (head?.role === 'assistant') {
+          agent = {
+            prompt: room.messages.get(head.parent)?.parts[0]?.text.match(/^[^\r\n]{1,100}/u)?.[0],
+            state: head.state,
+            device: head.deviceName,
+            provider: head.provider,
+            model: head.model,
+            at: head.at,
+            mine: head.userId === mesh.actor.user.id,
+            usage: head.parts.findLast((part) => part.kind === 'status' && part.title === 'Usage')?.text,
+          }
+          if (head.state !== 'running') {
+            heads.set(thread.head, agent)
+            dirty = true
+          }
+        }
+      }
       threads.push({
         id: thread.id,
         title: thread.title,
@@ -400,25 +459,25 @@ export class Desktop {
         origin: thread.origin,
         card: thread.card,
         tree: room.bound(thread.id) !== '',
-        agent:
-          head?.role === 'assistant'
-            ? {
-                prompt: prompt !== thread.title ? prompt : undefined,
-                state: head.state,
-                device: head.deviceName,
-                provider: head.provider,
-                model: head.model,
-                at: head.at,
-                mine: head.userId === mesh.actor.user.id,
-                usage: head.parts.findLast((part) => part.kind === 'status' && part.title === 'Usage')?.text,
-              }
-            : undefined,
+        agent: agent?.prompt === thread.title ? { ...agent, prompt: undefined } : agent,
       })
     }
     const list = JSON.stringify(threads)
     if (this.lists.get(project) === list) return
+    if (heads.size) {
+      const current = new Set(threads.map((t) => t.head))
+      for (const id of heads.keys()) if (!current.has(id)) {
+        heads.delete(id)
+        dirty = true
+      }
+      if (dirty) room.store.put(room.local, 'sidebar', [...heads])
+    }
     this.lists.set(project, list)
     this.send('threads', { project, threads })
+    if (enrich) setImmediate(() => {
+      if (mesh === this.mesh && !this.closing && this.loaded && mesh.catalog.includes(room.project) && inSidebar(room.project))
+        this.threads(room)
+    })
   }
   // The conversation an alert is about, headed the way the window names it.
   private place(room: Room, thread: string): Place {
@@ -449,7 +508,9 @@ export class Desktop {
   }
   private history(room: Room) {
     if (room !== this.mesh.active) return
-    this.send('history', { project: room.project.id, thread: room.selected, messages: room.conversation })
+    const messages = room.conversation
+    this.historyHead = messages.at(-1)?.id ?? ''
+    this.send('history', { project: room.project.id, thread: room.selected, messages })
   }
   private change(room: Room, edits: Edit[]) {
     if (this.closing) return
@@ -484,16 +545,20 @@ export class Desktop {
     if (refresh) this.history(room)
     else
       for (const { value } of edits)
-        if (value.kind === 'message' && room.thread?.head === value.id)
-          this.send('message', { thread: room.selected, message: value })
+        if (value.kind === 'message' && room.thread?.head === value.id) {
+          // The thread and the latest version of its answer can be on
+          // different pages. An in-place delta cannot insert a missing head.
+          if (this.historyHead !== value.id) this.history(room)
+          else this.send('message', { thread: room.selected, message: value })
+        }
   }
   // Before repositories were added to the sidebar one by one, every reachable
   // repository was listed. Keep the ones this device has worked in, once.
   private async migrate() {
     const mesh = this.mesh
     const store = this.profile.store
-    if (this.migrating || (mesh.online && !mesh.connected) || store.get(mesh.namespace, 'sidebar')) return
-    this.migrating = true
+    if (this.migrating === mesh || (mesh.online && !mesh.connected) || store.get(mesh.namespace, 'sidebar')) return
+    this.migrating = mesh
     try {
       for (const project of mesh.catalog) {
         if (project.local || project.hidden !== undefined) continue
@@ -504,49 +569,95 @@ export class Desktop {
       }
       store.put(mesh.namespace, 'sidebar', true)
     } finally {
-      this.migrating = false
+      if (this.migrating === mesh) this.migrating = undefined
     }
   }
-  private async catalogChanged() {
-    await this.migrate().catch((err) => this.background(err))
-    void this.sweep()
+  // All saved lists, even beyond the budget for a network sweep. No pulls
+  // here: an unrelated project may be slow, offline, or have gigabytes of history.
+  private cachedLists() {
+    for (const project of this.mesh.catalog) {
+      if (!inSidebar(project) || this.lists.has(project.id)) continue
+      const room = this.mesh.room(project.id)
+      if (room.ready) this.threads(room)
+    }
   }
-  // The hub only pushes changes of the open project. Pull the other sidebar
-  // projects one after another, so their conversation lists stay current too.
+  private async restore(mesh: Mesh) {
+    const room = await mesh.restore()
+    if (this.closing || mesh !== this.mesh || !room || room !== mesh.active) return
+    this.history(room)
+    this.threads(room)
+    if (!mesh.online || room.project.local || mesh.connected)
+      setImmediate(() => {
+        if (mesh === this.mesh && !this.closing && room === mesh.active)
+          void this.opened(room).catch((err) => this.background(err))
+      })
+  }
+  private async catalogChanged(reconnected: boolean) {
+    const mesh = this.mesh
+    const room = mesh.active
+    if (reconnected && room && !room.project.local) {
+      // Never apply a cached environment to disk before checking for changes.
+      void room.pull().then(() => {
+        if (mesh === this.mesh && !this.closing && room === mesh.active) return this.opened(room)
+      }).catch((err) => {
+        if (mesh === this.mesh && !this.closing) this.background(err)
+      })
+    }
+    void this.restore(mesh).catch((err) => this.background(err))
+    this.cachedLists()
+    if (this.migrating === mesh) return
+    void this.sweep()
+    await this.migrate().catch((err) => {
+      if (mesh === this.mesh && !this.closing) this.background(err)
+    })
+  }
+  // A pulse covers the active room. Rotate the budget for the others, so
+  // projects beyond the first page also receive updates.
   private async sweep() {
-    if (this.sweeping) {
+    if (this.closing || this.switching || !this.loaded) return
+    const mesh = this.mesh
+    if (this.sweeping === mesh) {
       this.resweep = true
       return
     }
-    if (this.closing || this.switching || !this.loaded) return
-    this.sweeping = true
-    const mesh = this.mesh
+    this.sweeping = mesh
     const failed = new Set<string>()
-    try {
-      for (const project of mesh.catalog.filter(inSidebar).slice(0, 24)) {
-        if (project.id === mesh.active?.project.id || !mesh.catalog.some((p) => p.id === project.id)) continue
-        // The connection reports its own outage; do not repeat it per project.
-        if (mesh.online && !mesh.connected && !project.local) continue
+    const current = () => !this.closing && !this.switching && mesh === this.mesh
+    const pending = mesh.catalog.filter((p) =>
+      inSidebar(p) && p.id !== mesh.active?.project.id && (!mesh.online || mesh.connected || p.local)
+    )
+    const count = Math.min(24, pending.length)
+    const start = this.nextSweep
+    this.nextSweep = pending.length ? (start + count) % pending.length : 0
+    let next = 0
+    const pull = async () => {
+      while (current() && next < count) {
+        const project = pending[(start + next++) % pending.length]
+        if (!mesh.catalog.includes(project) || mesh.active?.project.id === project.id) continue
         try {
           const room = mesh.room(project.id)
           await room.pull()
-          if (this.closing || this.switching || mesh !== this.mesh) return
-          this.threads(room)
+          // Ingest already published changes. An empty first pull still
+          // needs to tell the window that the project has no conversations.
+          if (current() && !this.lists.has(project.id) && mesh.catalog.includes(project)) this.threads(room)
         } catch (err) {
-          if (this.closing || this.switching || mesh !== this.mesh) return
-          // The working-copy poll resets background()'s memory every few
-          // seconds: remember here what an earlier sweep already reported.
+          if (!current()) return
           const message = errorText(err)
           if (!failed.has(message) && !this.unreachable.has(message)) this.background(err)
           failed.add(message)
         }
       }
-      this.unreachable = failed
+    }
+    try {
+      await Promise.all(Array.from({ length: Math.min(3, count) }, pull))
+      if (current()) this.unreachable = failed
     } finally {
-      this.sweeping = false
-      if (this.resweep) {
-        this.resweep = false
-        void this.sweep()
+      if (this.sweeping === mesh) {
+        this.sweeping = undefined
+        if (this.resweep) {
+          this.resweep = false
+          void this.sweep()
+        }
       }
     }
   }
@@ -556,6 +667,7 @@ export class Desktop {
     this.lastProblem = message
   }
   async start(repos?: Repo[]) {
+    const first = !this.mesh
     const mesh = new Mesh(this.profile, {
       state: () => this.state(),
       change: (r, c) => this.change(r, c),
@@ -571,40 +683,56 @@ export class Desktop {
     this.agents.usage = this.usage
     this.boards = new Boards(mesh, this.trees, this.agents, this.send)
     this.loaded = false
+    this.connected = false
+    this.catalog = ''
     this.lists.clear()
     this.unreachable.clear()
-    this.state()
+    this.nextSweep = 0
+    this.resweep = false
+    mesh.prime(repos)
+    // An explicit account change must still authenticate before committing
+    // the switch. On launch the signed-in account is already on this device.
+    if (this.switching && mesh.online) await mesh.refresh()
+    else this.state()
+    await this.restore(mesh)
+    if (this.closing || mesh !== this.mesh) return
+    this.cachedLists()
     this.changelog()
-    const { settings, hardware } = this.profile
-    if (!hardware.gpu)
-      void gpuName()
-        .then((name) => {
-          hardware.gpu = name
-          this.state()
-        })
-        .catch(() => {})
-    try {
-      await mesh.refresh(repos)
-      if (!repos && settings.credential && !mesh.online)
-        void github
-          .repos(settings.credential)
-          .then((items) => mesh.refresh(items))
-          .catch((e) => this.background(e))
-      await this.migrate().catch((err) => this.background(err))
-      const last = this.profile.store.get<string>(mesh.namespace, 'project')
-      if (last && mesh.catalog.some((p) => p.id === last && inSidebar(p))) await this.selectProject(last)
-    } finally {
+    this.loaded = true
+    this.polling = setInterval(() => void this.refreshWorkingCopy(), 5000)
+    this.rules = setInterval(() => void this.boards.poll().catch((err) => this.background(err)), 90_000)
+    this.sidebar = setInterval(() => void this.sweep(), 8000)
+    if (first) {
+      void this.chooseAssist()
+      void this.chooseGuard()
+      if (!this.offline) setImmediate(() => this.discover())
+    }
+    const { credential } = this.profile.settings
+    if (mesh.online && !mesh.connected) {
+      const online = mesh.refresh().finally(() => {
+        if (!this.closing && mesh === this.mesh) mesh.start()
+      })
+      // With no local catalog there is no saved workspace to resume.
+      if (!mesh.catalog.length) await online
+      else void online.catch((err) => {
+        if (!this.closing && mesh === this.mesh) this.background(err)
+      })
+    } else {
       mesh.start()
-      this.loaded = true
-      this.polling = setInterval(() => void this.refreshWorkingCopy(), 5000)
-      this.rules = setInterval(() => void this.boards.poll().catch((err) => this.background(err)), 90_000)
-      this.sidebar = setInterval(() => void this.sweep(), 8000)
-      void this.sweep()
+      void this.catalogChanged(false)
+      if (!repos && credential && !mesh.online)
+        void github
+          .repos(credential)
+          .then((items) => mesh.refresh(items))
+          .catch((e) => {
+            if (!this.closing && mesh === this.mesh) this.background(e)
+          })
     }
   }
   private async refreshWorkingCopy() {
     const room = this.mesh.active
     if (this.refreshing || !room?.path() || this.switching || this.closing) return
+    if (this.waitingForSync(room)) return
     this.refreshing = true
     try {
       await this.trees.refresh(room, 'auto')
@@ -645,7 +773,7 @@ export class Desktop {
   }
   private async account(next: Partial<Settings>) {
     if (this.projectTask) throw Error('Wait for project setup to finish before switching accounts.')
-    if (this.switching || this.agents.running.size || [...this.output.jobs.values()].some((j) => j.exit === undefined))
+    if (this.switching || this.submitting || this.agents.running.size || [...this.output.jobs.values()].some((j) => j.exit === undefined))
       throw Error('Stop active turns and commands before switching accounts.')
     this.switching = true
     const previous = this.profile.settings
@@ -671,6 +799,7 @@ export class Desktop {
       // The UI drops its lists with the account: send every one again.
       this.lists.clear()
       this.state()
+      this.cachedLists()
     } finally {
       this.switching = false
       void this.sweep()
@@ -759,8 +888,16 @@ export class Desktop {
     // The empty draft it had selected is listed only while it is open.
     if (previous && previous !== room && inSidebar(previous.project)) this.threads(previous)
     this.history(room)
+    await this.opened(room)
+  }
+  // While showing cached history, don't apply old environment versions to disk.
+  private waitingForSync(room: Room) {
+    return this.mesh.online && !room.project.local && (!this.mesh.connected || room.pulling)
+  }
+  private async opened(room: Room) {
+    if (this.waitingForSync(room)) return
     if (room.project.role === 'owner' && room.project.repo && this.mesh.online) {
-      void this.mesh.online.sync(key, room.project.repo.fullName).catch((err) => this.background(err))
+      void this.mesh.online.sync(room.project.id, room.project.repo.fullName).catch((err) => this.background(err))
     }
     if (room.path()) await this.trees.env.sync(room, room.path())
     await this.trees.refresh(room, 'auto')
@@ -770,45 +907,42 @@ export class Desktop {
     this.output.watch(false)
     this.state()
     this.history(room)
+    if (this.waitingForSync(room)) return
     await this.trees.refresh(room, 'auto')
     if (room.path()) await this.trees.env.sync(room, room.path())
   }
-  private async submit(room: Room, q: Command) {
+  private async submit(source: Room, q: Command) {
     if (this.submitting) throw Error('Wait for the current message to send.')
+    if (this.switching) throw Error('Wait for the account switch to finish.')
     this.submitting = true
     try {
       const prompt = str(q.prompt).trim()
       const images = imageList.parse(q.images || []) as Picture[]
+      if (!prompt && !images.length) throw Error('Enter a message or attach an image.')
       if (images.reduce((n, p) => n + p.base64.length, 0) > 30_000_000)
         throw Error('Limit attachments to 22 MB per message.')
       if (prompt.length > 500_000) throw Error('Limit messages to 500,000 characters.')
+      // Only a completed project chip supplies a destination. The draft and
+      // any running turn stay in the source chat until the new turn is saved.
+      const handoff = q.handoff === undefined ? undefined : identifier.parse(q.handoff)
+      const origin = source.selected
+      const room = handoff ? this.mesh.room(handoff) : source
+      if (handoff) {
+        if (q.project !== source.project.id || q.thread !== origin)
+          throw Error('The source conversation changed. Review the message and send it again.')
+        if (room === source || !inSidebar(room.project) || room.project.role === 'viewer')
+          throw Error('Choose another writable project in your sidebar.')
+      }
       const named = mention(prompt, this.mesh.devices)
       const chosen = named?.id || str(q.device) || this.mesh.actor.deviceId
-      // No placeholder conversation and no automatic submission across the
-      // sync boundary. The window restores the draft for the user to review.
-      if (room.project.local && chosen !== this.mesh.actor.deviceId) {
+      const local = chosen === this.mesh.actor.deviceId
+      if (room.project.local && !local) {
+        if (handoff) throw Error('Choose this device to start a conversation in a local project.')
         this.send('syncNeeded', { project: room.project.id, device: chosen })
         return
       }
-      const isolate = !!named && /\b(?:sub-?agent|delegate)\b/i.test(prompt)
-      if (isolate && this.trees.plain(room)) throw Error('Initialize Git in Source control before delegating work.')
-      if (!room.thread) room.select((await room.create()).id)
-      if (named && isolate) {
-        const fork = await room.create(
-          `Subagent · ${named.name} · ${prompt.slice(0, 50)}`,
-          room.thread?.head,
-          room.selected
-        )
-        await this.selectThread(room, fork.id)
-      }
-      const thread = room.thread!
-      const unnamed = !thread.head && thread.title === 'New conversation'
-      if (room.project.repo && (thread.card || /@(?:board:|(?:[\w.-]+\/[\w.-]+)?#\d+)/.test(prompt)))
-        await this.boards.refresh(room, true)
-      const local = chosen === this.mesh.actor.deviceId
-      const picked = references(q.mentions, this.mesh.catalog,
-        local ? (p) => this.profile.store.get<string>(this.mesh.workspace(p), 'root') : undefined)
-      const context = [picked, this.boards.references(room, prompt, thread.card)].filter(Boolean).join('\n')
+      if (handoff && local && room.root && (this.trees.plain(room, '') || !(await git.headCommit(room.root))))
+        throw Error(`Initialize Git and make a first commit in ${room.project.name} to create a worktree.`)
       const engine = provider.parse(q.provider)
       const model = str(q.model).trim() || 'default'
       const level = effort.parse(str(q.effort))
@@ -817,6 +951,30 @@ export class Desktop {
       // The faster tier is the model's own: the window sends back the id it was listed with.
       const fast = q.fast == null ? undefined : identifier.parse(q.fast)
       if (fast && row && row.fast?.id !== fast) throw Error(`${row.name} has no fast mode.`)
+      const isolate = !handoff && !!named && /\b(?:sub-?agent|delegate)\b/i.test(prompt)
+      if (isolate && this.trees.plain(room)) throw Error('Initialize Git in Source control before delegating work.')
+      if (!handoff && !room.thread) room.select((await room.create()).id)
+      if (named && isolate) {
+        const fork = await room.create(
+          `Subagent · ${named.name} · ${prompt.slice(0, 50)}`,
+          room.thread?.head,
+          room.selected
+        )
+        await this.selectThread(room, fork.id)
+      }
+      // Resolve explicitly picked context where it was picked. Never inherit
+      // the source transcript, linked issue, checkout or uncommitted changes.
+      const thread = handoff ? await room.create() : room.thread!
+      if (source.project.repo && (thread.card || /@(?:board:|(?:[\w.-]+\/[\w.-]+)?#\d+)/.test(prompt)))
+        await this.boards.refresh(source, true)
+      const picked = references(
+        q.mentions,
+        this.mesh.catalog,
+        local ? (p) => this.profile.store.get<string>(this.mesh.workspace(p), 'root') : undefined,
+        !!handoff
+      )
+      const context = [picked, this.boards.references(source, prompt, thread.card)].filter(Boolean).join('\n')
+      const unnamed = !thread.head && thread.title === 'New conversation'
       this.profile.settings.provider = engine
       this.profile.settings.model = model
       this.save()
@@ -831,8 +989,12 @@ export class Desktop {
         device: chosen,
         context,
         isolate,
+        insertedBy: handoff ? `${source.project.id}:${origin}` : undefined,
       })
       if (unnamed && prompt) void this.name(room, thread.id, prompt).catch(() => {})
+      // A slow hub must not take the user back out of a chat they opened in the meantime.
+      if (handoff && this.mesh.active === source && source.selected === origin)
+        await this.selectProject(handoff, thread.id)
     } finally {
       this.submitting = false
     }

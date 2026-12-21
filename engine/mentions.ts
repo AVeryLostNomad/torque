@@ -61,7 +61,9 @@ export class Finder {
 // Use only actual chip identities, not @-looking text in pasted code. Send
 // paths, never file contents. A local absolute path belongs on this device
 // alone; a remote executor can still identify a GitHub project by its slug.
-export function references(ids: unknown, projects: Project[], folder?: (project: Project) => string | undefined) {
+export function references(
+  ids: unknown, projects: Project[], folder?: (project: Project) => string | undefined, handoff = false
+) {
   if (!Array.isArray(ids)) return ''
   const lines: string[] = []
   for (const id of new Set(ids)) {
@@ -70,9 +72,11 @@ export function references(ids: unknown, projects: Project[], folder?: (project:
     const value = id.slice(at + 1)
     switch (id.slice(0, at)) {
       case 'folder':
-      case 'file':
-        lines.push(`${id.startsWith('folder:') ? 'Folder' : 'File'} relative to the checkout: ${JSON.stringify(value)}`)
+      case 'file': {
+        const where = handoff ? 'in the source project, not this checkout' : 'relative to the checkout'
+        lines.push(`${id.startsWith('folder:') ? 'Folder' : 'File'} ${where}: ${JSON.stringify(value)}`)
         break
+      }
       case 'repo': {
         const project = projects.find((p) => p.id === value)
         if (!project) break

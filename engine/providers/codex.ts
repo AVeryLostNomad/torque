@@ -1,28 +1,70 @@
-import { homedir } from 'node:os'
 import { realpath } from 'node:fs/promises'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { entryStat, hasPrivateKey, projectRoot, sensitive, validate, workingFile } from '../git/files.ts'
+import { MiB } from '../git/process.ts'
+import { privatePath } from '../git/safety.ts'
+import { picture } from '../preview/picture.ts'
 import type { HarnessRequest, ModelRow } from '../types.ts'
 import { Activities, approve } from './activity.ts'
 import { effort } from '../protocol.ts'
 import { bounded, harnessEnv, modelRow, type Frame, type Protocol } from './process.ts'
 
+// Only structured Codex items can name a file. Check the relative name before
+// touching it: even realpath on an untrusted UNC path can contact a server.
+function childPath(base: string, resolved: string, target: string) {
+  // The CLI can report the canonical spelling of cwd (e.g. /private/var on macOS).
+  for (const dir of [base, resolved]) {
+    const path = relative(dir, target)
+    if (path && path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path))
+      return path.split(sep).join('/')
+  }
+}
+
+async function imageFile(dir: string, name: unknown, confirm?: HarnessRequest['confirmPreview']) {
+  if (typeof name !== 'string' || !name || name.length > 4096 || /^[/\\]{2}/.test(name)) return
+  const target = resolve(dir, name)
+  let root = await projectRoot(dir)
+  let path = childPath(dir, root, target)
+  if (!path) {
+    // Browser screenshots are often in /tmp. Never probe a provider-supplied
+    // outside path before consent, and never let automatic approvals opt in.
+    if (!confirm || !isAbsolute(name) || !/\.(png|jpe?g|webp|gif)$/i.test(target) || name.split(/[/\\]/).includes('..'))
+      return
+    for (const base of process.platform === 'win32' ? [tmpdir()] : [tmpdir(), '/tmp']) {
+      root = await realpath(base)
+      path = childPath(base, root, target)
+      if (path) break
+    }
+    if (!path || sensitive(path) || privatePath(path)) return
+    validate(path)
+    // A declined share is not a decoding error or a failed Codex tool call.
+    if (!(await confirm(target))) return null
+  } else if (sensitive(path) || privatePath(path)) return
+  // Checkout reads reject traversal, Git metadata, symlinks and special files.
+  const stat = await entryStat(root, path)
+  if (!stat?.isFile() || stat.nlink !== 1) return
+  const { buffer } = await workingFile(root, path, 10 * MiB)
+  if (!hasPrivateKey(buffer)) return buffer
+}
+
+async function viewedImage(item: Frame, req: HarnessRequest) {
+  const bytes = await imageFile(req.cwd, item.path, req.confirmPreview)
+  if (bytes === null) return null
+  // The log may be shared. Render a bounded preview instead of uploading the
+  // source file, which could include EXIF or unrelated bytes after the image.
+  if (bytes && !req.signal.aborted) return picture(bytes, true)
+}
+
 async function generatedImage(item: Frame, req: HarnessRequest, events: Activities) {
   if (item.result && events.image(item.result, undefined, item.id)) return true
-  // Recent versions can return a fileId + savedPath rather than inline bytes.
-  // Never follow paths from assistant prose, or outside the two native stores.
-  if (!item.savedPath || !isAbsolute(item.savedPath)) return false
-  const path = await realpath(item.savedPath).catch(() => undefined)
-  if (!path) return false
+  // Only generation may read from Codex's own store, never a view request.
+  if (typeof item.savedPath !== 'string' || !isAbsolute(item.savedPath)) return false
   const home =
     req.env?.CODEX_HOME || harnessEnv('codex').CODEX_HOME || process.env.CODEX_HOME || join(homedir(), '.codex')
   for (const dir of [join(home, 'generated_images'), req.cwd]) {
-    const root = await realpath(dir).catch(() => undefined)
-    if (!root) continue
-    const child = relative(root, path)
-    if (isAbsolute(child) || child === '..' || child.startsWith(`..${sep}`)) continue
-    const file = Bun.file(path)
-    if (file.size > 0 && file.size <= 32 * 1024 * 1024)
-      return events.image((await file.bytes()).toBase64(), undefined, item.id)
+    const bytes = await imageFile(dir, item.savedPath).catch(() => undefined)
+    if (bytes) return events.image(bytes.toString('base64'), undefined, item.id)
   }
   return false
 }
@@ -146,6 +188,14 @@ export function codex(req?: HarnessRequest): Protocol {
     },
     cancel: () => (threadId && turnId ? { id: 4, method: 'turn/interrupt', params: { threadId, turnId } } : undefined),
     async receive({ id, method, params: p, result, error }, send) {
+      // Only our steer requests use string IDs. A rejected steer belongs to
+      // the sending composer, not to the original turn or a server request.
+      if (!method && typeof id === 'string' && req?.nativeSteering) {
+        if (error || !turnId || result?.turnId !== turnId)
+          req.nativeSteering.reject(id, 'Codex did not accept guidance for this turn. Check that it is still running.')
+        else events?.guidance(id)
+        return
+      }
       if (error) throw new Error(error.message)
       if (id != null && method) {
         const details = method === 'item/fileChange/requestApproval' ? { ...p, changes: changes.get(p.itemId) } : p
@@ -196,11 +246,21 @@ export function codex(req?: HarnessRequest): Protocol {
         send({ id: 3, method: 'turn/start', params: { threadId, input, effort: req.effort || undefined } })
         return
       }
-      if (id === 3) turnId = result.turn.id
+      // The start response and notification may arrive in either order.
+      if (!turnId && threadId && (id === 3 || (method === 'turn/started' && p?.threadId === threadId))) {
+        turnId = id === 3 ? result.turn.id : p.turn.id
+        req.nativeSteering?.connect((id, text) =>
+          send({
+            id,
+            method: 'turn/steer',
+            params: { threadId, expectedTurnId: turnId, input: [{ type: 'text', text, text_elements: [] }] },
+          })
+        )
+      }
       // Account-wide, so it names no thread.
       if (method === 'account/rateLimits/updated') req.limits?.(p?.rateLimits)
       if (!threadId || p?.threadId !== threadId) return
-      if (method === 'turn/started') turnId = p.turn.id
+      if (method === 'turn/plan/updated' && (!turnId || p.turnId === turnId)) events.plan(p.plan, 'step')
       if (method === 'turn/completed' && (!turnId || turnId === p.turn.id)) {
         if (p.turn.status !== 'completed') throw new Error(p.turn.error?.message || `Codex turn ${p.turn.status}`)
         return []
@@ -212,6 +272,7 @@ export function codex(req?: HarnessRequest): Protocol {
       }
       const done = method === 'item/completed'
       if (!done && method !== 'item/started') return
+      if (p.turnId && turnId && p.turnId !== turnId) return
       const item = p.item
       const failed = item.status === 'failed' || item.status === 'declined' || item.success === false
       switch (item.type) {
@@ -255,9 +316,34 @@ export function codex(req?: HarnessRequest): Protocol {
             events.result(item.id, item.status, failed)
           } else changes.set(item.id, item.changes)
           break
+        case 'imageView': {
+          if (events.hasResult(item.id) || req.signal.aborted) break
+          events.tool(item.id, 'View image', item.path)
+          if (!done) break
+          // Codex normally sends only id and path, without a status.
+          const success = !item.status || ['completed', 'success', 'succeeded'].includes(item.status)
+          if (!success || failed || item.error || item.failure) {
+            events.result(item.id, item.error?.message || item.failure || 'Image view failed', true)
+            break
+          }
+          const image = await viewedImage(item, req).catch(() => undefined)
+          if (req.signal.aborted) break
+          if (image === null) {
+            events.result(item.id, 'Viewed image')
+            req.emit({ kind: 'status', text: 'Preview not shared.' })
+          } else if (!image) {
+            events.result(
+              item.id,
+              'Preview unavailable. Choose a readable image in this checkout (up to 10 MiB and 40 megapixels).',
+              true
+            )
+          } else if (!events.image(image.base64, image.mime, item.id)) {
+            events.result(item.id, 'Preview unavailable. This turn reached its attachment limit.', true)
+          } else events.result(item.id, 'Viewed image')
+          break
+        }
         case 'webSearch':
-        case 'imageView':
-          events.tool(item.id, item.type === 'webSearch' ? 'Web search' : 'View image', item.query ?? item.path)
+          events.tool(item.id, 'Web search', item.query ?? item.path)
           if (done) events.result(item.id, item.action ?? item.status, failed)
           break
       }

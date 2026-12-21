@@ -824,6 +824,10 @@ fn mention_range(field: &RichEditor) -> Option<std::ops::Range<usize>> {
     }
     Some(start..end)
 }
+fn supports_guidance(provider: &str) -> bool {
+    matches!(provider, "omp" | "codex" | "claude")
+}
+
 pub(super) fn draft_key(state: &Workspace) -> String {
     format!("{}:{}", state.project, state.thread)
 }
@@ -842,6 +846,7 @@ impl Torque {
             && self.workspace.project == next.project
             && !self.composer.drafts.contains_key(&draft_key(next))
             && let Some(send) = self.composer.submitted.as_mut()
+            && !send.is_handoff()
             && send.key == current
         {
             send.key = draft_key(next);
@@ -1245,7 +1250,24 @@ impl Torque {
         if self.composer.submitted.is_some() || command.is_empty() {
             return;
         }
-        if let Some(m) = self.messages.last().filter(|m| m.state == "running") {
+        let handoff = send::handoff(field.atoms());
+        if let Some((chip, _)) = handoff {
+            if command.len() == chip.range.len() {
+                self.notify("Write a message for the new chat first.", true, cx);
+                return;
+            }
+            // A rejected send can be joined to a newer draft with its own destination.
+            if field
+                .atoms()
+                .iter()
+                .filter(|a| a.id.starts_with("handoff:"))
+                .count()
+                > 1
+            {
+                self.notify("Choose just one project for the new chat.", true, cx);
+                return;
+            }
+        } else if let Some(m) = self.messages.last().filter(|m| m.state == "running") {
             if !self
                 .thread()
                 .and_then(|t| t.agent.as_ref())
@@ -1258,8 +1280,20 @@ impl Torque {
                 );
                 return;
             }
-            if m.provider != "omp" || !self.composer.pictures.is_empty() {
-                self.notify("Only running Torque turns accept text guidance. Send images or a new turn after this one finishes.", true, cx);
+            if !supports_guidance(&m.provider) {
+                self.notify(
+                    "This agent doesn’t support guidance. Send a new message when it finishes.",
+                    true,
+                    cx,
+                );
+                return;
+            }
+            if !self.composer.pictures.is_empty() {
+                self.notify(
+                    "Guidance is text only. Send images when this turn finishes.",
+                    true,
+                    cx,
+                );
                 return;
             }
             let command = json!({"op":"steer","id":m.id,"project":self.workspace.project});
@@ -1275,7 +1309,11 @@ impl Torque {
         let mentions: Vec<_> = field
             .atoms()
             .iter()
-            .filter(|atom| matches!(atom.kind, AtomKind::Chip { .. }) && !atom.id.starts_with('@'))
+            .filter(|atom| {
+                matches!(atom.kind, AtomKind::Chip { .. })
+                    && !atom.id.starts_with('@')
+                    && !atom.id.starts_with("handoff:")
+            })
             .map(|atom| atom.id.as_ref())
             .collect();
         if !mentions.is_empty() {
@@ -2545,13 +2583,24 @@ impl Torque {
     ) -> Div {
         let compact = width < 640.;
         let tiny = width < 520.;
-        let disabled = self.composer.field.read(cx).text().trim().is_empty()
+        let field = self.composer.field.read(cx);
+        let handoff = send::handoff(field.atoms());
+        let text = field.text().trim();
+        let disabled = text.is_empty()
+            || handoff.is_some_and(|(chip, _)| text.len() == chip.range.len())
             || self.composer.submitted.is_some();
-        let running = self.messages.last().filter(|m| m.state == "running");
+        let routed = handoff.is_some();
+        let running = self
+            .messages
+            .last()
+            .filter(|m| m.state == "running" && !routed);
         let owned = self
             .thread()
             .and_then(|t| t.agent.as_ref())
             .is_some_and(|a| a.mine);
+        let guiding = owned
+            && running.is_some_and(|m| supports_guidance(&m.provider))
+            && self.composer.pictures.is_empty();
         let device = self.executor();
         let provider = self.composer.provider.as_str();
         let model = self.composer.model.as_str();
@@ -2707,28 +2756,29 @@ impl Torque {
                             if menu_open {
                                 [("↑↓", "choose"), ("↵", "take"), ("esc", "close")]
                             } else {
-                                [("↵", "send"), ("⇧↵", "new line"), ("/", "commands")]
+                                [
+                                    ("↵", if guiding { "guide" } else { "send" }),
+                                    ("⇧↵", "new line"),
+                                    ("/", "commands"),
+                                ]
                             }
                             .into_iter()
                             .flat_map(|(key, hint)| [kbd(key), div().mr(px(4.)).child(hint)]),
                         ),
                 )
             })
-            .when(
-                owned && running.is_some_and(|m| m.provider == "omp") && !disabled,
-                |e| {
-                    e.child(
-                        send_button(
-                            "steer-turn",
-                            "Guide the running agent · Enter",
-                            "arrow-up",
-                            SendState::Ready,
-                        )
-                        .mr(px(4.))
-                        .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
+            .when(guiding && !disabled, |e| {
+                e.child(
+                    send_button(
+                        "steer-turn",
+                        "Guide the running agent · Enter",
+                        "arrow-up",
+                        SendState::Ready,
                     )
-                },
-            )
+                    .mr(px(4.))
+                    .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
+                )
+            })
             .child(if let Some(m) = running {
                 let key = m.id.clone();
                 if owned {
@@ -2746,8 +2796,12 @@ impl Torque {
             } else {
                 send_button(
                     "send",
-                    "Send message · Enter",
-                    "arrow-up",
+                    if routed {
+                        "Start a new chat and worktree · Enter"
+                    } else {
+                        "Send message · Enter"
+                    },
+                    if routed { "arrow-up-right" } else { "arrow-up" },
                     if disabled {
                         SendState::Off
                     } else {
@@ -2793,8 +2847,10 @@ impl Torque {
                             .pt(px(2.))
                             .px(px(6.))
                             .pb(px(6.))
+                            .children(self.handoff_bar(cx))
                             .child(
                                 div()
+                                    .relative()
                                     .px(px(13.))
                                     .pt(px(12.))
                                     .pb(px(6.))
@@ -2813,9 +2869,9 @@ impl Torque {
                                     .capture_action(cx.listener(|this, _: &MoveRight, _, cx| {
                                         this.effort_key(1, cx)
                                     }))
-                                    .child(self.composer.field.clone()),
+                                    .child(self.composer.field.clone())
+                                    .children(self.usage_readout(width, w, cx)),
                             )
-                            .children(self.usage_readout(width, w, cx))
                             .child(tools),
                     )
                     .children(self.picker(width, w, cx))

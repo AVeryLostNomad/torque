@@ -6,7 +6,6 @@ import { Store } from './storage.ts'
 import { keyBytes } from './sealed.ts'
 import { id, type Hardware, type Identity } from './protocol.ts'
 import type { Provider } from './types.ts'
-import { providers } from './providers/index.ts'
 import { configureHarnesses, type HarnessSettings } from './providers/process.ts'
 import type { Notifications } from './notify.ts'
 
@@ -112,7 +111,6 @@ export async function profile(): Promise<Profile> {
   const store = new Store(file, key)
   const known = store.get<Settings>('desktop', 'settings')
   configureHarnesses(known?.harness)
-  const available = await providers()
   const settings: Settings = known ?? {
     deviceId: id(),
     name: hostname()
@@ -137,7 +135,8 @@ export async function profile(): Promise<Profile> {
     arch: process.arch,
     memoryGB: Math.round(totalmem() / 2 ** 30),
     gpu: '',
-    providers: available,
+    // The desktop discovers native executables after restoring the workspace.
+    providers: ['omp'],
   }
   return { directory: dataDir, key, store, settings, hardware }
 }
