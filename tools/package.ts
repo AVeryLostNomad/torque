@@ -20,6 +20,7 @@ function compile(entry: string, output: string, target: string) {
   run(process.execPath, [
     'build',
     entry,
+    ...(entry === 'engine/main.ts' ? ['engine/member-worker.ts'] : []),
     '--compile',
     '--no-compile-autoload-dotenv',
     '--no-compile-autoload-bunfig',

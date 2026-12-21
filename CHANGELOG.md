@@ -18,10 +18,17 @@ Review the changes, then commit and push to `main` to publish the update.
 - **What’s new.** Torque tells you what changed: on the update banner before a
   new version installs, in a card the first time you open it, and any time from
   Settings › General.
+- **New Project.** Start in a local folder without Git or a GitHub account.
+  Add Git history later, or review what to sync to a private GitHub repository.
 - **Run menu.** Run package scripts, Makefile targets and suggested commands
   from the top toolbar. The terminal opens with the output.
 - **File editor.** Open a file above the conversation, edit with syntax
   highlighting, ask AI about it, and save without leaving Torque.
+  Type `.` after an object to browse its members locally, even with AI
+  suggestions off. Filter by typing and press Tab or Enter to insert.
+- **Incoming commits.** Source Control checks for new pushes when you open
+  it and every minute in the active checkout. Review incoming commits, then
+  choose **Update worktree** to bring them in without pushing anything.
 - **File links.** Click a project path in the terminal or chat to open it.
   Hover over image paths for a preview.
 - **Context picker.** Search files, folders, repositories, machines and boards
@@ -42,12 +49,17 @@ Review the changes, then commit and push to `main` to publish the update.
 ### Improved
 
 - Messages move into the conversation as soon as you send them.
+- Start a project with the small **+** beside the sidebar’s sort button.
+- When a command succeeds without printing anything, the terminal shows its
+  exit status and working folder.
 - The model menu opens and scrolls more smoothly.
 - New logo colors, and Torque’s icon in the Dock.
 
 ### Fixed
 
 - Scrolling long command output no longer moves the conversation underneath.
+- The file editor caret moves with the page as you scroll, without losing
+  its smooth motion when you type.
 
 ## 0.1.0 — 2026-12-19
 

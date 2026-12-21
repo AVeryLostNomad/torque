@@ -5,6 +5,7 @@ import { createTwoFilesPatch } from 'diff'
 import { z } from 'zod'
 import { hasPrivateKey, sensitive, statIfPresent, validate } from '../../git/files.ts'
 import { MiB } from '../../git/process.ts'
+import { hasCredentials, privatePath } from '../../git/safety.ts'
 import type { Inspection } from '../../types.ts'
 import type { DirectRequest, Tool } from '../contracts.ts'
 import { interruptible, redactor, type Clean } from '../loop/safety.ts'
@@ -12,10 +13,6 @@ import { interruptible, redactor, type Clean } from '../loop/safety.ts'
 export const pathInput = z.string().min(1).max(4096)
 const fileLimit = 8 * MiB
 export class UnavailableFile extends Error {}
-const privatePart =
-  /^(?:\.aws|\.azure|\.kube|\.docker|\.config|\.vault|\.pypirc|\.git-credentials|\.yarnrc(?:\.yml)?|\.torque-.*\.tmp|\.(?:envrc|dev\.vars|secrets?|credentials?)(?:\..*)?|settings\.local\.json|\.?(?:auth|credentials?|secrets?|tokens?|service[-_]?account|client_secret)(?:(?:[._-].*)?\.(?:jsonl?|ndjson|ya?ml|toml|txt|ini|xml|conf|[ct]sv|ipynb|pdf|zip|jar|whl|apk|tar|tgz|tar\.gz))?|.*\.(?:jks|kdbx|(?:sqlite3?|db)(?:-(?:wal|shm|journal))?|gpg|age|env|tfstate))$/i
-const credential =
-  /(?:\b(?:sk-(?:proj-|ant-)?[\w-]{20,}|gh[pousr]_[\w]{20,}|github_pat_[\w]{20,}|AKIA[A-Z0-9]{16}|AIza[\w-]{30,})|\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|password|authorization|private[_-]?key|\w+_(?:key|token|secret|password))["']?[ \t]*[:=][ \t]*["']?(?:bearer[ \t]+)?(?!process\.env|req\.env)[\w+/.=-]{12,}|\b\w+:\/\/[^\s/@:]+:[^\s/@]+@)/i
 
 export function allowed(path: string) {
   try {
@@ -23,13 +20,7 @@ export function allowed(path: string) {
   } catch {
     return false
   }
-  return (
-    !sensitive(path) &&
-    !path.split('/').some((part) => {
-      const name = part.normalize('NFKC')
-      return privatePart.test(name) || /[\x00-\x1f\x7f]|~\d+(?:\.|$)/.test(name)
-    })
-  )
+  return !sensitive(path) && !privatePath(path)
 }
 
 // Only the final database extension may bypass the private-file policy, and
@@ -128,8 +119,7 @@ export class Workspace {
   }
 
   checkContent(text: string) {
-    if (credential.test(text) || /-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-/.test(text))
-      throw new UnavailableFile('Content appears to contain credentials and cannot be shared.')
+    if (hasCredentials(text)) throw new UnavailableFile('Content appears to contain credentials and cannot be shared.')
   }
 
   locate(path: string, createParents = false) {

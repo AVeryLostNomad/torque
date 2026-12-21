@@ -346,7 +346,13 @@ impl Torque {
             ));
         }
         if !self.workspace.connected || self.project().is_none_or(|p| p.local) {
-            return section.child(dim("Local only — connect a hub to share"));
+            return if self.local_project() {
+                section
+                    .child(dim("Local variables stay on this device."))
+                    .child(self.sync_button("env-sync", cx))
+            } else {
+                section.child(dim("Connect a hub to share"))
+            };
         }
         if data.keys.is_empty() {
             return section.child(dim("Add a variable to share this file with the project."));

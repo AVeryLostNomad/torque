@@ -4,10 +4,9 @@ import ignore from 'ignore'
 import { RE2JS } from 're2js'
 import { z } from 'zod'
 import { MiB } from '../../git/process.ts'
+import { generated } from '../../git/safety.ts'
 import { allowed, pathInput, textOf, UnavailableFile, type Workspace } from './safe.ts'
 
-const generated =
-  /^(?:node_modules|vendor|target|dist|out|build|coverage|__pycache__|\.next|\.nuxt|\.venv|venv|\.cache|\.turbo|\.gradle|\.build|\.idea|\.vscode-test|\.parcel-cache|\.output|\.yarn|\.wrangler|\.terraform|DerivedData)$/i
 const binary =
   /\.(?:jpe?g|png|gif|webp|ico|pdf|wasm|dll|exe|dylib|so|ttf|woff2?|otf|mp[34]|wav|mov|zip|gz|tar|tgz|7z|min\.[cm]?js|map|lockb)$/i
 const limitInput = z.number().int().min(1).max(500).optional()

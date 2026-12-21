@@ -59,7 +59,7 @@ fn main() {
             KeyBinding::new(shortcut!("q"), Quit, None),
             KeyBinding::new(shortcut!("o"), OpenProject, None),
             KeyBinding::new(shortcut!("n"), NewConversation, None),
-            KeyBinding::new(shortcut!("k"), SearchProjects, None),
+            KeyBinding::new(shortcut!("k"), SearchProjects, Some("!FileEditor")),
             KeyBinding::new(shortcut!("b"), ToggleRail, None),
             KeyBinding::new(shortcut!(","), Preferences, None),
             KeyBinding::new("ctrl-`", Terminal, None),
@@ -67,10 +67,8 @@ fn main() {
             KeyBinding::new("ctrl-l", ClearTerminal, Some("Prompt")),
             KeyBinding::new(shortcut!("i"), DraftCommand, Some("Prompt")),
             KeyBinding::new(shortcut!("p"), ModelPicker, None),
-            // Bound after the toolkit's own keys and without a context, so it
-            // wins over a text box's Shift+Tab. The handler passes the key on
-            // when there is no effort to cycle.
-            KeyBinding::new("shift-tab", CycleEffort, None),
+            // A file editor owns Shift+Tab for outdent, and Cmd/Ctrl+K for Ask AI.
+            KeyBinding::new("shift-tab", CycleEffort, Some("!FileEditor")),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus([

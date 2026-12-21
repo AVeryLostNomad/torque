@@ -547,6 +547,9 @@ impl Torque {
                 .child(rule())
                 .child(self.group_choices(project, cx))
                 .child(rule())
+                .when(local || !project.linked.is_empty(), |el| {
+                    el.child(self.sync_action("menu-sync", project, cx))
+                })
                 .child(remove),
         )
     }

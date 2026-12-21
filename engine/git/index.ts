@@ -1,8 +1,9 @@
 import { realpath, rmdir } from 'node:fs/promises'
 import { dirname, normalize, resolve } from 'node:path'
-import type { Change, Commit, GitState, Tree } from '../types.ts'
+import type { Change, Commit, GitState, Incoming, Tree } from '../types.ts'
 import { hasPrivateKey, remove, reserve, sensitive, statIfPresent, validate } from './files.ts'
 import { fields, git, github, origin, root, text, transfer, type Author } from './process.ts'
+import { privatePath } from './safety.ts'
 
 export { listFiles, readFile, searchFiles } from './files.ts'
 export { snapshot, restore, type Snapshot } from './handoff.ts'
@@ -28,6 +29,12 @@ async function trees(cwd: string) {
   return result
 }
 
+// Files omitted from a first private push must not sneak into the next
+// automatic commit or a bulk stage simply because the folder now has Git.
+function protectedPath(path: string) {
+  return sensitive(path) || privatePath(path)
+}
+
 async function changes(cwd: string) {
   const rows = fields(await git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']))
   const result: Change[] = []
@@ -35,7 +42,7 @@ async function changes(cwd: string) {
     const row = rows[i]
     const change: Change = { path: row.slice(3), index: row[0], work: row[1] }
     if (/[RC]/.test(row.slice(0, 2))) change.from = rows[++i]
-    if (sensitive(change.path)) change.protected = true
+    if (protectedPath(change.path)) change.protected = true
     result.push(change)
   }
   return result
@@ -80,15 +87,15 @@ export async function state(cwd: string): Promise<GitState> {
 async function baseRef(cwd: string, base: string) {
   for (const ref of [`refs/heads/${base}`, `refs/remotes/origin/${base}`]) {
     const found = await git(cwd, ['show-ref', '--verify', '--hash', '--', ref], { allow: [1, 128] })
-    if (found.length) return ref
+    if (found.length) return { tip: found.toString().trim(), local: ref.startsWith('refs/heads/') }
   }
-  return ''
 }
 
 // The newest commits of a checkout that has at least one, and how far it is
 // from the branch a merge or pull request would target.
 export async function history(cwd: string, base: string) {
-  const ref = base && (await baseRef(cwd, base))
+  const target = base ? await baseRef(cwd, base) : undefined
+  const ref = target?.tip
   const [log, counts, unmerged] = await Promise.all([
     text(cwd, ['log', '-n', '50', '--no-show-signature', '--format=%H%x1f%an%x1f%at%x1f%s', 'HEAD', '--']),
     ref ? text(cwd, ['rev-list', '--left-right', '--count', `${ref}...HEAD`, '--']) : '',
@@ -101,7 +108,7 @@ export async function history(cwd: string, base: string) {
     const [id, author, at, ...subject] = line.split('\x1f')
     commits.push({ id, subject: subject.join('\x1f'), author, at: Number(at) * 1000, ahead: fresh.has(id) })
   }
-  return { ahead, behind, commits }
+  return { ahead, behind, commits, localTip: behind && target?.local ? target.tip : '' }
 }
 
 export async function checkout(repo: string, destination: string, token?: string): Promise<string> {
@@ -175,7 +182,7 @@ export async function diff(cwd: string, path?: string): Promise<string> {
     paths.add(change.path)
     if (change.from) paths.add(change.from)
   }
-  const safe = [...paths].filter((file) => !sensitive(file))
+  const safe = [...paths].filter((file) => !protectedPath(file))
   if (!safe.length) return ''
   const args = ['--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--', ...safe]
   const [index, work] = await Promise.all([
@@ -201,7 +208,7 @@ export async function show(cwd: string, commit: string, path?: string): Promise<
     git(top, ['show', ...scope, '--name-only', '-z', id, '--']),
   ])
   const touched = fields(names).filter(Boolean)
-  const safe = touched.filter((file) => !sensitive(file) && (!path || file === path || file.startsWith(`${path}/`)))
+  const safe = touched.filter((file) => !protectedPath(file) && (!path || file === path || file.startsWith(`${path}/`)))
   if (!safe.length) return { title, diff: '' }
   // Name the files only when some are withheld: a large commit would not fit in argv.
   const only = safe.length < touched.length ? safe : []
@@ -248,7 +255,7 @@ export async function discard(cwd: string, path: string): Promise<void> {
   const top = await root(cwd)
   const change = (await changes(top)).find((c) => c.path === path)
   if (!change) throw new Error('This file has no pending changes.')
-  if (change.protected || (change.from && sensitive(change.from)))
+  if (change.protected || (change.from && protectedPath(change.from)))
     throw new Error('Sensitive files must be managed separately.')
   if (change.index === '?') return remove(top, path)
   const head = await text(top, ['rev-parse', '--verify', '-q', 'HEAD'], { allow: [1] })
@@ -269,7 +276,7 @@ export async function stage(cwd: string, paths: string[], staged: boolean): Prom
   const selected = new Set(paths)
   for (const file of selected) {
     validate(file)
-    if (staged && sensitive(file)) throw new Error('Sensitive files must be managed separately.')
+    if (staged && protectedPath(file)) throw new Error('Sensitive files must be managed separately.')
     if (staged && (await statIfPresent(resolve(top, file)))?.isDirectory())
       throw new Error('Select individual files to stage.')
   }
@@ -296,7 +303,7 @@ export async function commit(cwd: string, message: string, author?: Author): Pro
   const staged = fields(
     await git(cwd, ['diff', '--cached', '--name-only', '--no-renames', '--diff-filter=ACMRT', '-z'])
   )
-  if (staged.some(sensitive)) throw new Error('Unstage environment files or private keys before committing.')
+  if (staged.some(protectedPath)) throw new Error('Unstage private files before committing.')
   await git(cwd, ['commit', '-F', '-'], { input: message, author: await signature(cwd, author) })
   return text(cwd, ['rev-parse', 'HEAD'])
 }
@@ -324,6 +331,37 @@ export async function merge(cwd: string, branch: string, author?: Author): Promi
     if (!(await text(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], { allow: [1] }))) throw error
     await git(cwd, ['merge', '--abort'])
     throw new Error(`${branch} conflicts with the project folder, so nothing was merged.`)
+  }
+}
+
+// Unlike landing a conversation, updating it must not stage anything, switch
+// branches or resolve a moving ref after the user has reviewed its commits.
+export async function mergeIncoming(cwd: string, branch: string, head: string, update: Incoming, author: Author) {
+  const dir = await text(cwd, ['rev-parse', '--absolute-git-dir'])
+  for (const marker of ['MERGE_HEAD', 'REVERT_HEAD', 'CHERRY_PICK_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_LOG']) {
+    if (await statIfPresent(resolve(dir, marker))) throw Error('Finish the Git operation in this checkout before updating.')
+  }
+  const { source, tip } = update
+  if (!(await hasCommit(cwd, tip)) || !/^[a-f0-9]{40,64}$/.test(head) ||
+      !(await text(cwd, ['merge-base', head, tip], { allow: [1] })))
+    throw Error('These branches have no common history. No changes were made.')
+  const identity = await signature(cwd, author)
+  const status = await state(cwd)
+  if (status.branch !== branch || branch === 'HEAD' || status.head !== head)
+    throw Error('The checkout changed. Review the latest commits before updating.')
+  if (status.changes.some(change => change.index !== '?' || !change.protected))
+    throw Error('Commit or stash your changes before updating this checkout.')
+  try {
+    await git(cwd, ['merge', '--no-edit', '--no-autostash', '--no-overwrite-ignore', '--no-squash', '--commit',
+      update.ahead ? '--ff' : '--ff-only', '-m', `Merge ${source} into ${branch}`, '--', tip],
+      { isolated: true, author: identity })
+  } catch (error) {
+    const pending = await text(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], { allow: [1] })
+    if (pending !== tip) throw error
+    const conflicts = await text(cwd, ['diff', '--name-only', '--diff-filter=U', '--'])
+    await git(cwd, ['merge', '--abort'], { isolated: true })
+    if (!conflicts) throw error
+    throw Error(`${source} conflicts with ${branch}. The update was cancelled; your worktree is unchanged.`)
   }
 }
 

@@ -271,17 +271,14 @@ impl Torque {
                             })));
                     }
                 }
-                panel = panel
-                    .child(rule())
-                    .child(heading("Local Git folder"))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(div().flex_1().child(self.fields.input("folder")))
-                            .child(button("manual-open", "Open", "").on_click(
-                                cx.listener(|this, _, w, cx| this.submit_field("folder", w, cx)),
-                            )),
-                    );
+                panel = panel.child(rule()).child(heading("Local folder")).child(
+                    row()
+                        .gap(px(6.))
+                        .child(div().flex_1().child(self.fields.input("folder")))
+                        .child(button("manual-open", "Open", "").on_click(
+                            cx.listener(|this, _, w, cx| this.submit_field("folder", w, cx)),
+                        )),
+                );
             }
             1 => {
                 let hardware = &self.workspace.hardware;
@@ -464,6 +461,13 @@ impl Torque {
         panel.into_any_element()
     }
     fn needs_hub(&self, panel: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        if self.local_project() {
+            return panel
+                .child(dim(
+                    "Set up project sync before adding people or working on another device.",
+                ))
+                .child(self.sync_button("people-sync", cx));
+        }
         panel.child(dim("Select a GitHub repository on a connected collaboration hub to share this project across devices."))
             .child(button("setup-hub","Account settings","settings").on_click(cx.listener(|this,_,w,cx|{this.account.tab=0;this.open_panel(Panel::Settings,w,cx)})))
     }

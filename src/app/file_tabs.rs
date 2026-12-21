@@ -1,12 +1,15 @@
 //! Open checkout files live above the conversation, independently of the tree.
 //! The editable buffer and its undo history never contain an unaccepted AI edit.
 use super::*;
-use gpui::component::input::{EditorState, Position, Rope, RopeExt, TabSize};
+use gpui::component::input::{
+    EditorState, InputEditsEvent, Position, Rope, RopeExt, TabSize, highlight_characters,
+};
 
 mod assist;
+mod members;
 mod surface;
 
-actions!(file_tabs, [SaveFile, AskFile, CloseFile]);
+actions!(file_tabs, [SaveFile, AskFile, CloseFile, ShowMembers]);
 
 pub(super) fn install(cx: &mut App) {
     let (save, ask, close) = if cfg!(target_os = "macos") {
@@ -19,6 +22,7 @@ pub(super) fn install(cx: &mut App) {
         KeyBinding::new(save, SaveFile, context),
         KeyBinding::new(ask, AskFile, context),
         KeyBinding::new(close, CloseFile, context),
+        KeyBinding::new("ctrl-space", ShowMembers, context),
     ]);
 }
 
@@ -37,6 +41,7 @@ pub(super) struct FileTabs {
     confirm: bool,
     ask: Option<assist::Ask>,
     ghost: Option<assist::Ghost>,
+    members: Option<members::Session>,
     pub(super) reconnect: bool,
 }
 
@@ -100,16 +105,17 @@ impl Tab {
         };
         editor.update(cx, |state, cx| {
             if let Some(line) = self.line.take() {
-                let last = state.text().lines_len().saturating_sub(1) as u32;
-                state.set_cursor_position(
-                    Position::new(line.saturating_sub(1).min(last), 0),
-                    w,
-                    cx,
-                );
-            } else {
-                state.focus(w, cx);
+                Self::jump_to_line(state, line, cx);
             }
+            state.focus(w, cx);
         });
+    }
+
+    fn jump_to_line(state: &mut EditorState, line: u32, cx: &mut Context<EditorState>) {
+        let last = state.text().lines_len().saturating_sub(1) as u32;
+        let pos = Position::new(line.saturating_sub(1).min(last), 0);
+        let offset = state.text().position_to_offset(&pos);
+        state.set_selected_range(offset..offset, cx);
     }
 }
 
@@ -196,6 +202,10 @@ fn buffer(
         .smart_indent(true)
         .auto_close(true)
         .default_value(text);
+    state
+        .lsp_mut()
+        .set_completion_highlighter(Rc::new(highlight_characters));
+    state.lsp_mut().completion_menu.max_width = px(420.);
     if language == "Torque Script" {
         let styles = state.create_decorations_collection(script_styles(&state), cx);
         cx.subscribe(&cx.entity(), move |state, _, ev: &InputEvent, cx| {
@@ -318,6 +328,23 @@ impl Torque {
         }
         self.watch_tabs(cx);
         cx.notify();
+    }
+
+    pub(super) fn dirty_checkout(&self) -> bool {
+        self.file_tabs
+            .tabs
+            .iter()
+            .any(|tab| tab.dirty() || tab.saving.is_some())
+    }
+
+    pub(super) fn dirty_files(&self, project: &str) -> bool {
+        let dirty = |tab: &Tab| tab.dirty() || tab.saving.is_some();
+        self.workspace.project == project && self.dirty_checkout()
+            || self
+                .file_tabs
+                .parked
+                .iter()
+                .any(|((id, _), tabs)| id == project && tabs.iter().any(dirty))
     }
 
     pub(super) fn switch_files(
@@ -470,7 +497,10 @@ impl Torque {
             let language = tab.language;
             let editor = cx.new(|cx| buffer(language, text, w, cx));
             let saved = editor.read(cx).text().clone();
-            if let Some((mut pos, scroll, _)) = old {
+            // Honor a link even if the user has focused something else during I/O.
+            if let Some(line) = tab.line.take() {
+                editor.update(cx, |state, cx| Tab::jump_to_line(state, line, cx));
+            } else if let Some((mut pos, scroll, _)) = old {
                 pos.line = pos.line.min(saved.lines_len().saturating_sub(1) as u32);
                 let offset = saved.position_to_offset(&pos);
                 editor.update(cx, |s, cx| {
@@ -481,10 +511,8 @@ impl Torque {
             cx.subscribe_in(
                 &editor,
                 w,
-                move |this, editor, event: &InputEvent, _, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.edited_file(&editor, cx);
-                    }
+                move |this, editor, event: &InputEditsEvent, w, cx| {
+                    this.edited_file(&editor, event, w, cx);
                 },
             )
             .detach();
@@ -506,7 +534,13 @@ impl Torque {
         }
     }
 
-    fn edited_file(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
+    fn edited_file(
+        &mut self,
+        editor: &Entity<EditorState>,
+        event: &InputEditsEvent,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(index) = self
             .file_tabs
             .tabs
@@ -521,7 +555,8 @@ impl Torque {
         }
         if self.file_tabs.active == Some(index) {
             self.file_tabs.confirm = false;
-            self.cancel_file_assist(cx);
+            self.cancel_file_ai(cx);
+            self.suggest_members(Some(event), w, cx);
         }
         cx.notify();
     }

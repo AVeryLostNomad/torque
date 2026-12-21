@@ -7,6 +7,8 @@ import { Boards } from './boards.ts'
 import { Finder, references } from './mentions.ts'
 import { Mesh, type Broadcast } from './mesh.ts'
 import { Worktrees } from './worktrees.ts'
+import { ProjectSync } from './project-sync.ts'
+import { initializeGit } from './publish.ts'
 import { Outputs } from './output.ts'
 import { gpuName, rememberAccount, type Account, type Profile, type Settings } from './profile.ts'
 import { endpoint, globalHub, pairDevice } from './hub/client.ts'
@@ -32,6 +34,7 @@ import type { Message } from './protocol.ts'
 import { Usage } from './usage.ts'
 import { openRouterWallet } from './openrouter.ts'
 import { Completer } from './complete.ts'
+import { Members } from './members.ts'
 import { OpenFiles } from './openfiles.ts'
 import { resolveLinks, thumbnail } from './links.ts'
 import type { Room } from './room.ts'
@@ -124,6 +127,9 @@ export function rootSpellings(path: string) {
 export class Desktop {
   private mesh!: Mesh
   private trees!: Worktrees
+  private projects!: ProjectSync
+  private projectTask?: Promise<void>
+  private readonly offline: boolean
   private output!: Outputs
   private agents!: Agents
   private boards!: Boards
@@ -172,6 +178,7 @@ export class Desktop {
   private completer: Completer
   // Saving, watching and the small model's help for the files open in the editor.
   private openFiles: OpenFiles
+  private members: Members
   // The spellings of the open conversation's root, kept while it is the same folder.
   private rooted = { path: '', roots: [] as string[] }
   // The model rows last listed per device and harness, to check a chosen effort against.
@@ -183,6 +190,7 @@ export class Desktop {
     private send: Broadcast,
     services: Services = {}
   ) {
+    this.offline = !!services.offline
     this.ui = profile.store.get('desktop', 'ui') ?? null
     this.harnesses = harnesses(profile.settings.harness)
     this.updater = new Updater({
@@ -207,6 +215,7 @@ export class Desktop {
     this.runnables = new Runnables(this.assist)
     this.completer = new Completer(this.assist, send)
     this.openFiles = new OpenFiles(this.assist, send)
+    this.members = new Members(profile.directory, send)
     void this.chooseAssist()
     this.notifier = new Notifier(
       profile.directory,
@@ -318,11 +327,12 @@ export class Desktop {
     const { settings, hardware } = this.profile
     const mesh = this.mesh
     const room = mesh.active
-    const projects = JSON.stringify(mesh.catalog)
-    const fresh = projects !== this.catalog
+    const projects = this.projects.catalog()
+    const catalog = JSON.stringify(projects)
+    const fresh = catalog !== this.catalog
     if (fresh) {
-      this.catalog = projects
-      this.send('projects', { projects: mesh.catalog })
+      this.catalog = catalog
+      this.send('projects', { projects })
     }
     const cwd = room?.path() || ''
     if (cwd !== this.rooted.path) this.rooted = { path: cwd, roots: rootSpellings(cwd) }
@@ -554,7 +564,8 @@ export class Desktop {
       error: (m) => this.background(m),
     })
     this.mesh = mesh
-    this.trees = new Worktrees(mesh, this.send)
+    this.projects = new ProjectSync(mesh)
+    this.trees = new Worktrees(mesh, this.send, this.offline)
     this.output = new Outputs(mesh, this.send)
     this.agents = new Agents(mesh, this.trees, this.output, this.fromAgents, undefined, this.guard)
     this.agents.usage = this.usage
@@ -596,7 +607,7 @@ export class Desktop {
     if (this.refreshing || !room?.path() || this.switching || this.closing) return
     this.refreshing = true
     try {
-      await this.trees.refresh(room)
+      await this.trees.refresh(room, 'auto')
       await this.trees.env.sync(room, room.path())
       // A manifest edited since the window last listed what runs here.
       if (this.surveyed?.cwd === room.path() && (await this.runnables.changed(this.surveyed)))
@@ -612,8 +623,10 @@ export class Desktop {
     clearInterval(this.polling)
     clearInterval(this.rules)
     clearInterval(this.sidebar)
+    this.trees.close()
     await this.agents.stop()
     this.openFiles.close()
+    this.members.close()
     await this.output.close()
     await this.mesh.close()
   }
@@ -623,12 +636,15 @@ export class Desktop {
     this.connecting?.cancel()
     this.usage?.stop()
     stopSignIns()
+    // A just-created remote must be recorded before closing the encrypted store.
+    await this.projectTask?.catch(() => {})
     await this.disconnect()
     // Quitting installs an update that is ready.
     await this.updater.close()
     this.profile.store.close()
   }
   private async account(next: Partial<Settings>) {
+    if (this.projectTask) throw Error('Wait for project setup to finish before switching accounts.')
     if (this.switching || this.agents.running.size || [...this.output.jobs.values()].some((j) => j.exit === undefined))
       throw Error('Stop active turns and commands before switching accounts.')
     this.switching = true
@@ -747,14 +763,14 @@ export class Desktop {
       void this.mesh.online.sync(key, room.project.repo.fullName).catch((err) => this.background(err))
     }
     if (room.path()) await this.trees.env.sync(room, room.path())
-    await this.trees.refresh(room)
+    await this.trees.refresh(room, 'auto')
   }
   private async selectThread(room: Room, key: string) {
     room.select(key)
     this.output.watch(false)
     this.state()
     this.history(room)
-    await this.trees.refresh(room)
+    await this.trees.refresh(room, 'auto')
     if (room.path()) await this.trees.env.sync(room, room.path())
   }
   private async submit(room: Room, q: Command) {
@@ -766,10 +782,17 @@ export class Desktop {
       if (images.reduce((n, p) => n + p.base64.length, 0) > 30_000_000)
         throw Error('Limit attachments to 22 MB per message.')
       if (prompt.length > 500_000) throw Error('Limit messages to 500,000 characters.')
-      if (!room.thread) room.select((await room.create()).id)
       const named = mention(prompt, this.mesh.devices)
       const chosen = named?.id || str(q.device) || this.mesh.actor.deviceId
+      // No placeholder conversation and no automatic submission across the
+      // sync boundary. The window restores the draft for the user to review.
+      if (room.project.local && chosen !== this.mesh.actor.deviceId) {
+        this.send('syncNeeded', { project: room.project.id, device: chosen })
+        return
+      }
       const isolate = !!named && /\b(?:sub-?agent|delegate)\b/i.test(prompt)
+      if (isolate && this.trees.plain(room)) throw Error('Initialize Git in Source control before delegating work.')
+      if (!room.thread) room.select((await room.create()).id)
       if (named && isolate) {
         const fork = await room.create(
           `Subagent · ${named.name} · ${prompt.slice(0, 50)}`,
@@ -814,6 +837,39 @@ export class Desktop {
       this.submitting = false
     }
   }
+  private async setupProject(q: Command) {
+    if (q.op === 'createProject') {
+      const created = await this.trees.createProject(str(q.name), str(q.parent) || undefined)
+      await this.selectProject(created.id, '')
+      this.send('projectReady', { project: created.id })
+      return
+    }
+    const room = this.mesh.room(str(q.id))
+    const from = room.project.id
+    if (!room.project.local || !room.root) throw Error('Choose a local project to set up.')
+    if (
+      this.submitting ||
+      [...this.agents.running.keys()].some((turn) => room.messages.has(turn)) ||
+      [...this.output.jobs.values()].some((job) => job.room === room && job.exit === undefined)
+    )
+      throw Error('Finish running turns and commands before setting up this project.')
+    if (q.op === 'initGit') {
+      if (room.path() !== room.root || !this.trees.plain(room)) throw Error('This project already has Git history enabled.')
+      await initializeGit(room.root)
+      await this.trees.refresh(room)
+      this.send('notice', { message: 'Local Git history enabled. Nothing was uploaded.' })
+      return
+    }
+    if (q.op === 'reviewSync') {
+      const review = await this.projects.review(room, this.trees.plain(room))
+      await this.trees.refresh(room)
+      this.send('syncReview', { project: from, ...review })
+      return
+    }
+    const project = await this.projects.connect(room, str(q.review), str(q.name).trim())
+    await this.selectProject(project, '')
+    this.send('projectReady', { project })
+  }
   async execute(q: Command) {
     const { settings, hardware } = this.profile
     const key = str(q.id)
@@ -821,7 +877,20 @@ export class Desktop {
     const file = str(q.file) || '.env'
     const source = str(q.source)
     const room = this.mesh.active
+    if (this.projectTask && ['removeProject', 'link', 'add', 'addRepo', 'project', 'open', 'send', 'run',
+      'checkout', 'stage', 'commit', 'discard', 'merge', 'pullRequest', 'push', 'updateWorktree',
+      'new', 'deleteThread', 'fork', 'rewind', 'thread', 'preview', 'card'].includes(q.op))
+      throw Error('Wait for the current project operation to finish.')
     switch (q.op) {
+      case 'createProject':
+      case 'initGit':
+      case 'reviewSync':
+      case 'syncProject':
+        if (this.switching || this.projectTask) throw Error('Wait for project setup to finish.')
+        this.projectTask = this.setupProject(q).finally(() => {
+          this.projectTask = undefined
+        })
+        return this.projectTask
       case 'login':
         return this.login(q)
       case 'cancelLogin':
@@ -1133,9 +1202,20 @@ export class Desktop {
         this.send('mentionFiles', { request: q.request, entries })
         return
       }
-      case 'watchFiles':
-        // Leaving the last project must also close its file watchers.
-        return this.openFiles.watch(room ? this.trees.located(room) : '', z.array(z.string()).parse(q.paths))
+      case 'watchFiles': {
+        const cwd = room ? this.trees.located(room) : ''
+        const paths = z.array(z.string()).parse(q.paths)
+        this.members.watch(cwd, paths)
+        return this.openFiles.watch(cwd, paths)
+      }
+      case 'fileMembers': {
+        const cwd = room && this.trees.located(room)
+        if (!room || !cwd || cwd !== q.cwd || room.project.id !== q.project || room.project.role === 'viewer') {
+          this.send('fileMembers', { id: key, items: [] })
+          return
+        }
+        return this.members.complete(cwd, key, q)
+      }
       case 'watch':
         this.output.watch(q.enabled === true)
         return
@@ -1151,6 +1231,10 @@ export class Desktop {
         return this.trees.browse(room, path, q.op === 'file', str(q.query).trim(), key)
       case 'saveFile': {
         const cwd = this.trees.located(room)
+        if (this.projectTask) {
+          this.send('fileSaved', { id: key, error: 'Wait for the current project operation to finish before saving.' })
+          return
+        }
         if (!cwd || cwd !== q.cwd || room.project.role === 'viewer' || typeof q.text !== 'string') {
           this.send('fileSaved', { id: key, error: 'Cannot save: this checkout is not open for editing.' })
           return
@@ -1163,7 +1247,7 @@ export class Desktop {
         void this.openFiles.suggest(q)
         return
       case 'git':
-        await this.trees.refresh(room)
+        await this.trees.refresh(room, q.fetch ? 'fetch' : 'local')
         return
       case 'link':
         await this.trees.link(room, path)
@@ -1175,7 +1259,7 @@ export class Desktop {
         await this.trees.refresh(room)
         return
       case 'diff': {
-        const cwd = await this.trees.ensure(room)
+        const cwd = await this.trees.checkout(room)
         const commit = str(q.commit)
         const shown = commit
           ? await git.show(cwd, commit, path || undefined)
@@ -1278,6 +1362,10 @@ export class Desktop {
         const tag = str(q.tag).slice(0, 256)
         const device = str(q.device)
         if (q.op === 'run' && device && device !== hardware.id) {
+          if (room.project.local) {
+            this.send('syncNeeded', { project, device, source })
+            return
+          }
           // Its checkout is prepared on the device that runs it.
           this.state()
           const exited = this.notifier.job(this.place(room, thread), source)
@@ -1322,18 +1410,29 @@ export class Desktop {
       case 'publishEnv':
         return this.trees.env.publish(room, file, z.array(z.string()).parse(q.privateKeys), str(q.previous))
       case 'stage': {
-        const cwd = await this.trees.ensure(room)
+        const cwd = await this.trees.checkout(room)
         if (path) await git.stage(cwd, [path], q.staged === true)
         else await git.stageAll(cwd, q.staged === true)
         break
       }
       case 'discard':
-        await git.discard(await this.trees.ensure(room), path)
+        await git.discard(await this.trees.checkout(room), path)
         break
       case 'commit':
         await this.trees.commit(room, str(q.message))
         this.send('notice', { message: 'Commit created.' })
         break
+      case 'updateWorktree': {
+        if (this.switching || this.submitting || q.project !== project) throw Error('Wait for the current project to settle.')
+        this.projectTask = this.trees.update(room, {
+          cwd: str(q.cwd), thread: str(q.thread), branch: str(q.branch), head: str(q.head),
+          source: str(q.source), tip: str(q.tip), remote: q.remote === true,
+        }).finally(async () => {
+          this.projectTask = undefined
+          await this.trees.refresh(room)
+        })
+        return this.projectTask
+      }
       case 'merge':
         await this.trees.merge(room)
         break
@@ -1341,7 +1440,7 @@ export class Desktop {
         await this.trees.pullRequest(room, str(q.title))
         break
       case 'push':
-        await git.push(await this.trees.ensure(room), settings.credential)
+        await git.push(await this.trees.checkout(room), settings.credential)
         this.send('notice', { message: 'Branch pushed.' })
         break
       default:

@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { constants } from 'node:fs'
-import { lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises'
-import { basename, dirname, join, parse, resolve } from 'node:path'
+import { constants, existsSync, lstatSync } from 'node:fs'
+import { lstat, mkdir, open, opendir, readdir, realpath, rename, unlink } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
+import ignore from 'ignore'
 import type { FileContent, FileEntry } from '../types.ts'
-import { fields, git, MiB, root, tooLarge } from './process.ts'
+import { fields, git, MiB, tooLarge } from './process.ts'
+import { generated, privatePath } from './safety.ts'
 
 const privateName =
   /^(?:\.env(?:$|[._-]|rc$|ironment)|\.ssh$|\.gnupg$|\.netrc$|\.npmrc$|id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?$|.*\.(?:pem|key|p12|pfx|ppk|keystore)$)/i
@@ -36,6 +38,30 @@ export function validate(path: string) {
       throw new Error('Unsafe workspace path. Use relative paths without traversal or Git metadata.')
     }
   }
+}
+
+// Project commands always have an explicit directory. In particular, an empty
+// path must not resolve to the engine, nor a nested project to its parent's Git.
+export async function projectRoot(cwd: string) {
+  if (!isAbsolute(cwd)) throw Error('Choose an absolute folder path.')
+  const stat = await statIfPresent(cwd)
+  if (!stat) throw Error(`Folder not found: ${cwd}`)
+  if (!stat.isDirectory()) throw Error('Choose a directory, not a file or symbolic link.')
+  const top = await realpath(cwd)
+  if (top.split(sep).some((part) => metadata.test(part.normalize('NFKC'))))
+    throw Error('Choose a project folder outside Git metadata.')
+  return top
+}
+
+// A linked worktree has a .git file, not a directory. Check on each use so
+// initializing Git in an open local project takes effect without reopening.
+export function hasGit(cwd: string) {
+  if (!isAbsolute(cwd)) return false
+  const path = join(cwd, '.git')
+  const marker = lstatSync(path, { throwIfNoEntry: false })
+  if (!marker || !marker.isDirectory()) return !!marker?.isFile()
+  // An empty or partially created .git directory doesn't stop Git discovery.
+  return existsSync(join(path, 'HEAD')) && existsSync(join(path, 'objects')) && existsSync(join(path, 'refs'))
 }
 
 export async function statIfPresent(path: string) {
@@ -92,6 +118,11 @@ export async function local(root: string, path: string, createParents = false) {
   return target
 }
 
+// Inspect the entry without following a symlink at any component.
+export async function entryStat(root: string, path: string) {
+  return statIfPresent(await ancestors(root, path, false))
+}
+
 // Unlinking never follows the final component: only its ancestors can redirect
 // the deletion outside the checkout.
 export async function remove(root: string, path: string) {
@@ -123,7 +154,7 @@ export async function workingFile(root: string, path: string, limit: number) {
 }
 
 export async function listFiles(cwd: string, path = ''): Promise<FileEntry[]> {
-  const top = await root(cwd)
+  const top = await projectRoot(cwd)
   const prefix = path && path !== '.' ? path : ''
   if (sensitive(prefix)) throw new Error('Sensitive files are managed separately.')
   const dir = prefix ? await local(top, prefix) : top
@@ -139,18 +170,75 @@ export async function listFiles(cwd: string, path = ''): Promise<FileEntry[]> {
   return items.sort((a, b) => Number(b.type === 'dir') - Number(a.type === 'dir') || a.name.localeCompare(b.name))
 }
 
-// A flat finder over tracked and unignored files. Every whitespace-separated
-// token must occur in the path; names matching the last token come first.
+// The file picker and @ menu share a single policy. Git supplies its index
+// and ignores; without Git, bound even a tree of empty or excluded directories.
+export async function indexedFiles(cwd: string, folders?: Set<string>) {
+  const top = await projectRoot(cwd)
+  const files = new Set<string>()
+  if (hasGit(top)) {
+    const listed = fields(await git(top, ['--git-dir=.git', 'ls-files', '-co', '--exclude-standard', '-z'], { isolated: true }))
+    for (const path of listed) {
+      if (path.endsWith('/') || sensitive(path)) continue
+      files.add(path)
+      if (!folders) continue
+      for (let at = path.lastIndexOf('/'); at > 0; at = path.lastIndexOf('/', at - 1)) {
+        const folder = path.slice(0, at)
+        if (folders.has(folder)) break
+        folders.add(folder)
+      }
+    }
+    return files
+  }
+
+  const rules = ignore()
+  const config = await statIfPresent(join(top, '.gitignore'))
+  if (config?.isFile() && config.size <= 256 * 1024)
+    rules.add((await workingFile(top, '.gitignore', 256 * 1024)).buffer.toString())
+  let remaining = 25_000
+  let directories = 1_000
+  let budget = 8 * MiB
+  async function walk(dir: string, depth: number) {
+    if (depth > 32 || --directories < 0) return
+    const entries = await opendir(dir ? await local(top, dir) : top)
+    for await (const entry of entries) {
+      if (--remaining < 0 || budget <= 0) return
+      const name = entry.name
+      const directory = entry.isDirectory()
+      if ((!directory && !entry.isFile()) || sensitive(name) || privatePath(name)) continue
+      if (directory && (generated.test(name) || /^(?:\.svn|\.hg|\.bzr|Pods|bower_components)$/i.test(name))) continue
+      try {
+        validate(name)
+      } catch {
+        continue
+      }
+      const path = dir ? `${dir}/${name}` : name
+      if (rules.ignores(directory ? `${path}/` : path)) continue
+      budget -= path.length
+      if (!directory) files.add(path)
+      else {
+        folders?.add(path)
+        try {
+          await walk(path, depth + 1)
+        } catch (e) {
+          if (!['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e
+        }
+      }
+    }
+  }
+  await walk('', 0)
+  return files
+}
+
+// Every whitespace-separated token must occur in the path; names matching
+// the last token come first.
 export async function searchFiles(cwd: string, query: string, limit = 200): Promise<FileEntry[]> {
   const tokens = query.toLowerCase().split(/\s+/).filter(Boolean)
   if (!tokens.length) return []
-  const top = await root(cwd)
-  const listed = fields(await git(top, ['ls-files', '-co', '--exclude-standard', '-z'], { isolated: true }))
   const last = tokens.at(-1)!
   const matches: { path: string; rank: number }[] = []
-  for (const path of new Set(listed)) {
+  for (const path of await indexedFiles(cwd)) {
     const lower = path.toLowerCase()
-    if (path.endsWith('/') || sensitive(path) || !tokens.every((token) => lower.includes(token))) continue
+    if (!tokens.every((token) => lower.includes(token))) continue
     matches.push({ path, rank: lower.slice(lower.lastIndexOf('/') + 1).includes(last) ? 0 : 1 })
   }
   return matches
@@ -190,7 +278,7 @@ function windowsEndings(bytes: Buffer) {
  * file cut short could not be saved back. */
 export async function readFile(cwd: string, path: string): Promise<FileContent> {
   if (sensitive(path)) throw new Error('Sensitive files are managed separately.')
-  const { buffer, size } = await bytes(await root(cwd), path, true, 8 * MiB)
+  const { buffer, size } = await bytes(await projectRoot(cwd), path, true, 8 * MiB)
   if (hasPrivateKey(buffer)) throw new Error('Private keys cannot be previewed.')
   const mime = imageType(buffer)
   if (mime)
@@ -226,7 +314,7 @@ export async function readFile(cwd: string, path: string): Promise<FileContent> 
  * renamed over it, so a reader sees the old file or the new one, never half. */
 export async function writeFile(cwd: string, path: string, text: string, base?: string) {
   if (sensitive(path)) throw new Error('Sensitive files are managed separately.')
-  const top = await root(cwd)
+  const top = await projectRoot(cwd)
   const target = await local(top, path, base === undefined)
   const current = (await statIfPresent(target)) ? await bytes(top, path, true, 8 * MiB) : undefined
   const found = current ? fileVersion(current.buffer) : ''

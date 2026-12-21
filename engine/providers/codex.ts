@@ -169,7 +169,9 @@ export function codex(req?: HarnessRequest): Protocol {
               developerInstructions: req.system,
               model: req.model === 'default' ? undefined : req.model || undefined,
               serviceTier: req.fast || undefined,
-              config: { mcp_servers: { torque: req.mcp } },
+              // Torque already chose the project root. Do not inherit a parent
+              // repository's instructions or project configuration.
+              config: { project_root_markers: [], mcp_servers: { torque: req.mcp } },
             },
           })
         return

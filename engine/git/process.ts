@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { normalize } from 'node:path'
+import { isAbsolute, normalize } from 'node:path'
 
 export const MiB = 1024 * 1024
 export const tooLarge =
@@ -22,17 +22,28 @@ type Options = {
   allow?: number[]
   literal?: boolean
   isolated?: boolean
+  // Unattended source-control checks have a deadline and cannot prompt.
+  background?: AbortSignal
+  // Run in a private, empty checkout with only the selected object store.
+  clean?: boolean
+  objects?: string
   author?: Author
 }
 export type Author = { name: string; email: string }
 
 // Do not let the invoking terminal redirect Git to a different index, worktree,
 // object store or config, or trace an HTTP Authorization header to disk.
-function environment({ token, literal, isolated, author }: Options) {
+function environment({ token, literal, isolated, clean, objects, author, background }: Options) {
   const env = { ...process.env }
   for (const key of Object.keys(env)) {
-    if (/^GIT_/i.test(key) && !/^GIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL)$/i.test(key)) delete env[key]
+    if (/^GIT_/i.test(key) && (clean || !/^GIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL)$/i.test(key))) delete env[key]
   }
+  if (clean) {
+    env.GIT_CONFIG_NOSYSTEM = '1'
+    env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null'
+    env.GIT_ATTR_NOSYSTEM = '1'
+  }
+  if (objects) env.GIT_OBJECT_DIRECTORY = objects
   env.GIT_TERMINAL_PROMPT = '0'
   env.GIT_OPTIONAL_LOCKS = '0'
   env.GIT_NO_REPLACE_OBJECTS = '1'
@@ -49,6 +60,13 @@ function environment({ token, literal, isolated, author }: Options) {
       ['core.protectNTFS', 'true'],
       ['transfer.fsckObjects', 'true']
     )
+  }
+  if (background) {
+    env.GIT_ALLOW_PROTOCOL = 'https:http:ssh:git:file'
+    env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10'
+    env.SSH_ASKPASS_REQUIRE = 'never'
+    env.GCM_INTERACTIVE = 'Never'
+    config.push(['credential.interactive', 'false'], ['core.askPass', ''], ['fetch.writeCommitGraph', 'false'])
   }
   if (token) {
     const auth = Buffer.from(`x-access-token:${token}`).toString('base64')
@@ -78,6 +96,7 @@ export function git(cwd: string, args: string[], options: Options = {}): Promise
       encoding: 'buffer',
       env: environment(options),
       windowsHide: true,
+      ...(options.background && { signal: options.background, timeout: 25_000 }),
       maxBuffer: options.limit ?? 32 * MiB,
     },
     (error, stdout, stderr) => {
@@ -118,7 +137,10 @@ export async function text(cwd: string, args: string[], options?: Options) {
 }
 
 export async function root(cwd: string) {
-  return normalize(await text(cwd, ['rev-parse', '--show-toplevel'], { isolated: true }))
+  const path = await text(cwd, ['rev-parse', '--show-toplevel'], { isolated: true })
+  // normalize('') is '.', which would redirect file operations to the engine's own directory.
+  if (!isAbsolute(path)) throw new GitError('Git did not report an absolute checkout root.')
+  return normalize(path)
 }
 
 export function fields(output: Buffer) {

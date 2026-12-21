@@ -188,7 +188,12 @@ impl Torque {
                     for (n, segment) in blocks::segments(&part.text).into_iter().enumerate() {
                         content = match segment {
                             blocks::Segment::Prose(text) => {
-                                let id = format!("part-{}-{index}-{n}", self.message_key(msg));
+                                // A new checkout may resolve the very same message differently.
+                                let id = format!(
+                                    "part-{}-{index}-{n}:{}",
+                                    self.message_key(msg),
+                                    self.workspace.cwd
+                                );
                                 let writing = streaming && index + 1 == msg.parts.len();
                                 content.child(self.linked_message(id, text, writing, w, cx))
                             }

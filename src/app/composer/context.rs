@@ -228,12 +228,17 @@ impl Torque {
                             return None;
                         };
                         let value = &field.text()[atom.range.clone()];
+                        let detail = value.split_once(':').map_or(value, |(_, path)| path);
                         Some(Suggestion {
                             kind: Selected,
                             id: atom.id.to_string(),
                             value: value.into(),
                             label: atom.label.to_string(),
-                            detail: value.split_once(':').map_or(value, |(_, path)| path).into(),
+                            detail: if detail == atom.label.as_ref() {
+                                String::new()
+                            } else {
+                                detail.into()
+                            },
                             icon,
                             checked: false,
                         })
@@ -273,7 +278,11 @@ impl Torque {
                             Machines,
                             format!("@{}", d.name),
                             d.name.clone(),
-                            format!("{} · {} cores", d.os, d.cores),
+                            if self.local_project() && d.id != self.workspace.hardware.id {
+                                self.remote_hint().into()
+                            } else {
+                                format!("{} · {} cores", d.os, d.cores)
+                            },
                             "monitor",
                         )
                     });
@@ -350,7 +359,7 @@ impl Torque {
                 .iter()
                 .find(|a| a.id.as_ref() == s.id)
                 .map(|a| a.range.clone());
-            if s.kind == Selected {
+            if s.kind == Selected || (!inline && s.checked) {
                 if let Some(mut range) = existing {
                     range.end += usize::from(field.text()[range.end..].starts_with(' '));
                     let cursor = typed.map(|query| {
@@ -397,10 +406,27 @@ impl Torque {
             field.insert(" ", w, cx);
         });
         self.composer.context.invalidate();
+        if s.kind == Machines
+            && !s.checked
+            && self.local_project()
+            && let Some(device) = self
+                .workspace
+                .devices
+                .iter()
+                .find(|d| d.name == s.label && d.id != self.workspace.hardware.id)
+        {
+            return self.begin_sync(
+                &self.workspace.project.clone(),
+                projects::Target::Chat(device.id.clone()),
+                w,
+                cx,
+            );
+        }
         if inline && s.kind != Selected {
             self.popup = Popup::None;
         } else if self.popup == Popup::Context && s.kind != Selected && !s.checked {
             self.fields.set("context", "", w, cx);
+            self.search_context("", cx);
             self.composer.choice = 0;
         }
         self.focus_picker(w, cx);

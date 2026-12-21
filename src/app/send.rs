@@ -41,13 +41,15 @@ pub(super) struct Flight {
 }
 
 impl Flight {
+    const LAND: f32 = 0.88;
+
     // The lifted rows can still cross the empty field's placeholder at takeoff.
     pub(super) fn placeholder(&self) -> f32 {
         ((self.progress - 0.25) / 0.35).clamp(0., 1.)
     }
 
     fn blend(&self) -> f32 {
-        ((self.progress - 0.88) / 0.12).clamp(0., 1.)
+        ((self.progress - Self::LAND) / (1. - Self::LAND)).clamp(0., 1.)
     }
 
     // The actual message body sets the destination in prepaint. It can move
@@ -72,7 +74,7 @@ impl Flight {
         let rows = self.rows.clone();
         let target = self.target.clone();
         let steer = self.steer;
-        let travel = (self.progress / 0.94).min(1.);
+        let travel = (self.progress / Self::LAND).min(1.);
         div()
             .absolute()
             .top_0()

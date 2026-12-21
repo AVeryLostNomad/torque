@@ -1,8 +1,9 @@
 import { mkdtemp, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { hasPrivateKey, local, reserve, sensitive, statIfPresent, validate, workingFile } from './files.ts'
+import { local, reserve, sensitive, statIfPresent, validate, workingFile } from './files.ts'
 import { fields, git, GitError, MiB, root, text, tooLarge, transfer } from './process.ts'
+import { hasCredentials, privatePath } from './safety.ts'
 
 // A path can occur in both layers. Null deletes it in that layer only. Index
 // bytes are canonical Git blobs; working bytes are the literal on-disk content.
@@ -13,7 +14,7 @@ const sha = /^(?:[a-f\d]{40}|[a-f\d]{64})$/
 const isolated = { isolated: true }
 const limit = 48 * MiB
 const blocked =
-  'Unpushed history contains an environment file or private key. Remove it from local history before handing off.'
+  'Unpushed history contains an environment file, credential or private key. Remove it from local history before handing off.'
 
 class Budget {
   // Reserve room for the JSON object, SHA and array delimiters. Base64 never
@@ -52,7 +53,7 @@ async function history(cwd: string, base: string, budget: Budget) {
       revisions
     )
   )
-  if (paths.some(sensitive)) throw new Error(blocked)
+  if (paths.some((path) => sensitive(path) || privatePath(path))) throw new Error(blocked)
   // Examine historical blobs too: checking only the current tree would leak
   // keys deleted or renamed in a later local commit.
   const raw = await git(cwd, ['cat-file', '--batch', '--buffer'], {
@@ -61,7 +62,7 @@ async function history(cwd: string, base: string, budget: Budget) {
     limit: 96 * MiB,
     limitError: 'Unpushed history exceeds the 96 MiB safety scan. Push it before handing off.',
   })
-  if (hasPrivateKey(raw)) throw new Error(blocked)
+  if (hasCredentials(raw.toString('latin1'))) throw new Error(blocked)
   const bundle = await git(cwd, ['bundle', 'create', '-q', '-', 'HEAD', '--stdin'], { ...revisions, limit: budget.raw })
   const end = bundle.indexOf('\n\n')
   if (end < 0 || !bundle.toString('utf8', 0, end).endsWith(`\n${base} HEAD`))
@@ -105,8 +106,11 @@ async function deltas(cwd: string, base?: string) {
 }
 
 function record(layer: Edit[], budget: Budget, path: string, bytes?: Buffer, executable?: boolean) {
-  if (bytes && hasPrivateKey(bytes))
-    throw new Error(`Private key detected in ${path}. Move it to secure storage before handing off.`)
+  // Still report detected credentials, even in a file whose name alone
+  // would have kept it out of the handoff.
+  if (bytes && hasCredentials(bytes.toString('latin1')))
+    throw new Error(`Private key or credential detected in ${path}. Move it to secure storage before handing off.`)
+  if (privatePath(path)) return
   const edit = { path, data: bytes ? bytes.toString('base64') : null, executable }
   budget.edit(edit)
   layer.push(edit)
@@ -178,7 +182,7 @@ function check(data: Snapshot) {
     for (const edit of layer) {
       validate(edit.path)
       const key = edit.path.normalize('NFC').toLowerCase()
-      if (paths.has(key) || sensitive(edit.path)) throw new Error('Duplicate or sensitive handoff path.')
+      if (paths.has(key) || sensitive(edit.path) || privatePath(edit.path)) throw new Error('Duplicate or sensitive handoff path.')
       paths.add(key)
       if (
         (edit.data !== null && typeof edit.data !== 'string') ||

@@ -14,6 +14,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Updates } from './updates.ts'
 import {
   attachBranch,
   checkout,
@@ -85,6 +86,25 @@ async function seed() {
   run(temp, 'clone', '-q', origin, receiver)
   identify(receiver)
 }
+
+test('handoff cannot silently include files skipped by private project setup', async () => {
+  await seed()
+  await writeFile(join(sender, 'credentials.toml'), 'private')
+  await writeFile(join(sender, 'note.md'), 'work in progress')
+  expect((await snapshot(sender)).work.map(({ path }) => path)).toEqual(['note.md'])
+  await stageAll(sender, true)
+  expect(run(sender, 'diff', '--cached', '--name-only')).toBe('note.md')
+  await expect(stage(sender, ['credentials.toml'], true)).rejects.toThrow('Sensitive')
+  await stageAll(sender, false)
+  await writeFile(join(sender, 'note.md'), `api_key = "${'x'.repeat(25)}"`)
+  await expect(snapshot(sender)).rejects.toThrow(/credential/)
+  run(sender, 'add', 'note.md')
+  await expect(snapshot(sender)).rejects.toThrow(/credential/)
+  run(sender, 'commit', '-qm', 'do not send')
+  run(sender, 'rm', '-q', 'note.md')
+  run(sender, 'commit', '-qm', 'delete')
+  await expect(snapshot(sender)).rejects.toThrow(/history/)
+})
 
 test('JSON handoff reproduces two independent layers over unpushed commits without changing either checkout', async () => {
   await seed()
@@ -299,6 +319,76 @@ test('stage-all, commit-all and discard never touch protected files; a commit di
   expect(leak.diff).not.toContain('device-only')
   for (const revision of ['HEAD', '--output=x', 'topic/work', 'deadbeefdeadbeef'])
     await expect(show(target, revision)).rejects.toThrow('Choose a commit')
+})
+
+test('tracking compares the current branch to its published tip, including equality and local-only commits', async () => {
+  await seed()
+  const updates = new Updates(sender, 'main', '')
+  const access = { offline: true }
+  await updates.check(access, true)
+  expect(await updates.incoming(run(sender, 'rev-parse', 'HEAD'), '')).toEqual({
+    incoming: [], tracking: { source: 'origin/main', ahead: 0, behind: 0 },
+  })
+  run(sender, 'commit', '-qm', 'Local only', '--allow-empty')
+  const local = run(sender, 'rev-parse', 'HEAD')
+  expect(await updates.incoming(local, '')).toEqual({
+    incoming: [], tracking: { source: 'origin/main', ahead: 1, behind: 0 },
+  })
+  run(receiver, 'commit', '-qm', 'Remote only', '--allow-empty')
+  run(receiver, 'push', '-q', 'origin', 'main')
+  await updates.check(access, true)
+  expect((await updates.incoming(local, '')).tracking).toEqual({ source: 'origin/main', ahead: 1, behind: 1 })
+  run(sender, 'remote', 'set-url', 'origin', 'https://example.invalid/repo')
+  await updates.check(access, true)
+  expect((await updates.incoming(local, '')).tracking).toBeUndefined()
+  updates.close()
+})
+
+test('tracking follows a differently named upstream and never substitutes the base for a deleted branch', async () => {
+  await seed()
+  run(receiver, 'checkout', '-qb', 'review')
+  run(receiver, 'commit', '-qm', 'Review commit', '--allow-empty')
+  run(receiver, 'push', '-q', 'origin', 'review')
+  run(sender, 'remote', 'add', 'team', run(sender, 'remote', 'get-url', 'origin'))
+  run(sender, 'fetch', '-q', 'team')
+  run(sender, 'checkout', '-qb', 'work')
+  run(sender, 'branch', '--set-upstream-to=team/review', 'work')
+  const updates = new Updates(sender, 'work', 'main')
+  const head = run(sender, 'rev-parse', 'HEAD')
+  const access = { offline: true }
+  await updates.check(access, true)
+  expect((await updates.incoming(head, '')).tracking).toEqual({ source: 'team/review', ahead: 0, behind: 1 })
+  run(receiver, 'push', '-q', 'origin', '--delete', 'review')
+  await updates.check(access, true)
+  expect((await updates.incoming(head, '')).tracking).toBeUndefined()
+  updates.close()
+})
+
+test('incoming checks coalesce, ignore configured fetch destinations and keep independent local base commits', async () => {
+  await seed()
+  const initial = run(receiver, 'rev-parse', 'HEAD')
+  await createTree(receiver, 'topic/work', target)
+  await writeFile(join(receiver, 'only-local'), 'mine')
+  const local = (await commitAll(receiver, 'Local base'))!.id
+  await writeFile(join(sender, 'only-remote'), 'theirs')
+  const remote = (await commitAll(sender, 'Remote base'))!.id
+  await push(sender)
+  run(receiver, 'config', 'remote.origin.fetch', '+refs/heads/*:refs/heads/*')
+  const updates = new Updates(target, 'topic/work', 'main')
+  const access = { offline: true }
+  const first = updates.check(access, false)
+  expect(updates.check(access, true)).toBe(first)
+  await first
+  expect(updates.error).toBe('')
+  expect(updates.check(access, false)).toBeUndefined()
+  expect(run(receiver, 'rev-parse', 'main')).toBe(local)
+  expect(run(receiver, 'rev-parse', 'origin/main')).toBe(remote)
+  expect(run(target, 'rev-parse', 'HEAD')).toBe(initial)
+  const { incoming, tracking } = await updates.incoming(initial, local)
+  expect(tracking).toBeUndefined()
+  expect(incoming.map(update => [update.source, update.tip])).toEqual([['origin/main', remote], ['main', local]])
+  expect((await updates.incoming(initial, remote)).incoming.map(update => update.tip)).toEqual([remote])
+  updates.close()
 })
 
 test('merge brings a conversation branch into the checked-out base and leaves it untouched on conflict', async () => {

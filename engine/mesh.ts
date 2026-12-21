@@ -302,6 +302,16 @@ export class Mesh {
           catalog: Date.now() - this.lastCatalog > 30_000,
         })
         if (this.closed || !update) return
+        // A device can publish a project and immediately send its first
+        // command, before this device's next catalog pulse. Resolve the batch
+        // against the hub's grants, never against details provided in mail.
+        if (
+          !update.catalog &&
+          update.mail.some((m) => m.kind !== 'reply' && !this.catalog.some((p) => p.id === m.project))
+        ) {
+          update.catalog = (await this.online.call({ op: 'list' })).catalog
+          if (this.closed) return
+        }
         this.ack = []
         for (const key of ack) this.seen.delete(key)
         const changed =

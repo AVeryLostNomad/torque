@@ -966,7 +966,24 @@ impl Torque {
                 if !self.usable(d) {
                     return;
                 }
+                if d.id != self.workspace.hardware.id && self.local_project() {
+                    return self.begin_sync(
+                        &self.workspace.project.clone(),
+                        projects::Target::Chat(d.id.clone()),
+                        w,
+                        cx,
+                    );
+                }
                 self.composer.device.clone_from(&d.id);
+                self.load_executor_models(cx);
+            }
+            Pick::Settings(1) if self.local_project() => {
+                return self.begin_sync(
+                    &self.workspace.project.clone(),
+                    projects::Target::Project,
+                    w,
+                    cx,
+                );
             }
             Pick::Settings(tab) => {
                 self.account.tab = *tab;
@@ -988,6 +1005,7 @@ impl Torque {
     /// The message box is on screen and nothing modal covers it.
     fn composing(&self) -> bool {
         self.project().is_some()
+            && self.setup.is_none()
             && !self.readonly()
             && self.confirm.is_none()
             && self.zoom.is_none()
@@ -1314,8 +1332,17 @@ impl Torque {
         &self.workspace.hardware
     }
     pub(super) fn usable(&self, device: &Device) -> bool {
-        device.id == self.workspace.hardware.id
-            || device.online && device.accepting && self.project().is_some_and(|p| !p.local)
+        device.id == self.workspace.hardware.id || device.online && device.accepting
+    }
+    pub(super) fn load_executor_models(&mut self, cx: &mut Context<Self>) {
+        if self.composer.catalog_device != self.executor().id {
+            self.composer.catalog.clear();
+            self.composer.catalog_device = self.executor().id.clone();
+            self.issue(
+                json!({"op":"models","device":self.composer.catalog_device}),
+                cx,
+            );
+        }
     }
     /// The name and description a harness gave one of its models.
     fn model_row(&self, provider: &str, model: &str) -> Option<&ModelRow> {
@@ -1554,7 +1581,12 @@ impl Torque {
             ),
             Pick::Settings(_) => (
                 "device-settings".into(),
-                "Connect a device".into(),
+                if self.local_project() {
+                    "Sync across devices"
+                } else {
+                    "Connect a device"
+                }
+                .into(),
                 stock("network"),
                 String::new(),
             ),
@@ -1568,8 +1600,8 @@ impl Torque {
                     "Offline".into()
                 } else if !d.accepting {
                     "Execution off".into()
-                } else if !enabled {
-                    "GitHub projects only".into()
+                } else if self.local_project() {
+                    self.remote_hint().into()
                 } else {
                     format!("{} · {} GB", d.os, d.memory_g_b)
                 };
@@ -2056,8 +2088,9 @@ impl Torque {
                 Some(Pick::Section { open: true, .. }) => "fold",
                 Some(Pick::Section { .. }) => "open",
                 Some(Pick::Model { .. } | Pick::CustomModel(_)) => "use",
-                Some(Pick::Mention(s)) if s.kind == Kind::Selected => "remove",
-                Some(Pick::Mention(s)) if s.checked && !inline => "added",
+                Some(Pick::Mention(s)) if s.kind == Kind::Selected || (s.checked && !inline) => {
+                    "remove"
+                }
                 Some(Pick::Mention(_)) if inline => "complete",
                 Some(Pick::Mention(_)) => "add",
                 _ => "open",

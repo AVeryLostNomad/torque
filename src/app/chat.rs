@@ -71,25 +71,91 @@ impl Torque {
     fn empty_chat(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let project = self.project().unwrap();
         let mut suggestions = col().max_w(px(460.)).w_full().gap(px(6.)).mt(px(15.));
-        for (index,(icon,title,prompt)) in [
-            ("map","Explore the codebase","Map the structure of this project. Show me the main entry points and how to run it."),
-            ("git-pull-request","Review uncommitted changes","Review my staged and unstaged changes. Focus on correctness and regressions."),
-            ("flask-conical","Run project checks","Identify and run the relevant checks for this project, then summarize the results."),
-        ].into_iter().enumerate(){
-            suggestions=suggestions.child(control(format!("suggestion-{index}"),title).group("suggestion").h(px(46.)).px(px(9.)).gap(px(12.)).rounded(px(16.)).bg(rgba(TINT)).border_color(rgba(LINE))
-                .child(tile(28.,CYAN).rounded(px(9.)).child(glyph(icon,15.))).child(label(title).text_size(px(14.)).text_color(rgb(FG))).child(space())
-                .child(div().child(glyph("arrow-up-right",14.).text_color(rgb(FAINT))).opacity(0.).group_hover("suggestion",|s|s.opacity(1.)))
-                .on_click(cx.listener(move|this,_,w,cx|{
-                    this.composer.field.update(cx,|field,cx|{field.insert(prompt,w,cx);field.focus(w,cx)});
-                })));
+        let plain = self.plain_folder();
+        let starters = if plain {
+            [
+                (
+                    "lightbulb",
+                    "Plan a project",
+                    "Ask me a few short questions about what I want to build, then propose a small first version.",
+                ),
+                (
+                    "folder-open",
+                    "Set up a starter project",
+                    "Check what's already in this folder. Ask me what to build, then create a small runnable starter without overwriting existing work.",
+                ),
+                (
+                    "map",
+                    "Explore this folder",
+                    "Show me what is in this folder and how to get started.",
+                ),
+            ]
+        } else {
+            [
+                (
+                    "map",
+                    "Explore the codebase",
+                    "Map the structure of this project. Show me the main entry points and how to run it.",
+                ),
+                (
+                    "git-pull-request",
+                    "Review uncommitted changes",
+                    "Review my staged and unstaged changes. Focus on correctness and regressions.",
+                ),
+                (
+                    "flask-conical",
+                    "Run project checks",
+                    "Identify and run the relevant checks for this project, then summarize the results.",
+                ),
+            ]
+        };
+        for (index, (icon, title, prompt)) in starters.into_iter().enumerate() {
+            suggestions = suggestions.child(
+                control(format!("suggestion-{index}"), title)
+                    .group("suggestion")
+                    .h(px(46.))
+                    .px(px(9.))
+                    .gap(px(12.))
+                    .rounded(px(16.))
+                    .bg(rgba(TINT))
+                    .border_color(rgba(LINE))
+                    .child(tile(28., CYAN).rounded(px(9.)).child(glyph(icon, 15.)))
+                    .child(label(title).text_size(px(14.)).text_color(rgb(FG)))
+                    .child(space())
+                    .child(
+                        div()
+                            .child(glyph("arrow-up-right", 14.).text_color(rgb(FAINT)))
+                            .opacity(0.)
+                            .group_hover("suggestion", |s| s.opacity(1.)),
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.composer.field.update(cx, |field, cx| {
+                            field.insert(prompt, w, cx);
+                            field.focus(w, cx)
+                        });
+                    })),
+            );
         }
         let title = self
             .thread()
             .filter(|t| t.title != "New conversation")
             .map(|t| t.title.clone())
-            .unwrap_or_else(|| "New conversation".into());
+            .unwrap_or_else(|| {
+                if plain {
+                    "What do you want to build?"
+                } else {
+                    "New conversation"
+                }
+                .into()
+            });
         let message = if self.readonly() {
             "You have view access. Ask a project owner to enable editing.".into()
+        } else if plain {
+            format!(
+                "Saving directly in {} on {}. Choose Sync when you’re ready to work on another device.",
+                project.title(),
+                self.workspace.hardware.name
+            )
         } else if self.workspace.cwd.is_empty() {
             "Browse files now. Torque will clone this repository when a task needs a checkout."
                 .into()

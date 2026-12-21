@@ -45,8 +45,10 @@ export function detect(output: string): PreviewTarget | undefined {
   if (simulator || /\b(?:iOS Simulator|simctl\s+bootstatus)\b/i.test(text)) {
     return { kind: 'ios', value: simulator?.[1] ?? 'booted' }
   }
+  // A listing is for the local path picker, not a request to broadcast the
+  // first file to a conversation. Only follow an explicit output announcement.
   const image =
-    /(?:^|\s)(?:["'`]([^\n"'`]+\.(?:png|jpe?g|webp))["'`]|([^\s"'`<>]+\.(?:png|jpe?g|webp)))(?=$|[\s),.!])/i.exec(text)
+    /\b(?:generated|saved|wrote|exported|rendered|screenshot)(?:[ \t]+(?:image|screenshot))?(?:[ \t]+(?:to|as))?:?[ \t]+(?:["'`]([^\n"'`]+\.(?:png|jpe?g|webp))["'`]|([^\s"'`<>]+\.(?:png|jpe?g|webp)))(?=$|[\s),.!])/i.exec(text)
   const path = image?.[1] ?? image?.[2]
   if (path && !path.includes('://') && !/^[/\\]{2}/.test(path)) return { kind: 'image', value: path }
 }

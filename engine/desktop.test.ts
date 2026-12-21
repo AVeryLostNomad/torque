@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { Desktop, rootSpellings } from './desktop.ts'
@@ -13,7 +13,7 @@ import { service, type Directory } from './hub/service.ts'
 import type { Profile, Settings } from './profile.ts'
 import { id, type Identity } from './protocol.ts'
 import { Store } from './storage.ts'
-import type { Repo } from './types.ts'
+import type { GitView, Repo } from './types.ts'
 
 const cleanup: Array<() => unknown> = []
 afterEach(async () => {
@@ -106,6 +106,9 @@ function github() {
     const user = users[request.headers.get('authorization')?.split(' ').at(-1) ?? '']
     if (!user) return new Response(null, { status: 401 })
     if (url.pathname === '/user') return Response.json(user)
+    if (url.pathname === '/repos/north/clock' && user.id === users.north.id)
+      return Response.json({ id: shared.id, full_name: shared.fullName, default_branch: shared.defaultBranch,
+        private: true, permissions: { admin: true } })
     return Response.json([])
   }) as typeof fetch)
   cleanup.push(() => mock.mockRestore())
@@ -181,6 +184,95 @@ test('the open conversation names every spelling of its root, longest first', as
   expect(rootSpellings(join(path, 'missing'))[0]).toBe(join(path, 'missing'))
   expect(rootSpellings('')).toEqual([])
 })
+
+test('a local project needs neither Git nor a login; requests to work elsewhere stop before dispatch', async () => {
+  const { app, states, events, directory } = await desktop()
+  const parent = realpathSync(directory)
+  const path = join(parent, 'First project')
+  await app.execute({ op: 'createProject', name: basename(path), parent })
+  const project = states.at(-1)!.project as string
+  expect(project.startsWith('local-')).toBe(true)
+  expect(states.at(-1)).toMatchObject({ thread: '', root: path, cwd: path })
+  expect(readdirSync(path)).toEqual([])
+  await expect(app.execute({ op: 'createProject', name: basename(path), parent })).rejects.toThrow('already exists')
+  for (const op of ['diff', 'discard', 'stage', 'push'])
+    await expect(app.execute({ op, path: 'file' })).rejects.toThrow('Git')
+  const remote = id()
+  await app.execute({ op: 'send', prompt: 'Build it', provider: 'codex', device: remote })
+  await app.execute({ op: 'run', source: 'echo remote', device: remote })
+  expect(events.filter(([kind]) => kind === 'syncNeeded').map(([, e]) => e)).toEqual([
+    { project, device: remote }, { project, device: remote, source: 'echo remote' },
+  ])
+  expect(events.some(([kind]) => kind === 'sent' || kind === 'job')).toBe(false)
+  expect(states.at(-1)!.thread).toBe('')
+  await expect(app.execute({ op: 'reviewSync', id: project })).rejects.toThrow('GitHub')
+  expect(readdirSync(path)).toEqual([])
+  await app.execute({ op: 'initGit', id: project })
+  expect(readdirSync(path)).toEqual(['.git'])
+  expect(events.findLast(([kind]) => kind === 'git')![1]).toMatchObject({ state: { head: '', branch: 'main' } })
+  expect(execFileSync('git', ['remote'], { cwd: path, encoding: 'utf8' })).toBe('')
+})
+
+test('sync requires a fresh review, then links the folder without sharing its local history or settings', async () => {
+  github()
+  const options = { hub: hub(), identity: users.north, credential: 'north' }
+  const { app, states, events, directory } = await desktop({}, options)
+  const project = () => states.at(-1)!.project as string
+  const parent = realpathSync(directory)
+  await app.execute({ op: 'createProject', name: 'clock', parent })
+  const folder = join(parent, 'clock')
+  const local = project()
+  await app.execute({ op: 'action', source: 'echo local-only' })
+  await app.execute({ op: 'look', id: local, icon: 'cloud', color: 'blue' })
+  await app.execute({ op: 'layout', id: local, group: 'personal' })
+  writeFileSync(join(folder, 'app.ts'), 'let clock = 1')
+  writeFileSync(join(folder, '.env'), 'not shared')
+  const review = async () => {
+    await app.execute({ op: 'reviewSync', id: local })
+    return events.findLast(([kind]) => kind === 'syncReview')![1]
+  }
+  const confirm = (key: unknown) => app.execute({ op: 'syncProject', id: local, name: 'clock', review: key })
+  const first = await review()
+  expect(first).toMatchObject({ project: local, files: ['app.ts'], excluded: ['.env'], head: '' })
+  expect(first).not.toHaveProperty('fingerprint')
+  expect(first).not.toHaveProperty('pending')
+  writeFileSync(join(folder, 'app.ts'), 'let clock = 2')
+  await expect(confirm(first.key)).rejects.toThrow(/review/i)
+  await expect(confirm(first.key)).rejects.toThrow(/review/i)
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
+  expect(git('remote')).toBe('')
+  expect(git('ls-files')).toBe('')
+  git('remote', 'add', 'origin', 'https://example.invalid/not-github')
+  await expect(review()).rejects.toThrow('non-GitHub')
+  expect(git('remote', 'get-url', 'origin')).toBe('https://example.invalid/not-github')
+  git('remote', 'set-url', 'origin', 'https://github.com/north/clock.git')
+  const existing = await review()
+  expect(existing).toMatchObject({ existing: 'north/clock', private: true })
+  git('remote', 'set-url', 'origin', 'https://github.com/north/another.git')
+  await expect(confirm(existing.key)).rejects.toThrow(/origin changed/i)
+  expect(project()).toBe(local)
+  git('remote', 'set-url', 'origin', 'https://github.com/north/clock.git')
+  await confirm((await review()).key)
+  expect(states.at(-1)).toMatchObject({ project: 'gh-31', thread: '', root: folder, cwd: folder, actions: [] })
+  expect(git('ls-files')).toBe('')
+  const catalog = (e: typeof events) => e.findLast(([kind]) => kind === 'projects')![1].projects as {id:string;linked?:string}[]
+  expect(catalog(events)).toContainEqual(expect.objectContaining({ id: 'gh-31', linked: local }))
+  expect(catalog(events)).toContainEqual(expect.objectContaining({ id: local, linked: 'gh-31' }))
+  await app.execute({ op: 'project', id: local })
+  expect(states.at(-1)!.actions).toMatchObject([{ source: 'echo local-only' }])
+  const other = await desktop({}, options)
+  expect(catalog(other.events)).toMatchObject([{ id: 'gh-31', group: 'personal', color: 'blue', icon: 'cloud', hidden: false }])
+  expect(catalog(other.events)[0].linked).toBeUndefined()
+  await other.app.execute({ op: 'project', id: 'gh-31' })
+  expect(other.states.at(-1)).toMatchObject({ project: 'gh-31', thread: '', root: '', actions: [] })
+  expect(existsSync(join(other.directory, 'clock'))).toBe(false)
+  await app.execute({ op: 'addAccount', method: 'token', token: 'east' })
+  expect(catalog(events)).toHaveLength(1)
+  expect(catalog(events)[0]).toMatchObject({ id: local })
+  expect(catalog(events)[0].linked).toBeUndefined()
+  await app.execute({ op: 'switchAccount', id: '5' })
+  expect(catalog(events)).toContainEqual(expect.objectContaining({ id: 'gh-31', linked: local }))
+}, 20_000)
 
 test('several accounts stay signed in: each keeps its hub pairing and projects through a switch', async () => {
   github()
@@ -333,6 +425,82 @@ test('a turn carries the chosen checkout paths as references without reading fil
   expect(prompt).toContain('File relative to the checkout: \\"Read me.md\\"')
   expect(prompt).toContain('Folder relative to the checkout: \\"guides\\"')
   expect(prompt).not.toContain('not part of the prompt')
+})
+
+test('opening Source Control discovers a differently named upstream and never follows stale or missing remote refs', async () => {
+  const { app, events, states, errors } = await desktop()
+  const peer = repository(), cwd = repository()
+  const git = (dir: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=QA', '-c',
+    'user.email=qa@example.invalid', '-c', 'commit.gpgSign=false', ...args], { cwd: dir, encoding: 'utf8' }).trim()
+  git(peer, 'commit', '--allow-empty', '-qm', 'Start')
+  git(cwd, 'remote', 'add', 'team', peer)
+  git(cwd, 'fetch', '-q', 'team')
+  git(cwd, 'switch', '-q', '-c', 'local', '--track', 'team/main')
+  const before = git(cwd, 'rev-parse', 'HEAD')
+  git(peer, 'commit', '--allow-empty', '-qm', 'From the team')
+  const tip = git(peer, 'rev-parse', 'HEAD')
+  await app.execute({ op: 'add', path: cwd })
+  const status = () => events.findLast(([name]) => name === 'git')?.[1].state as GitView
+  await until(() => !!status()?.checked || !!status()?.fetchError)
+  expect(status()).toMatchObject({ branch: 'local', head: before, incoming: [{ source: 'team/main', behind: 1, tip }] })
+  expect(git(cwd, 'rev-parse', 'FETCH_HEAD')).toBe(before)
+  await app.execute({ op: 'updateWorktree', project: states.at(-1)!.project, cwd, thread: '',
+    branch: 'local', head: before, tip, source: 'team/main', remote: true })
+  expect(status()).toMatchObject({ head: tip, incoming: [] })
+  git(peer, 'commit', '--allow-empty', '-qm', 'Next push')
+  await app.execute({ op: 'git', fetch: true })
+  expect(status().incoming[0].commits[0].subject).toEqual('Next push')
+  git(peer, 'branch', '-m', 'elsewhere')
+  await app.execute({ op: 'git', fetch: true })
+  expect(status()).toMatchObject({ head: tip, incoming: [], fetchError: '' })
+  git(cwd, 'remote', 'set-url', 'team', join(peer, 'missing-origin'))
+  await app.execute({ op: 'git', fetch: true })
+  expect(status().fetchError).toContain("Couldn't check team")
+  expect(status().fetchError).not.toContain(peer)
+  expect(status().commits[0].subject).toEqual('From the team')
+  expect(errors).toEqual([])
+}, 10_000)
+
+test('local member suggestions use unsaved imports only for the active checkout', async () => {
+  const { app, events, states } = await desktop()
+  const cwd = repository()
+  await app.execute({ op: 'add', path: cwd })
+  const text = "import { camera } from './view'; camera."
+  const project = states.at(-1)!.project
+  const query = { op: 'fileMembers', project, cwd, path: 'scene.ts', text, offset: text.length,
+    others: [{ path: 'view.ts', text: 'export const camera = { position: 1, zoom() {} }' }] }
+  const result = (id: string) => events.find(([name, data]) => name === 'fileMembers' && data.id === id)?.[1]
+  await app.execute({ ...query, id: 'other', cwd: join(cwd, 'other') })
+  expect(result('other')?.items).toEqual([])
+  await app.execute({ ...query, id: 'outside', path: '../scene.ts' })
+  expect(result('outside')?.items).toEqual([])
+  await app.execute({ ...query, id: 'active' })
+  await until(() => !!result('active'))
+  expect(result('active')?.items).toEqual(expect.arrayContaining([
+    expect.objectContaining({ label: 'position', kind: 'property' }),
+    expect.objectContaining({ label: 'zoom', kind: 'method' }),
+  ]))
+})
+
+test.skipIf(process.platform === 'win32')('find pipeline distinguishes no matches from the three largest .ts files', async () => {
+  const { app, events } = await desktop()
+  const path = repository()
+  await app.execute({ op: 'add', path })
+  const source = "find . -type f -name '*.ts' -exec ls -ln {} + | sort -k5,5nr | head -3"
+  const run = async () => {
+    const start = events.length
+    await app.execute({ op: 'run', source })
+    await until(() => events.slice(start).some(([name]) => name === 'jobExit'))
+    const emitted = events.slice(start)
+    expect(emitted.find(([name]) => name === 'jobExit')?.[1].code).toBe(0)
+    return emitted.filter(([name]) => name === 'terminal').map(([, data]) => data.text).join('')
+  }
+  await Bun.write(join(path, 'view.tsx'), 'this is not a .ts file')
+  expect(await run()).toBe('')
+  for (const [i, file] of ['a.ts', 'b.ts', 'c.ts', 'scene view.ts'].entries())
+    await Bun.write(join(path, file), 'x'.repeat(i + 1))
+  const lines = (await run()).trimEnd().split('\n')
+  expect(lines.map(line => line.slice(line.indexOf('./')))).toEqual(['./scene view.ts', './c.ts', './b.ts'])
 })
 
 test('a turn that ends rings once when asked to, and never for one stopped or watched', async () => {

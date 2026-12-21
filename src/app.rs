@@ -13,6 +13,7 @@ mod links;
 mod notifications;
 mod preview;
 mod project_menu;
+mod projects;
 mod runnables;
 mod send;
 mod settings;
@@ -313,6 +314,8 @@ pub struct Torque {
     chat_scroll: ScrollHandle,
     expanded: HashSet<String>,
     confirm: Option<Confirmation>,
+    setup: Option<projects::Setup>,
+    resume_sync: Option<String>,
     approvals: VecDeque<Approval>,
     zoom: Option<Photo>,
     pending: HashMap<u64, String>,
@@ -424,6 +427,8 @@ impl Torque {
             chat_scroll: ScrollHandle::new(),
             expanded: HashSet::new(),
             confirm: None,
+            setup: None,
+            resume_sync: None,
             approvals: VecDeque::new(),
             zoom: None,
             pending: HashMap::new(),
@@ -536,6 +541,16 @@ impl Torque {
                 self.fatal = Some(message);
             }
             Event::Error { message, op } => {
+                if let Some(setup) = &mut self.setup
+                    && matches!(
+                        op.as_deref(),
+                        Some("createProject" | "reviewSync" | "syncProject")
+                    )
+                {
+                    setup.failed(message);
+                    cx.notify();
+                    return;
+                }
                 if op.as_deref() == Some("files") {
                     // A listing that failed is not still on its way.
                     self.files.loading.clear();
@@ -544,6 +559,8 @@ impl Torque {
             }
             Event::Notice { message } => self.notify(message, false, cx),
             Event::Boot => {
+                self.setup = None;
+                self.resume_sync = None;
                 // A new engine does not know whether the window is in front.
                 self.report_focus(window);
                 if self.ready {
@@ -571,6 +588,10 @@ impl Torque {
             }
             Event::Complete { ticket, op } => {
                 self.pending.remove(&ticket);
+                if op == "open" && self.setup.as_ref().is_some_and(|s| s.opening_link) {
+                    // A failed open has no workspace transition to consume its continuation.
+                    self.setup = None;
+                }
                 // An accepted send has already emitted `sent`. Errors only
                 // name the op; wait for its ticket so an old handoff failure
                 // cannot restore a subsequent draft.
@@ -653,6 +674,13 @@ impl Torque {
                 }
                 self.workspace = state;
                 self.ready = true;
+                if switched && self.local_project() {
+                    self.composer.device.clone_from(&self.workspace.hardware.id);
+                    if !self.console.device.is_empty() {
+                        self.console.device.clear();
+                        self.prompt_retargeted(cx);
+                    }
+                }
                 if moved || checkout_changed || self.file_tabs.reconnect {
                     self.refresh_file_tabs(cx);
                 }
@@ -661,13 +689,10 @@ impl Torque {
                 } else {
                     window.set_window_title("Torque")
                 }
-                // Keep every harness's model list warm so the picker opens complete.
-                let executor = self.executor().id.clone();
-                if self.composer.catalog_device != executor {
-                    self.composer.catalog.clear();
-                    self.composer.catalog_device = executor.clone();
-                    self.issue(json!({"op":"models","device":executor}), cx);
+                if switched {
+                    self.sync_link_opened(window, cx);
                 }
+                self.load_executor_models(cx);
                 if (moved || checkout_changed) && !self.workspace.project.is_empty() {
                     // Not while a command is being typed in the terminal.
                     if moved
@@ -685,6 +710,21 @@ impl Torque {
                         self.open_panel(self.panel, window, cx);
                     }
                 }
+            }
+            Event::ProjectReady { project } => self.project_ready(&project, window, cx),
+            Event::SyncReview { review } => {
+                self.review_ready(review, window, cx);
+            }
+            Event::SyncNeeded {
+                project,
+                device,
+                source,
+            } if project == self.workspace.project => {
+                let target = match source {
+                    Some(command) => projects::Target::Terminal(device, Some(command)),
+                    None => projects::Target::Chat(device),
+                };
+                self.begin_sync(&project, target, window, cx);
             }
             Event::Projects { projects } => {
                 self.composer.context.invalidate();
@@ -725,10 +765,23 @@ impl Torque {
                 project: p,
             } => self.sent(p, t),
             Event::Git { project: p, state } if &p == project => {
-                if self.git.data == state {
+                if self.git.loaded && self.git.data == state {
                     return;
                 }
+                let changed = self
+                    .git
+                    .data
+                    .as_ref()
+                    .zip(state.as_ref())
+                    .is_some_and(|(a, b)| a.head != b.head);
+                self.git.loaded = true;
                 self.git.data = state;
+                if changed {
+                    self.refresh_file_tabs(cx);
+                    if self.panel == Panel::Files {
+                        self.load_panel(Panel::Files, window, cx);
+                    }
+                }
                 self.refresh_links(cx);
             }
             Event::MentionFiles { request, entries } => {
@@ -757,6 +810,7 @@ impl Torque {
                 conflict,
                 error,
             } => self.file_saved(&id, version, conflict, error, cx),
+            Event::FileMembers { id, items } => self.file_members(&id, items, window, cx),
             Event::FileSuggestion { id, text, error } => {
                 self.file_suggestion(&id, text, error, window, cx)
             }
@@ -987,6 +1041,7 @@ impl Torque {
                 }
             }
             Event::AccountChanged => {
+                self.setup = None;
                 self.panel = Panel::Closed;
                 self.threads.clear();
                 self.more.clear();
@@ -1012,6 +1067,12 @@ impl Torque {
                 self.reset_checkout(window, cx);
                 self.confirm = None;
                 self.popup = Popup::None;
+                if let Some(id) = self.resume_sync.take()
+                    && self.workspace.identity.is_some()
+                    && self.projects.iter().any(|p| p.id == id && p.local)
+                {
+                    self.begin_sync(&id, projects::Target::Project, window, cx);
+                }
             }
             _ => return,
         }
@@ -1026,15 +1087,30 @@ impl Torque {
             prompt: Some(
                 if files {
                     "Attach images"
+                } else if op == "projectParent" {
+                    "Create project here"
                 } else {
-                    "Open Git project"
+                    "Open project folder"
                 }
                 .into(),
             ),
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = paths.await;
-            let _ = this.update(cx, |this, cx| match result {
+            let _ = this.update_in(cx, |this, w, cx| match result {
+                Ok(Ok(Some(paths))) if op == "projectParent" => {
+                    if this.setup.as_ref().is_some_and(projects::Setup::creating)
+                        && let Some(path) = paths.first()
+                    {
+                        this.fields.set(
+                            "projectParent",
+                            path.to_string_lossy().into_owned(),
+                            w,
+                            cx,
+                        );
+                        this.fields.focus("projectName", w, cx);
+                    }
+                }
                 Ok(Ok(Some(paths))) => {
                     for path in paths {
                         this.issue(json!({"op":op,"path":path}), cx)
@@ -1083,6 +1159,7 @@ impl Torque {
     }
     fn submit_field(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         match key {
+            "projectName" | "projectParent" => self.create_project(cx),
             "folder" => self.issue(json!({"op":"add","path":self.fields.get("folder",cx)}), cx),
             "answer" => {
                 let answer = self.fields.get("answer", cx);

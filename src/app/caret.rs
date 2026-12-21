@@ -16,7 +16,14 @@ const RISE: f32 = 1035.;
 
 /// Reads the focused field's caret from this frame's layout; `None` while it
 /// has a selection.
-pub(super) type Probe = Box<dyn Fn(&App) -> Option<Bounds<Pixels>>>;
+pub(super) type Probe = Box<dyn Fn(&App) -> Option<Placement>>;
+
+pub(super) struct Placement {
+    pub cursor: Bounds<Pixels>,
+    /// Window position of the document's origin, including this frame's scroll.
+    pub origin: Point<Pixels>,
+    pub clip: Option<Bounds<Pixels>>,
+}
 
 pub(super) struct Caret {
     owner: Cell<Option<EntityId>>,
@@ -78,8 +85,16 @@ impl Caret {
             CYCLE_MS - phase + FADE
         }
     }
-    fn paint(&self, owner: EntityId, target: Bounds<Pixels>, window: &mut Window) {
-        let now = Instant::now();
+    fn position(
+        &self,
+        owner: EntityId,
+        placement: Placement,
+        now: Instant,
+    ) -> (Bounds<Pixels>, bool) {
+        // Interpolate only movement through the document. Wheel deltas, window
+        // layout and autoscrolling apply equally to both ends of a glide.
+        let mut target = placement.cursor;
+        target.origin -= placement.origin;
         if self.owner.get() != Some(owner) {
             // Arriving in a field: appear where the cursor is, without travelling.
             self.owner.set(Some(owner));
@@ -92,7 +107,13 @@ impl Caret {
             self.glide.set(now);
             self.moved.set(now);
         }
-        let (spot, gliding) = self.at(now);
+        let (mut spot, gliding) = self.at(now);
+        spot.origin += placement.origin;
+        (spot, gliding)
+    }
+    fn paint(&self, owner: EntityId, placement: Placement, window: &mut Window) {
+        let now = Instant::now();
+        let (spot, gliding) = self.position(owner, placement, now);
         let (opacity, fading) = blink(ms(self.moved.get(), now));
         if gliding || fading {
             window.request_animation_frame();
@@ -126,6 +147,42 @@ impl Caret {
             ),
             t < 1.,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bounds, Caret, Duration, EntityId, Instant, Placement, Point, point, px, size};
+
+    #[test]
+    fn scrolling_translates_an_in_flight_glide_without_restarting_it() {
+        let caret = Caret::default();
+        let owner = EntityId::from(1);
+        let now = Instant::now() + Duration::from_millis(200);
+        let place = |x, origin| Placement {
+            cursor: Bounds::new(point(px(x), px(250.)) + origin, size(px(2.), px(18.))),
+            origin,
+            clip: None,
+        };
+        let zero = Point::default();
+        let scroll = point(px(-30.), px(-93.));
+        caret.position(owner, place(100., zero), now);
+        caret.position(owner, place(260., zero), now);
+        let mid = now + Duration::from_millis(40);
+        let (before, moving) = caret.position(owner, place(260., zero), mid);
+        assert!(moving && before.origin.x > px(100.) && before.origin.x < px(260.));
+        let (after, moving) = caret.position(owner, place(260., scroll), mid);
+        assert!(moving);
+        assert_eq!(after.origin, before.origin + scroll);
+        let end = now + Duration::from_millis(121);
+        assert_eq!(
+            caret.position(owner, place(260., scroll), end),
+            (place(260., scroll).cursor, false)
+        );
+        assert_eq!(
+            caret.position(owner, place(260., zero), end),
+            (place(260., zero).cursor, false)
+        );
     }
 }
 
@@ -164,7 +221,15 @@ impl Torque {
                     // The scripted test window is never the active one.
                     let active = cfg!(feature = "driver") || window.is_window_active();
                     if let Some(target) = target.filter(|_| active) {
-                        caret.paint(owner, target, window)
+                        if let Some(bounds) = target.clip {
+                            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                caret.paint(owner, target, window)
+                            });
+                        } else {
+                            caret.paint(owner, target, window);
+                        }
+                    } else {
+                        caret.owner.set(None);
                     }
                 },
             )

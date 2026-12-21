@@ -49,7 +49,10 @@ impl Fields {
             ("url", "http://localhost:3000"),
             ("type", "Type in the preview"),
             ("cards", "Find a card"),
-            ("folder", "Path to a Git repository"),
+            ("folder", "Path to a project folder"),
+            ("projectName", "Project name"),
+            ("projectParent", "Default · ~/Projects"),
+            ("publishName", "Repository name"),
         ] {
             let field = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -64,7 +67,14 @@ impl Fields {
                         this.search_context(&this.fields.get(key, cx), cx);
                         cx.notify();
                     }
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::Change => {
+                        if matches!(key, "projectName" | "projectParent")
+                            && let Some(setup) = &mut this.setup
+                        {
+                            setup.error.clear();
+                        }
+                        cx.notify()
+                    }
                     InputEvent::PressEnter { .. } => this.submit_field(key, window, cx),
                     _ => {}
                 },
@@ -172,7 +182,11 @@ impl Fields {
                                 .is_empty()
                                 .then(|| state.prepaint_caret_geometry())
                                 .flatten()
-                                .map(|geometry| geometry.cursor_bounds())
+                                .map(|geometry| caret::Placement {
+                                    cursor: geometry.cursor_bounds(),
+                                    origin: geometry.input_bounds().origin + state.scroll_offset(),
+                                    clip: None,
+                                })
                         }),
                     ));
                 }

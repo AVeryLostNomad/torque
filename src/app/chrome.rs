@@ -57,7 +57,7 @@ impl Torque {
         let mut result = self
             .projects
             .iter()
-            .filter(|p| p.listed() && self.matches(p, &query))
+            .filter(|p| self.show_project(p) && self.matches(p, &query))
             .collect::<Vec<_>>();
         let recent = |p: &Project| self.chats(&p.id).first().map_or(0, |t| t.at);
         let name = |p: &Project| p.title().to_lowercase();
@@ -79,7 +79,7 @@ impl Torque {
         let mut groups = self
             .projects
             .iter()
-            .filter(|p| p.listed() && !p.group.is_empty())
+            .filter(|p| self.show_project(p) && !p.group.is_empty())
             .map(|p| p.group.as_str())
             .collect::<Vec<_>>();
         groups.sort_unstable();
@@ -214,7 +214,7 @@ impl Torque {
             }))
             .child(eyebrow("Add a project").px(px(9.)).pt(px(6.)))
             .child(
-                option("add-folder", "Open a Git folder…", "folder-open", false)
+                option("add-folder", "Open a folder…", "folder-open", false)
                     .child(kbd(if cfg!(target_os = "macos") {
                         "⌘O"
                     } else {
@@ -828,19 +828,21 @@ impl Torque {
                     .gap(px(10.))
                     .child(
                         dim(if empty {
-                            "Add a project with + to start. Pick a GitHub repository or open any Git folder."
+                            "Start a new project, open a folder or choose a repository on GitHub."
                         } else {
                             "Nothing matches that search."
                         })
                         .line_height(px(18.)),
                     )
                     .when(!empty, |el| {
-                        el.child(button("clear-search", "Clear search", "x").on_click(
-                            cx.listener(|this, _, w, cx| {
-                                this.fields.set("search", "", w, cx);
-                                cx.notify()
-                            }),
-                        ))
+                        el.child(
+                            button("clear-search", "Clear search", "x").on_click(cx.listener(
+                                |this, _, w, cx| {
+                                    this.fields.set("search", "", w, cx);
+                                    cx.notify()
+                                },
+                            )),
+                        )
                     }),
             );
         }
@@ -952,6 +954,11 @@ impl Torque {
                     .child(eyebrow("Projects"))
                     .child(space())
                     .child(
+                        icon_button("new-project", "New Project", "plus")
+                            .size(px(28.))
+                            .on_click(cx.listener(|this, _, w, cx| this.new_project(w, cx))),
+                    )
+                    .child(
                         icon_button("sort-projects", "Sort projects", "arrow-up-down")
                             .size(px(28.))
                             .when(self.popup == Popup::Sort, |el| el.text_color(rgb(ACCENT)))
@@ -960,12 +967,16 @@ impl Torque {
                             })),
                     )
                     .child(
-                        icon_button("add-project", "Add a project", "plus")
-                            .size(px(28.))
-                            .when(self.popup == Popup::Add, |el| el.text_color(rgb(ACCENT)))
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.toggle_menu(Popup::Add, String::new(), w, cx)
-                            })),
+                        icon_button(
+                            "add-project",
+                            "Open a folder or add from GitHub",
+                            "folder-open",
+                        )
+                        .size(px(28.))
+                        .when(self.popup == Popup::Add, |el| el.text_color(rgb(ACCENT)))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.toggle_menu(Popup::Add, String::new(), w, cx)
+                        })),
                     ),
             )
             .child(list)
@@ -1278,13 +1289,20 @@ impl Torque {
             .child(rule().w(px(34.)).my(px(4.)))
             .child(tiles)
             .child(
-                icon_button("rail-add", "Add a project", "plus").on_click(cx.listener(
-                    |this, _, w, cx| {
-                        this.update_prefs(|prefs| prefs.slim = false, cx);
-                        this.open_panel(Panel::Closed, w, cx);
-                        this.toggle_menu(Popup::Add, String::new(), w, cx)
-                    },
-                )),
+                icon_button("rail-new-project", "New Project", "plus")
+                    .on_click(cx.listener(|this, _, w, cx| this.new_project(w, cx))),
+            )
+            .child(
+                icon_button(
+                    "rail-add",
+                    "Open a folder or add from GitHub",
+                    "folder-open",
+                )
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.update_prefs(|prefs| prefs.slim = false, cx);
+                    this.open_panel(Panel::Closed, w, cx);
+                    this.toggle_menu(Popup::Add, String::new(), w, cx)
+                })),
             )
             .child(
                 icon_button("rail-search", "Search projects and chats", "search").on_click(
@@ -1382,7 +1400,7 @@ impl Torque {
         if self.shown_switch == Popup::Projects {
             self.projects
                 .iter()
-                .filter(|p| p.listed() && (matches(&p.name) || matches(&p.group)))
+                .filter(|p| self.show_project(p) && (matches(&p.name) || matches(&p.group)))
                 .map(|p| {
                     (
                         p.id.clone(),
@@ -1621,6 +1639,15 @@ impl Torque {
                         ),
                 );
             }
+            if p.local && !tiny && (git.is_none() || !compact) {
+                left = left.child(
+                    self.sync_action("header-sync", p, cx)
+                        .h(px(27.))
+                        .px(px(9.))
+                        .text_size(px(12.))
+                        .text_color(rgb(CYAN)),
+                );
+            }
             if self.readonly() {
                 left = left.child(kbd("read only"))
             }
@@ -1668,6 +1695,20 @@ impl Torque {
                         .px(px(9.))
                         .gap(px(4.))
                         .child(dim(count.to_string()).text_color(rgb(MINT)));
+                }
+                if p == Panel::Source
+                    && let Some(git) = self.git.data.as_ref().filter(|g| !g.incoming.is_empty())
+                {
+                    let badge = if git.incoming.len() == 1 {
+                        format!("↓{}", git.incoming[0].behind)
+                    } else {
+                        "↓".to_string()
+                    };
+                    tool = tool
+                        .w_auto()
+                        .px(px(8.))
+                        .gap(px(4.))
+                        .child(dim(badge).text_color(rgb(CYAN)));
                 }
                 tools = tools.child(tool);
             }
@@ -1736,7 +1777,7 @@ impl Torque {
                 label(if loaded {
                     "Choose a conversation in the sidebar, or add another project."
                 } else {
-                    "Open any Git folder on this device, or connect GitHub and add a repository without cloning it first."
+                    "Start with an empty folder, open your own, or connect GitHub to work on a repository."
                 })
                 .text_size(px(15.))
                 .line_height(px(23.))
@@ -1748,7 +1789,13 @@ impl Torque {
                     .gap(px(10.))
                     .flex_wrap()
                     .child(
-                        primary("open-folder", "Open folder", "folder-open")
+                        primary("welcome-new-project", "New Project", "plus")
+                            .h(px(40.))
+                            .px(px(18.))
+                            .on_click(cx.listener(|this, _, w, cx| this.new_project(w, cx))),
+                    )
+                    .child(
+                        button("open-folder", "Open folder", "folder-open")
                             .h(px(40.))
                             .px(px(18.))
                             .on_click(cx.listener(|this, _, w, cx| this.choose_path("add", w, cx))),
@@ -1806,6 +1853,9 @@ impl Torque {
                         ),
                     ),
             ));
+        }
+        if let Some(dialog) = self.setup_dialog(cx) {
+            return Some(dialog);
         }
         if self.confirm.is_none() && self.changelog.open {
             return Some(("changelog".into(), self.changelog_dialog(cx)));
@@ -2019,15 +2069,21 @@ impl Torque {
     /// Whether a press landed on the conversation rather than on the header,
     /// the sidebar or something floating: only that puts a drawer away. The
     /// header's buttons open and close drawers themselves.
-    fn outside(&self, ev: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
+    fn outside(&self, ev: &MouseDownEvent) -> bool {
         ev.position.x.as_f32() > self.edge
             && ev.position.y.as_f32() > TOP + GAP
             && self.popup == Popup::None
             && !self.on_prompt_popover(ev.position)
             && self.zoom.is_none()
-            && self.dialog(cx).is_none()
+            && self.fatal.is_none()
+            && self.setup.is_none()
+            && self.confirm.is_none()
+            && !self.changelog.open
     }
     fn escape(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.setup.is_some() {
+            return self.cancel_setup(w, cx);
+        }
         if self.zoom.take().is_some() || self.confirm.take().is_some() {
             cx.notify();
             return;
@@ -2203,7 +2259,7 @@ impl Render for Torque {
                         .bottom(px(dock_track - dock_height - GAP))
                         .opacity((dock_track / dock_height).clamp(0., 1.))
                         .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, w, cx| {
-                            if this.dock && this.outside(ev, cx) {
+                            if this.dock && this.outside(ev) {
                                 this.toggle_dock(w, cx)
                             }
                         }))
@@ -2302,7 +2358,7 @@ impl Render for Torque {
                     .right(px(panel_track - self.panel_width))
                     .opacity((panel_track / self.panel_width.max(1.)).clamp(0., 1.))
                     .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, w, cx| {
-                        if this.panel != Panel::Closed && this.outside(ev, cx) {
+                        if this.panel != Panel::Closed && this.outside(ev) {
                             this.open_panel(Panel::Closed, w, cx)
                         }
                     }))
@@ -2362,7 +2418,7 @@ impl Render for Torque {
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
                 let key = ev.keystroke.key.as_str();
                 if key == "escape" {
-                    if this.file_escape(w, cx) {
+                    if this.setup.is_none() && this.file_escape(w, cx) {
                         return;
                     }
                     this.escape(w, cx);

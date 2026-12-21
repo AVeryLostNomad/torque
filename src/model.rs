@@ -292,6 +292,8 @@ pub struct Project {
     // None: an accessible repository that was never placed in the sidebar.
     pub hidden: Option<bool>,
     pub local: bool,
+    /// The other view of the same folder: GitHub project or private local chats.
+    pub linked: String,
     pub repo: Option<Repo>,
 }
 impl Project {
@@ -305,6 +307,20 @@ impl Project {
     pub fn owner(&self) -> Option<&str> {
         self.name.rsplit_once('/').map(|(owner, _)| owner)
     }
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SyncReview {
+    pub project: String,
+    pub key: String,
+    pub root: String,
+    pub branch: String,
+    pub head: String,
+    pub files: Vec<String>,
+    pub excluded: Vec<String>,
+    pub existing: String,
+    pub private: bool,
+    pub retry: String,
 }
 #[derive(Deserialize, Default, Clone)]
 #[serde(default, rename_all = "camelCase")]
@@ -394,6 +410,25 @@ pub struct Git {
     pub pr: String,
     pub changes: Vec<Change>,
     pub commits: Vec<Commit>,
+    pub incoming: Vec<Incoming>,
+    pub fetching: bool,
+    pub checked: i64,
+    #[serde(rename = "fetchError")]
+    pub fetch_error: String,
+}
+#[derive(Deserialize, PartialEq)]
+pub struct Incoming {
+    pub source: String,
+    pub tip: String,
+    pub remote: bool,
+    pub ahead: u32,
+    pub behind: u32,
+    pub commits: Vec<IncomingCommit>,
+}
+#[derive(Deserialize, PartialEq)]
+pub struct IncomingCommit {
+    pub id: String,
+    pub subject: String,
 }
 #[derive(Deserialize, PartialEq)]
 pub struct Commit {
@@ -537,6 +572,12 @@ pub struct Runnable {
     pub detail: String,
     pub suggested: bool,
 }
+#[derive(Deserialize)]
+pub struct FileMember {
+    pub label: String,
+    pub kind: String,
+    pub detail: Option<String>,
+}
 pub struct Job {
     pub id: String,
     pub cwd: String,
@@ -586,6 +627,18 @@ pub enum Event {
     },
     Projects {
         projects: Vec<Project>,
+    },
+    ProjectReady {
+        project: String,
+    },
+    SyncReview {
+        #[serde(flatten)]
+        review: SyncReview,
+    },
+    SyncNeeded {
+        project: String,
+        device: String,
+        source: Option<String>,
     },
     Threads {
         project: String,
@@ -645,6 +698,10 @@ pub enum Event {
         conflict: bool,
         #[serde(default)]
         error: String,
+    },
+    FileMembers {
+        id: String,
+        items: Vec<FileMember>,
     },
     FileSuggestion {
         id: String,

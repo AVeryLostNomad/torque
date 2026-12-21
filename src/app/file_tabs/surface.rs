@@ -1,7 +1,7 @@
 use super::*;
 use gpui::component::{
     Sizable,
-    input::{Editor, GutterStyle},
+    input::{Editor, GutterStyle, IndentInline},
     tooltip::Tooltip,
 };
 
@@ -96,10 +96,15 @@ impl Torque {
                 }
                 let geometry = state.prepaint_caret_geometry()?;
                 let cursor = geometry.cursor_bounds();
-                geometry
-                    .input_bounds()
-                    .contains(&cursor.center())
-                    .then_some(cursor)
+                let mut bounds = geometry.input_bounds();
+                let gutter = state.line_number_width().min(bounds.size.width);
+                bounds.origin.x += gutter;
+                bounds.size.width -= gutter;
+                bounds.contains(&cursor.center()).then(|| caret::Placement {
+                    cursor,
+                    origin: bounds.origin + state.scroll_offset(),
+                    clip: Some(bounds),
+                })
             }),
         ))
     }
@@ -232,6 +237,14 @@ impl Torque {
             .overflow_hidden()
             .track_focus(&tab.scope)
             .key_context("FileEditor")
+            .capture_action(cx.listener(|this, _: &IndentInline, w, cx| {
+                if this.accept_member(w, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowMembers, w, cx| {
+                this.suggest_members(None, w, cx);
+            }))
             .on_action(cx.listener(|this, _: &SaveFile, _, cx| this.save_file(false, cx)))
             .on_action(cx.listener(|this, _: &AskFile, w, cx| this.start_file_ask(w, cx)))
             .on_action(cx.listener(|this, _: &CloseFile, w, cx| {
@@ -363,10 +376,19 @@ impl Torque {
                     }));
                 let viewer = if *actual {
                     viewer.overflow_scroll().child(
-                        image
+                        div()
+                            .flex()
                             .flex_shrink_0()
-                            .w(px(photo.width as f32))
-                            .h(px(photo.height as f32)),
+                            .min_w_full()
+                            .min_h_full()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                image
+                                    .flex_shrink_0()
+                                    .w(px(photo.width as f32))
+                                    .h(px(photo.height as f32)),
+                            ),
                     )
                 } else {
                     viewer
@@ -378,9 +400,11 @@ impl Torque {
                 } else {
                     "Click for actual size"
                 };
-                panel.child(viewer).child(
-                    band().child(dim(format!("{} × {} · {hint}", photo.width, photo.height))),
-                )
+                panel
+                    .child(viewer.role(Role::Button).aria_label(hint).test_support())
+                    .child(
+                        band().child(dim(format!("{} × {} · {hint}", photo.width, photo.height))),
+                    )
             }
             Body::Note(text) => panel.child(
                 col()
@@ -475,7 +499,7 @@ impl Torque {
         } else {
             let on = self.prefs().file_completions;
             let hint = if on {
-                "Completions on · Tab accepts, Esc dismisses"
+                "AI completions on · Tab accepts, Esc dismisses"
             } else {
                 "Enable AI completions · sends nearby code to the assist model"
             };
@@ -541,11 +565,25 @@ impl Torque {
             })
             .child(space())
             .when(
-                self.prefs().file_completions
-                    && !tab.guarded
-                    && !tab.version.is_empty()
-                    && width > 470.,
-                |el| el.child("Tab accept · Esc dismiss"),
+                width > 470. && !tab.version.is_empty() && !self.readonly(),
+                |el| {
+                    if self
+                        .file_tabs
+                        .members
+                        .as_ref()
+                        .is_some_and(members::Session::pending)
+                    {
+                        el.child("Looking up members…")
+                    } else if state.completion_menu_state().open
+                        || self.prefs().file_completions && !tab.guarded
+                    {
+                        el.child("Tab accept · Esc dismiss")
+                    } else if members::family(tab).is_some() {
+                        el.child("Members  Ctrl+Space")
+                    } else {
+                        el
+                    }
+                },
             )
             .when(width > 400., |el| el.child(format!("Find {FIND}")))
     }

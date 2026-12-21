@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs'
-import { delimiter, isAbsolute, join, relative, sep } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path'
 
 export const windows = process.platform === 'win32'
 export const name = windows ? 'Windows PowerShell' : 'Bash'
@@ -22,7 +22,7 @@ export function initial(cwd: string, home: string): State {
   const env: Record<string, string> = {
     PATH: [...paths].join(delimiter), HOME: home, TMPDIR: home, TMP: home, TEMP: home,
     LANG: 'en_US.UTF-8', TERM: 'dumb', NO_COLOR: '1', CI: '1', GIT_TERMINAL_PROMPT: '0',
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: windows ? 'NUL' : '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: windows ? 'NUL' : '/dev/null', GIT_CEILING_DIRECTORIES: dirname(cwd),
   }
   if (windows) Object.assign(env, {
     SystemRoot: system, WINDIR: system, ComSpec: join(system32, 'cmd.exe'),

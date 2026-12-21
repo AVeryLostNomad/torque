@@ -61,6 +61,11 @@ impl CompletionProvider for Suggestions {
         let (reply, receive) = async_channel::bounded(1);
         let sent = self.owner.update(cx, |this, cx| {
             if !this.prefs().file_completions
+                || this
+                    .file_tabs
+                    .members
+                    .as_ref()
+                    .is_some_and(members::Session::pending)
                 || this.file_tabs.ask.is_some()
                 || this.file_tabs.confirm
                 || this.readonly()
@@ -103,7 +108,7 @@ impl CompletionProvider for Suggestions {
         })
     }
 
-    // No symbol menu: Torque offers only an inline continuation.
+    // The local member menu has its own edit lifecycle, independent of AI.
     fn is_completion_trigger(&self, _: usize, _: &str, _: &mut App) -> bool {
         false
     }
@@ -160,12 +165,21 @@ impl Torque {
         }
         let state = editor.read(cx);
         let cursor = state.cursor();
+        let left_members = self
+            .file_tabs
+            .members
+            .as_ref()
+            .is_some_and(|s| s.left(state, w, cx));
         if self.file_tabs.ghost.as_ref().is_some_and(|ghost| {
             ghost.offset != cursor
                 || ghost.reply.is_closed()
                 || !state.focus_handle(cx).is_focused(w)
         }) {
             self.cancel_ghost(cx);
+        }
+        if left_members {
+            self.dismiss_members(cx);
+            cx.notify();
         }
         if self.file_tabs.cursor != cursor {
             self.file_tabs.cursor = cursor;
@@ -180,6 +194,11 @@ impl Torque {
     }
 
     pub(super) fn cancel_file_assist(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_members(cx);
+        self.cancel_file_ai(cx);
+    }
+
+    pub(super) fn cancel_file_ai(&mut self, cx: &mut Context<Self>) {
         self.cancel_ghost(cx);
         if let Some(ask) = self.file_tabs.ask.take()
             && let Some(id) = ask.waiting
@@ -209,6 +228,7 @@ impl Torque {
             s.close_search(cx);
             s.set_selected_range_with_direction(range.clone(), s.is_selection_reversed(), cx);
         });
+        self.dismiss_members(cx);
         self.cancel_ghost(cx);
         self.file_tabs.confirm = false;
         self.file_tabs.ask = Some(Ask {
@@ -361,6 +381,11 @@ impl Torque {
             cx.stop_propagation();
         } else if self.file_tabs.confirm {
             self.file_tabs.confirm = false;
+            cx.notify();
+            cx.stop_propagation();
+        } else if self.file_tabs.members.is_some() {
+            self.dismiss_members(cx);
+            self.cancel_ghost(cx);
             cx.notify();
             cx.stop_propagation();
         } else {

@@ -1,5 +1,4 @@
-import { lstat } from 'node:fs/promises'
-import { hasPrivateKey, local, sensitive, workingFile } from './git/files.ts'
+import { entryStat, hasPrivateKey, sensitive, workingFile } from './git/files.ts'
 import { MiB } from './git/process.ts'
 
 const imageName = /\.(?:png|jpe?g|gif|webp|bmp|tiff?)$/i
@@ -11,9 +10,9 @@ async function kind(cwd: string, path: unknown) {
   if (typeof path !== 'string' || path.length > 1024 || path.split('/').length > 64 || sensitive(path)) return
   try {
     // The Files panel's validation checks every component, including junctions.
-    const info = await lstat(await local(cwd, path))
-    if (info.isDirectory()) return 'dir'
-    if (info.isFile()) return imageName.test(path) ? 'image' : 'file'
+    const info = await entryStat(cwd, path)
+    if (info?.isDirectory()) return 'dir'
+    if (info?.isFile()) return imageName.test(path) ? 'image' : 'file'
   } catch {
     // Missing, unreadable and unsafe names in a log are simply not links.
   }

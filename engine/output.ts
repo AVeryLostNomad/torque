@@ -1,3 +1,4 @@
+import { dirname } from 'node:path'
 import { id, type Frame } from './protocol.ts'
 import type { Broadcast, Mesh } from './mesh.ts'
 import type { Room } from './room.ts'
@@ -182,7 +183,7 @@ export class Outputs {
       if (thread) this.detect(room, thread, cwd, job.output.slice(-1024))
     }
     const done = actions
-      .run(source, cwd, output, signal, options.shell)
+      .run(source, cwd, output, signal, options.shell, { GIT_CEILING_DIRECTORIES: dirname(cwd) }, { root: cwd })
       .then(
         (code) => code,
         (err) => {

@@ -167,10 +167,12 @@ impl Torque {
             card = card.child(unfold(
                 SharedString::from(format!("runner-fold-{key}")),
                 menu,
-                col()
-                    .px(px(6.))
-                    .pb(px(6.))
-                    .child(self.runner_menu(&key, &device, cx)),
+                col().px(px(6.)).pb(px(6.)).child(self.runner_menu(
+                    &key,
+                    &device,
+                    Some(source),
+                    cx,
+                )),
             ));
         }
         card = card.child(rule()).child(

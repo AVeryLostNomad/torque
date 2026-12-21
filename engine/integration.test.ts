@@ -60,10 +60,10 @@ function earlier(fetch: (req: Request) => Response | Promise<Response>) {
     return fetch(new Request(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(call) }))
   }
 }
-function hub(old = false) {
+function hub(old = false, members = directory) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'torque-integration-')))
   const store = new Store(join(root, 'hub.sqlite'), randomBytes(32))
-  const api = service(new Ledger(store), directory, new Set())
+  const api = service(new Ledger(store), members, new Set())
   const fetch = old ? earlier(api.fetch) : api.fetch
   const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch, development: false })
   cleanup.push(async () => {
@@ -857,6 +857,31 @@ test('a question with options always goes to the person, never to the reviewer',
   expect(a.errors).toEqual([])
 }, 20_000)
 
+test('a newly enrolled project accepts its first remote command before the next catalog pulse', async () => {
+  const repos = [repo]
+  const { root, url } = hub(false, { ...directory, repos: async () => repos })
+  const { right } = clones(root)
+  const a = await session(root, url, 'Laptop')
+  const b = await session(root, url, 'Studio')
+  await until(() => a.mesh.devices.length === 2, 'target machine')
+  const added = { ...repo, id: 32, fullName: 'north/new-project' }
+  repos.push(added)
+  await a.mesh.refresh()
+  const room = a.mesh.room('gh-32')
+  expect(b.mesh.catalog.some((p) => p.id === room.project.id)).toBe(false)
+  // The target has a checkout on disk but its open session predates enrollment.
+  b.mesh.profile.store.put(b.mesh.workspace(room.project), 'root', right)
+  const result = await a.mesh.ask<{ output: string; code: number }>(room, b.hardware.id, 'script', {
+    thread: '',
+    job: id(),
+    source: 'cat note',
+  })
+  expect(result.code).toBe(0)
+  expect(result.output.trim()).toBe('base')
+  expect(b.mesh.room(room.project.id).project.repo?.fullName).toBe(added.fullName)
+  expect(b.mesh.active?.project.id).toBe(project)
+}, 10_000)
+
 test('a script runs on the chosen device, in its checkout of the conversation, and reports back as a job', async () => {
   const { root, url } = hub()
   const { left, right } = clones(root)
@@ -1364,6 +1389,74 @@ test('a discarded conversation leaves the lists on every device and can never be
   expect(b.room.sorted.map((t) => t.id)).toEqual([kept.id])
   expect([...a.errors, ...b.errors]).toEqual([])
 }, 10_000)
+
+test('incoming pushes update only the selected conversation, including a stale base, with review before every merge', async () => {
+  const { root, url } = hub()
+  const { left: upstream, right: main } = clones(root)
+  const { room, trees, events } = await session(root, url, 'Laptop')
+  room.setPath(main, '')
+  const thread = await trees.create(room, 'torque/camera')
+  room.select(thread.id)
+  const cwd = room.path()
+  const original = git(main, 'rev-parse', 'HEAD')
+  const push = (file: string, value: string) => {
+    writeFileSync(join(upstream, file), value)
+    git(upstream, 'add', file)
+    git(upstream, 'commit', '-qm', value)
+    return git(upstream, 'rev-parse', 'HEAD')
+  }
+  const view = () => events.findLast(([event]) => event === 'git')?.[1].state as GitView
+  const offer = () => {
+    const { head, branch, incoming: [item] } = view()
+    return { cwd, thread: thread.id, head, branch, source: item.source, tip: item.tip, remote: item.remote }
+  }
+  const first = push('lighting', 'New lighting')
+  await trees.refresh(room, 'auto')
+  await until(() => !!view()?.checked || !!view()?.fetchError, 'background source control refresh')
+  expect(view().fetchError).toBe('')
+  expect(view().incoming).toEqual([{
+    source: 'origin/main', tip: first, remote: true, ahead: 0, behind: 1,
+    commits: [{ id: first, subject: 'New lighting' }],
+  }])
+  expect(git(cwd, 'rev-parse', 'HEAD')).toBe(original)
+  expect(git(main, 'rev-parse', 'main')).toBe(original)
+  const stale = offer()
+  const second = push('pan', 'Camera pan')
+  await expect(trees.update(room, stale)).rejects.toThrow('changed')
+  await trees.refresh(room)
+  expect(view().incoming[0]).toMatchObject({ tip: second, behind: 2 })
+  await expect(trees.update(room, { ...offer(), cwd: main })).rejects.toThrow('changed')
+  writeFileSync(join(cwd, 'note'), 'in progress')
+  await expect(trees.update(room, offer())).rejects.toThrow('Commit or stash')
+  expect(readFileSync(join(cwd, 'note'), 'utf8')).toBe('in progress')
+  git(cwd, 'restore', 'note')
+  await trees.update(room, offer())
+  expect(git(cwd, 'rev-parse', 'HEAD')).toBe(second)
+  expect(git(main, 'rev-parse', 'HEAD')).toBe(original)
+  expect(existsSync(join(main, 'pan'))).toBe(false)
+
+  writeFileSync(join(cwd, 'note'), 'keep this')
+  git(cwd, 'commit', '-qam', 'Own change')
+  const own = git(cwd, 'rev-parse', 'HEAD')
+  const third = push('move', 'Third push')
+  await trees.refresh(room, 'fetch')
+  expect(view().incoming[0]).toMatchObject({ ahead: 1, behind: 1 })
+  await trees.update(room, offer())
+  const merged = git(cwd, 'rev-parse', 'HEAD')
+  expect(git(cwd, 'log', '-1', '--format=%P')).toBe(`${own} ${third}`)
+  expect(git(upstream, 'rev-parse', 'HEAD')).toBe(third)
+  expect(git(main, 'rev-parse', 'HEAD')).toBe(original)
+  await trees.refresh(room)
+  expect(view().incoming).toEqual([])
+
+  push('note', 'Conflicting change')
+  await trees.refresh(room, 'fetch')
+  await expect(trees.update(room, offer())).rejects.toThrow('conflicts')
+  expect(git(cwd, 'rev-parse', 'HEAD')).toBe(merged)
+  expect(git(cwd, 'status', '--porcelain')).toBe('')
+  expect(readFileSync(join(cwd, 'note'), 'utf8')).toBe('keep this')
+  expect(git(cwd, 'branch', '--show-current')).toBe('torque/camera')
+}, 15_000)
 
 test('only an editing turn gets a worktree; its changes are committed, merged into the project folder and released', async () => {
   const { root, url } = hub()

@@ -1,8 +1,7 @@
 import { watch, type FSWatcher } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import { jsonAnswer, type Assist } from './assist.ts'
-import { local, sensitive, versionAt, writeFile } from './git/files.ts'
-import { root } from './git/process.ts'
+import { local, projectRoot, sensitive, versionAt, writeFile } from './git/files.ts'
 import type { Broadcast } from './mesh.ts'
 
 // Use the terminal's conservative rule even for explicit questions. Also catch
@@ -49,7 +48,7 @@ export class OpenFiles {
   async watch(cwd: string, paths: string[]) {
     const generation = ++this.generation
     const wanted = new Map<string, Map<string, string>>()
-    const top = cwd && paths.length ? await root(cwd) : ''
+    const top = cwd && paths.length ? await projectRoot(cwd) : ''
     if (top) {
       for (const path of paths) {
         if (sensitive(path)) continue

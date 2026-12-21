@@ -1,7 +1,11 @@
 import { existsSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { mkdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, join, relative } from 'node:path'
+import { hasGit, projectRoot, validate } from './git/files.ts'
 import { profileKey } from './profile.ts'
 import * as git from './git/index.ts'
+import { Updates } from './git/updates.ts'
 import * as github from './github/index.ts'
 import { id, type Project, type Thread } from './protocol.ts'
 import type { GitView } from './types.ts'
@@ -25,9 +29,14 @@ const subject = (text: string) => [...text.trim().split(/\r?\n/, 1)[0]].slice(0,
 export class Worktrees {
   readonly env: Environments
   private cloning = new Map<string, Promise<string>>()
+  private updates?: Updates
+  private revision = 0
+  private published = 0
+  private closed = false
   constructor(
     private mesh: Mesh,
-    private send: Broadcast
+    private send: Broadcast,
+    private offline = false
   ) {
     this.env = new Environments(send, mesh.actor.user.login)
   }
@@ -60,30 +69,64 @@ export class Worktrees {
     })
     return room.root
   }
-  // Open a local folder: as the main checkout of the GitHub project it was
-  // cloned from when this account can see it, else as a local project.
+  plain(room: Room, thread = room.selected) {
+    const path = room.path(thread)
+    return !!path && !hasGit(path)
+  }
+  private register(root: string): Project {
+    const project: Project = {
+      id: `local-${profileKey(root)}`,
+      name: basename(root),
+      role: 'owner',
+      local: true,
+    }
+    this.mesh.addLocal(project, root)
+    return project
+  }
+  async createProject(name: string, parent?: string): Promise<Project> {
+    const normalized = name.normalize('NFKC')
+    if (!normalized.trim() || /[<>"|?*\/\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(normalized))
+      throw Error('Enter a single folder name without control characters or reserved symbols.')
+    if (Buffer.byteLength(name) > 255) throw Error('Choose a shorter project folder name.')
+    if (/^(?:\.hg|\.svn|\.bzr|conin\$|conout\$)$/i.test(normalized)) throw Error('That folder name is reserved.')
+    try {
+      validate(name)
+    } catch {
+      throw Error('Choose a folder name without traversal, reserved names, trailing dots or spaces, or Git metadata.')
+    }
+    const projects = parent ?? join(homedir(), 'Projects')
+    if (parent === undefined) await mkdir(projects, { recursive: true })
+    const folder = join(await projectRoot(projects), name)
+    // An exclusive mkdir also refuses an existing empty folder or dangling link.
+    try {
+      await mkdir(folder)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+        throw Error(`“${name}” already exists here. Open the existing folder or choose a different name.`)
+      throw error
+    }
+    return this.register(await projectRoot(folder))
+  }
+  // Only the chosen folder's own checkout can match a GitHub project.
   async add(path: string) {
-    const state = await git.state(path)
+    const root = await projectRoot(path)
+    if (!basename(root)) throw Error('Choose a project folder, not a drive root.')
+    if (!hasGit(root)) return this.register(root)
+    const state = await git.state(root)
+    if (relative(root, state.root)) throw Error('Choose the root folder of the Git checkout.')
     const remote = this.mesh.profile.settings.identity && state.remote?.toLowerCase()
     const shared = remote
       ? this.mesh.catalog.find((p) => !p.local && p.repo?.fullName.toLowerCase() === remote)
       : undefined
-    if (shared) {
-      await this.attach(this.mesh.room(shared.id), state.root)
-      return shared
-    }
-    const project: Project = {
-      id: `local-${profileKey(state.root)}`,
-      name: basename(state.root),
-      role: 'owner',
-      local: true,
-    }
-    this.mesh.addLocal(project, state.root)
-    return project
+    if (!shared) return this.register(state.root)
+    await this.attach(this.mesh.room(shared.id), state.root)
+    return shared
   }
   async link(room: Room, path: string) {
-    const info = await git.state(path)
-    if (!room.project.repo || info.remote?.toLowerCase() !== room.project.repo.fullName.toLowerCase())
+    const root = await projectRoot(path)
+    if (!hasGit(root)) throw Error('Choose the root folder of a Git checkout.')
+    const info = await git.state(root)
+    if (relative(root, info.root) || !room.project.repo || info.remote?.toLowerCase() !== room.project.repo.fullName.toLowerCase())
       throw Error('Choose a checkout of this GitHub repository.')
     await this.attach(room, info.root)
   }
@@ -96,13 +139,13 @@ export class Worktrees {
   private async base(room: Room, path: string, branch: string) {
     const fallback = room.project.repo?.defaultBranch || ''
     if (path === room.root) return branch === fallback ? '' : fallback
-    return this.info(room, path)?.base || (room.root && (await git.current(room.root))) || fallback
+    return this.info(room, path)?.base || (hasGit(room.root) && (await git.current(room.root))) || fallback
   }
-  private async view(room: Room, path: string): Promise<GitView> {
+  private async view(room: Room, path: string) {
     const state = await git.state(path)
     const info = this.info(room, path)
     const base = await this.base(room, path, state.branch)
-    const log = state.head ? await git.history(state.root, base) : { ahead: 0, behind: 0, commits: [] }
+    const log = state.head ? await git.history(state.root, base) : { ahead: 0, behind: 0, commits: [], localTip: '' }
     return {
       ...state,
       remote: state.remote || '',
@@ -112,10 +155,74 @@ export class Worktrees {
       ...log,
     }
   }
-  async refresh(room: Room) {
+  private access(room: Room) {
+    return { repo: room.project.repo?.fullName, token: this.token, offline: this.offline }
+  }
+  close() {
+    this.closed = true
+    this.updates?.close()
+  }
+  async refresh(room: Room, check: 'local' | 'auto' | 'fetch' = 'local'): Promise<void> {
+    if (this.closed || room !== this.mesh.active) return
     const path = this.located(room)
-    const state = path ? await this.view(room, path) : null
-    if (room === this.mesh.active && path === room.path()) this.send('git', { project: room.project.id, state })
+    const project = room.project.id
+    const revision = ++this.revision
+    // A poll and an agent finishing can overlap. A newer *published* view
+    // supersedes ours; a pending request does not satisfy this caller.
+    const current = () => !this.closed && revision > this.published && room === this.mesh.active && path === room.path()
+    const snapshot = path && hasGit(path) ? await this.view(room, path) : null
+    if (!current()) return
+    if (!snapshot) {
+      this.updates?.close()
+      this.updates = undefined
+      this.published = revision
+      this.send('git', { project, state: null })
+      return
+    }
+    const { localTip, ...state } = snapshot
+    if (this.updates?.cwd !== path || this.updates.branch !== state.branch || this.updates.base !== state.base) {
+      this.updates?.close()
+      this.updates = new Updates(path, state.branch, state.base)
+    }
+    const updates = this.updates
+    const { checked, error: fetchError } = updates
+    const comparison = await updates.incoming(state.head, state.own ? localTip : '')
+    if (!current() || this.updates !== updates) return
+    this.published = revision
+    const task = state.head && check !== 'local' && updates.check(this.access(room), check === 'fetch')
+    this.send('git', { project, state: {
+      ...state, ...comparison, fetching: !!updates.pending, checked, fetchError,
+    } satisfies GitView })
+    if (!task) return
+    // Publish local status immediately. A network round trip must not block
+    // switching conversations or the next five-second working-copy refresh.
+    const finish = task.then(() => {
+      if (this.updates === updates && path === room.path()) return this.refresh(room)
+    })
+    if (check === 'fetch') return finish
+    void finish.catch(error => {
+      if (this.updates === updates && !this.closed && room === this.mesh.active)
+        this.send('error', { message: (error as Error).message })
+    })
+  }
+  async update(room: Room, expected: { cwd: string; thread: string; branch: string; head: string; source: string; tip: string; remote: boolean }) {
+    const updates = this.updates
+    const { cwd, thread, branch, head, source, tip, remote } = expected
+    const selected = () => !this.closed && room === this.mesh.active && room.selected === thread &&
+      room.path() === cwd && this.updates === updates && room.project.role !== 'viewer'
+    const changed = 'The checkout or incoming commits changed. Review them again before updating.'
+    if (!selected() || !updates || updates.cwd !== cwd || updates.branch !== branch || !hasGit(cwd)) throw Error(changed)
+    if (remote) await updates.check(this.access(room), true)
+    if (!selected()) throw Error(changed)
+    const state = await this.view(room, cwd)
+    if (state.head !== head || state.branch !== branch || state.base !== updates.base) throw Error(changed)
+    const { incoming } = await updates.incoming(head, state.own ? state.localTip : '')
+    const update = incoming.find(item => item.source === source && item.tip === tip && item.remote === remote)
+    if (!selected() || !update) throw Error(updates.error || changed)
+    if (room.thread && room.messages.get(room.thread.head)?.state === 'running')
+      throw Error('Wait for this turn to finish before updating.')
+    await git.mergeIncoming(cwd, branch, head, update, this.author)
+    this.send('notice', { message: `Updated ${branch} from ${source}.` })
   }
   private async clone(room: Room) {
     if (!room.project.repo) throw Error('Choose an existing Git project first.')
@@ -146,6 +253,11 @@ export class Worktrees {
     this.cloning.set(key, task)
     return task
   }
+  async checkout(room: Room, thread = room.selected) {
+    const cwd = await this.ensure(room, thread)
+    if (!hasGit(cwd)) throw Error('This action needs Git. Initialize it in Source control or set up sync.')
+    return cwd
+  }
   async prepare(room: Room, thread: string) {
     const cwd = await this.ensure(room, thread)
     await this.env.sync(room, cwd)
@@ -155,7 +267,7 @@ export class Worktrees {
   // on first use from the commit the project folder is on. Reading, planning
   // and browsing stay in the project folder and never reach this.
   async acquire(room: Room, thread: string) {
-    if (thread && this.located(room, thread) === room.root) {
+    if (thread && this.located(room, thread) === room.root && !this.plain(room, '')) {
       const main = await git.state(await this.ensure(room, ''))
       // A repository without commits has nothing to branch from.
       if (main.head) {
@@ -180,13 +292,13 @@ export class Worktrees {
   // Every finished turn in a worktree Torque gave a branch becomes one commit.
   // Handoff worktrees keep their separate index and working layers instead.
   async commitTurn(room: Room, cwd: string, prompt: string) {
-    if (cwd === room.root || !this.info(room, cwd)) return
+    if (cwd === room.root || !this.info(room, cwd) || !hasGit(cwd)) return
     const made = await git.commitAll(cwd, subject(prompt), this.author)
     if (made) return `Committed ${made.id.slice(0, 7)} · ${made.files} file${made.files === 1 ? '' : 's'}`
   }
   async commit(room: Room, message: string) {
     if (!message.trim()) throw Error('Enter a commit message.')
-    if (!(await git.commitAll(await this.ensure(room), message, this.author, false)))
+    if (!(await git.commitAll(await this.checkout(room), message, this.author, false)))
       throw Error('There is nothing to commit.')
   }
   // A restored handoff worktree is detached until its work is published.
@@ -199,8 +311,9 @@ export class Worktrees {
     return branch
   }
   async merge(room: Room) {
-    const cwd = await this.ensure(room)
+    const cwd = await this.checkout(room)
     if (cwd === room.root) throw Error('This conversation works in the project folder: there is nothing to merge.')
+    if (!hasGit(room.root)) throw Error('The project checkout is missing.')
     await git.commitAll(cwd, subject(room.thread?.title || ''), this.author)
     const branch = await this.branch(room, cwd)
     const base = await this.base(room, cwd, branch)
@@ -213,7 +326,7 @@ export class Worktrees {
   async pullRequest(room: Room, title: string) {
     const token = this.token
     if (!token) throw Error('Sign in to GitHub to open a pull request.')
-    const cwd = await this.ensure(room)
+    const cwd = await this.checkout(room)
     const state = await git.state(cwd)
     if (!state.remote) throw Error('A pull request needs a GitHub origin.')
     const own = cwd !== room.root
@@ -236,6 +349,7 @@ export class Worktrees {
     if (!path || [...room.threads.values()].some((t) => !t.deleted && room.bound(t.id) === path)) return
     if (existsSync(path)) {
       try {
+        if (!hasGit(room.root)) throw Error('The project checkout is missing.')
         await git.removeTree(room.root, path)
       } catch {
         this.send('notice', { message: `Kept the conversation's worktree, which has uncommitted changes: ${path}` })
@@ -287,7 +401,8 @@ export class Worktrees {
     options: { base?: string; origin?: Thread; card?: string; title?: string } = {}
   ) {
     const { origin, base, card, title } = options
-    const cwd = await this.ensure(room, origin?.id || '')
+    const cwd = await this.checkout(room, origin?.id || '')
+    if (cwd !== room.root && !hasGit(room.root)) throw Error('The project checkout is missing.')
     // Resolve and validate the branch before publishing a conversation.
     const path = await git.createTree(cwd, branch, this.destination(room, branch), base)
     const thread = await room.create((title || branch).slice(0, 160), origin?.head, origin?.id, card)
@@ -297,8 +412,8 @@ export class Worktrees {
     return thread
   }
   async restore(room: Room, thread: string, data: git.Snapshot) {
-    await this.ensure(room, '')
-    const path = await git.restore(room.root, this.destination(room, 'handoff'), data, this.token)
+    const root = await this.checkout(room, '')
+    const path = await git.restore(root, this.destination(room, 'handoff'), data, this.token)
     room.setPath(path, thread)
     await this.env.sync(room, path)
     return path

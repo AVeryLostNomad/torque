@@ -144,7 +144,11 @@ fn listen(
         {
             TextSelection::end(w, cx);
             cx.stop_propagation();
-            let _ = click.update(cx, |this, cx| this.follow(target, w, cx));
+            // Let the selectable Markdown view finish its click before moving focus.
+            let owner = click.clone();
+            w.defer(cx, move |w, cx| {
+                let _ = owner.update(cx, |this, cx| this.follow(target, w, cx));
+            });
         }
     });
     w.on_mouse_event(move |ev: &MouseMoveEvent, phase, w, cx| {

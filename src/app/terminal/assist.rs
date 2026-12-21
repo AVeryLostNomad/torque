@@ -483,7 +483,7 @@ impl Torque {
         }
     }
     /// The terminal was pointed at another device: the line means something else there.
-    pub(super) fn prompt_retargeted(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn prompt_retargeted(&mut self, cx: &mut Context<Self>) {
         let text = self.fields.script.read(cx).text().to_owned();
         self.suggest(cx);
         self.explain_later(text, cx);

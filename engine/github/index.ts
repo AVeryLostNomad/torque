@@ -1,3 +1,4 @@
+import type { Identity } from '../protocol.ts'
 import type { Member, Repo, Role } from '../types.ts'
 import { checkLogin, checkRepo, GitHubError, json, numericId, pages, rest } from './api.ts'
 
@@ -63,6 +64,50 @@ export async function repository(token: string, repo: string, signal?: AbortSign
     throw new Error('GitHub repository membership required')
   }
   return asRepo(row, access)
+}
+
+export function privateRepoName(owner: Identity, name: string) {
+  numericId(owner.id)
+  if (typeof name !== 'string' || !/^[a-zA-Z0-9._-]{1,100}$/.test(name) || /^(?:\.|\.\.)$|\.git$/i.test(name))
+    throw new Error('Use a GitHub name of 1–100 letters, numbers, dots, underscores or hyphens, without a .git suffix.')
+  return checkRepo(`${checkLogin(owner.login)}/${name}`)
+}
+
+async function ownedPrivate(response: Response, owner: Identity, fullName: string, expectedId?: number) {
+  const row = await json<Repository & { owner: Identity }>(response)
+  if (
+    row?.full_name !== fullName ||
+    row.owner?.id !== owner.id ||
+    row.owner.login !== owner.login ||
+    row.private !== true ||
+    row.visibility !== 'private' ||
+    (expectedId !== undefined && row.id !== expectedId)
+  ) throw new Error('GitHub did not confirm the same private repository and owner. No files were sent.')
+  return { ...asRepo(row, 'owner'), id: numericId(row.id) }
+}
+
+export async function createPrivateRepository(token: string, owner: Identity, name: string) {
+  const fullName = privateRepoName(owner, name)
+  let response: Response
+  try {
+    response = await rest(token, '/user/repos', undefined, {
+      method: 'POST',
+      data: { name, private: true, auto_init: false },
+    })
+  } catch (error) {
+    if (error instanceof GitHubError && error.status === 422)
+      throw new Error('GitHub could not create this repository. Choose a different name; existing repositories are never reused.')
+    throw error
+  }
+  if (response.status !== 201) throw new Error('GitHub did not confirm creation of a new repository.')
+  return ownedPrivate(response, owner, fullName)
+}
+
+export async function verifyPrivateRepository(token: string, owner: Identity, fullName: string, id: number) {
+  numericId(id)
+  if (privateRepoName(owner, checkRepo(fullName).split('/')[1]) !== fullName)
+    throw new Error('Sign in with the GitHub account that created this project.')
+  return ownedPrivate(await rest(token, `/repos/${fullName}`), owner, fullName, id)
 }
 
 export async function collaborators(token: string, repo: string, signal?: AbortSignal): Promise<Member[]> {

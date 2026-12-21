@@ -1,3 +1,5 @@
+import { dirname } from 'node:path'
+import { hasGit } from './git/files.ts'
 import type { Activity, Device, HarnessRequest, Inspection, Interaction, Picture, Provider } from './types.ts'
 import { z } from 'zod'
 import { ancestry, effort, id, identifier, level, provider, text, type Message, type Thread } from './protocol.ts'
@@ -256,7 +258,7 @@ export class Agents {
     }
     if (kind === 'snapshot') {
       if (!room.path(thread.id)) throw Error('The previous device has no checkout for this conversation.')
-      return snapshot(room.path(thread.id))
+      return snapshot(await this.trees.checkout(room, thread.id))
     }
     if (kind === 'run') {
       const m = room.messages.get(job.message)
@@ -281,6 +283,8 @@ export class Agents {
     if (turn.device !== me && (!this.mesh.online || room.project.local))
       throw Error('Device handoff requires a shared GitHub project.')
     const depth = turn.depth || 0
+    if ((depth || turn.isolate) && this.trees.plain(room, thread.id))
+      throw Error('Isolated subagents need a Git checkout. Set up sync first.')
     const previous = room.messages.get(thread.head)
     const begin = (recorded: string) =>
       room.write({
@@ -322,7 +326,7 @@ export class Agents {
       }
       if (depth || turn.isolate || holder !== turn.device) {
         if (holder === me) {
-          if (room.path(thread.id)) job.files = await snapshot(room.path(thread.id))
+          if (room.path(thread.id)) job.files = await snapshot(await this.trees.checkout(room, thread.id))
         } else if (turn.isolate)
           job.files = await this.mesh.ask<Snapshot>(room, holder, 'snapshot', { thread: thread.id }, 120_000)
         else await this.borrow(room, job, holder, turn.device, previous)
@@ -355,7 +359,7 @@ export class Agents {
     )
     const clean = left?.tree && !left.tree.dirty ? left.tree.head : undefined
     const path = room.path(job.thread)
-    if (clean === '' || (clean && target === me && path && (await hasCommit(path, clean)))) return
+    if (clean === '' || (clean && target === me && hasGit(path) && (await hasCommit(path, clean)))) return
     const device = this.mesh.devices.find((d) => d.id === holder)
     let reason = 'is offline'
     if (device?.online) {
@@ -525,7 +529,7 @@ export class Agents {
       const userText = text(request)
       // A new, cloud-only project needs a checkout only on the executor.
       if ((job.depth || job.isolate) && !job.files)
-        job.files = await snapshot(await this.trees.ensure(room, job.thread))
+        job.files = await snapshot(await this.trees.checkout(room, job.thread))
       if (job.files) emit({ kind: 'status', text: 'Restoring the Git index and working tree…' })
       cwd = job.files
         ? await this.trees.restore(room, job.thread, job.files)
@@ -534,7 +538,7 @@ export class Agents {
           : await this.trees.prepare(room, job.thread)
       if (job.files) emit({ kind: 'status', text: 'Resumed in an isolated worktree.' })
       // A missing commit is only known once this device's checkout is.
-      if (note && unless && !(await hasCommit(cwd, unless))) emit({ kind: 'status', text: note })
+      if (note && unless && (!hasGit(cwd) || !(await hasCommit(cwd, unless)))) emit({ kind: 'status', text: note })
       if (room === this.mesh.active && room.selected === job.thread) this.mesh.updateCheckout()
       signal.throwIfAborted()
       const system =
@@ -585,7 +589,7 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
           limits: (snapshot) => this.usage?.note(msg.provider, snapshot),
           system: `${system}\nWithout MCP access, call ${cli} tool <tool_name> '<JSON arguments>'. Tool names: torque_devices {}, torque_delegate {device,prompt}, torque_action {source,background?}, torque_preview {kind?,value?}, torque_inspect {action:{kind,x?,y?}}, torque_history_image {message,index}.`,
           mcp: host.mcp,
-          env: host.mcp.env,
+          env: { ...host.mcp.env, GIT_CEILING_DIRECTORIES: dirname(cwd) },
         })
       }
       if (!parts.length)
@@ -617,7 +621,7 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
       await host?.close()
       // What this device's checkout holds now decides what the next device
       // to run a turn here has to fetch.
-      if (cwd) tree = await tip(cwd).catch(() => undefined)
+      if (hasGit(cwd)) tree = await tip(cwd).catch(() => undefined)
       dirty = true
       await flush()
     }
@@ -672,6 +676,7 @@ For live output use torque_preview, then torque_inspect for clicks, inspection a
         return result
       }
       case 'torque_delegate': {
+        if (!hasGit(cwd)) throw Error('Isolated subagents need a Git checkout. Set up sync first.')
         const depth = job.depth + 1
         if (depth > MAX_DEPTH) throw Error('Subagent nesting limit reached.')
         const args = call.args

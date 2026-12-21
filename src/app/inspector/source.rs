@@ -17,6 +17,21 @@ impl Torque {
                 .child(self.checkout_prompt(cx))
                 .into_any_element();
         }
+        if self.plain_folder() {
+            let busy = self.busy("initGit");
+            return panel_scroll("git-panel")
+                .child(heading("Local folder"))
+                .child(dim("Changes are saved directly in this folder. Enable Git to track revisions on this device."))
+                .child(button("init-git", if busy { "Initializing…" } else { "Initialize Git" }, "git-branch")
+                    .when(busy, disabled)
+                    .when(!busy, |el| el.on_click(cx.listener(|this, _, _, cx| {
+                        this.issue(json!({"op":"initGit","id":this.workspace.project}),cx)
+                    }))))
+                .child(rule())
+                .child(dim("Want to work on another device? Review your files before connecting a private GitHub repository."))
+                .child(self.sync_button("source-sync", cx))
+                .into_any_element();
+        }
         let Some(git) = &self.git.data else {
             let enter = appear("git-wait", 200, w, cx);
             return panel_scroll("git-panel")
@@ -143,12 +158,14 @@ impl Torque {
                             .text_color(rgb(if git.ahead > 0 { MINT } else { FAINT }))
                             .child(format!("↑{}", git.ahead)),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(rgb(if git.behind > 0 { AMBER } else { FAINT }))
-                            .child(format!("↓{}", git.behind)),
-                    ),
+                    .when(git.behind > 0 || git.incoming.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(if git.behind > 0 { AMBER } else { FAINT }))
+                                .child(format!("↓{}", git.behind)),
+                        )
+                    }),
             );
         }
         let mut head = row().gap(px(8.)).child(context);
@@ -171,12 +188,29 @@ impl Torque {
         }
         // Both regions bring their own top spacing so they fold away completely.
         let mut card = inset().flex_shrink_0().gap(px(0.)).child(head);
+        if !git.fetch_error.is_empty() && !git.fetching {
+            card = card.child(
+                dim(git.fetch_error.clone())
+                    .pt(px(8.))
+                    .text_color(rgb(AMBER)),
+            );
+        }
+        for (index, incoming) in git.incoming.iter().enumerate() {
+            card = card.child(self.incoming(git, index, incoming, cx));
+        }
+        if self.local_project() {
+            card = card.child(row().pt(px(8.)).child(self.sync_button("source-sync", cx)));
+        }
         let unbranched = reveal("git-unbranched", !git.own, 240, w, cx);
         if unbranched > 0.001 {
             card = card.child(unfold(
                 "git-unbranched-note",
                 unbranched,
-                dim("This conversation has no branch yet. One is created the first time an agent edits files.")
+                dim(if git.head.is_empty() {
+                    "This folder has no commits yet. Save a first commit to start using conversation branches."
+                } else {
+                    "This conversation has no branch yet. One is created the first time an agent edits files."
+                })
                     .pt(px(10.))
                     .text_size(px(11.5))
                     .line_height(px(17.)),
@@ -192,7 +226,7 @@ impl Torque {
         if landing > 0.001 {
             let merging = self.busy("merge");
             let opening = self.busy("pullRequest");
-            let idle = !merging && !opening;
+            let idle = !merging && !opening && !self.busy("updateWorktree");
             let pending = git.ahead > 0 || !git.changes.is_empty();
             let merge = primary(
                 "merge",
@@ -260,6 +294,130 @@ impl Torque {
         }
         card
     }
+    fn incoming(
+        &self,
+        git: &Git,
+        index: usize,
+        incoming: &Incoming,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let count = incoming.behind;
+        let noun = if count == 1 { "commit" } else { "commits" };
+        let mut block = col()
+            .mt(px(10.))
+            .pt(px(9.))
+            .gap(px(4.))
+            .border_t_1()
+            .border_color(rgba(LINE))
+            .child(
+                row()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(rgb(CYAN))
+                    .child(glyph("download", 13.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{count} new {noun} from {}", incoming.source)),
+                    ),
+            );
+        for (i, commit) in incoming.commits.iter().enumerate() {
+            let id = commit.id.clone();
+            block = block.child(
+                control(format!("incoming-{index}-{i}"), commit.subject.clone())
+                    .w_full()
+                    .h(px(23.))
+                    .rounded(px(6.))
+                    .gap(px(7.))
+                    .px(px(4.))
+                    .text_size(px(11.5))
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_color(rgb(FAINT))
+                            .child(id[..7].to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(commit.subject.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.issue(json!({"op":"diff","commit":id}), cx)
+                    })),
+            );
+        }
+        if self.readonly() {
+            return block;
+        }
+        let problem = if git.branch == "HEAD" {
+            Some("Check out a branch before updating.")
+        } else if self.dirty_checkout() {
+            Some("Save or discard open edits before updating.")
+        } else if git
+            .changes
+            .iter()
+            .any(|change| change.index != "?" || !change.protected)
+        {
+            Some("Commit or stash your changes before updating.")
+        } else if self.messages.last().is_some_and(|m| m.state == "running") {
+            Some("Wait for this turn to finish before updating.")
+        } else {
+            None
+        };
+        let updating = self.busy("updateWorktree");
+        let ready = problem.is_none()
+            && !updating
+            && !git.fetching
+            && ![
+                "push",
+                "merge",
+                "pullRequest",
+                "commit",
+                "stage",
+                "discard",
+                "send",
+            ]
+            .iter()
+            .any(|op| self.busy(op));
+        let label = if updating {
+            "Updating…"
+        } else if git.own {
+            "Update worktree"
+        } else {
+            "Update branch"
+        };
+        block = block.child(
+            row().gap(px(7.)).pt(px(3.)).child(
+                button(format!("update-worktree-{index}"), label, "git-merge")
+                    .h(px(27.)).px(px(10.)).text_size(px(12.)).text_color(rgb(CYAN))
+                    .when(!ready, disabled)
+                    .when(ready, |el| el.on_click(cx.listener(move |this, _, _, cx| {
+                        let Some(git) = this.git.data.as_ref() else { return };
+                        let Some(update) = git.incoming.get(index) else { return };
+                        let title = format!("Update {}?", short(&git.branch, 36));
+                        let how = if update.ahead == 0 {
+                            format!("Fast-forward to {} ({})", update.source, &update.tip[..7])
+                        } else {
+                            format!("Merge {} ({}) into this branch, keeping your commits", update.source, &update.tip[..7])
+                        };
+                        let detail = format!("{how}. Only this checkout changes. Nothing is pushed. If there’s a conflict, Torque cancels the update.");
+                        let command = json!({"op":"updateWorktree", "project":this.workspace.project,
+                            "thread":this.workspace.thread,"cwd":this.workspace.cwd,"head":git.head,
+                            "branch":git.branch,"source":update.source,"remote":update.remote,"tip":update.tip});
+                        this.prompt(title, detail, "Update", command, cx);
+                    }))),
+            ).child(dim(if incoming.ahead == 0 { "Fast-forward" } else { "Merge" }).text_size(px(11.))),
+        );
+        if let Some(problem) = problem {
+            block = block.child(dim(problem).text_size(px(11.)));
+        }
+        block
+    }
+
     fn commit_box(&self, staged: usize, pending: usize, cx: &mut Context<Self>) -> Div {
         let committing = self.busy("commit");
         let ready = !committing && pending > 0;

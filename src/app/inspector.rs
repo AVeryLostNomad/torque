@@ -40,6 +40,7 @@ pub(super) struct DiffView {
 }
 #[derive(Default)]
 pub(super) struct GitView {
+    pub loaded: bool,
     pub data: Option<Git>,
     pub diff: Option<DiffView>,
     pub collapsed: HashSet<&'static str>,
@@ -135,7 +136,7 @@ impl Torque {
                     self.issue(json!({"op":"git"}), cx);
                 }
             }
-            Panel::Source => self.issue(json!({"op":"git"}), cx),
+            Panel::Source => self.issue(json!({"op":"git","fetch":true}), cx),
             Panel::Environment => {
                 self.issue(json!({"op":"environment","file":self.vault.data.file}), cx)
             }
@@ -312,9 +313,22 @@ impl Torque {
             _ => false,
         };
         if reloadable {
+            let source = self.git.data.as_ref().filter(|_| panel == Panel::Source);
+            let checking = source.is_some_and(|g| g.fetching);
+            let hint = match source {
+                Some(_) if checking => "Checking for new commits…".into(),
+                Some(git) if git.checked > 0 => {
+                    format!("Check for new commits · last checked {}", ago(git.checked))
+                }
+                Some(_) => "Check for new commits".into(),
+                None => "Refresh".into(),
+            };
             bar = bar.child(
-                icon_button("reload-inspector", "Refresh", "refresh-cw")
-                    .on_click(cx.listener(move |this, _, w, cx| this.reload(panel, w, cx))),
+                icon_button("reload-inspector", hint, "refresh-cw")
+                    .when(checking, |el| el.still().text_color(rgb(CYAN)))
+                    .when(!checking, |el| {
+                        el.on_click(cx.listener(move |this, _, w, cx| this.reload(panel, w, cx)))
+                    }),
             );
         }
         let pinned = self.prefs().pinned;

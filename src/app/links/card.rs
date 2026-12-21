@@ -154,8 +154,14 @@ impl Torque {
             .when(hover.open, |el| el.occlude().cursor_pointer())
             .child(dismiss)
             .when_some(hover.photo.as_ref(), |el, photo| {
+                let scale =
+                    ((width - 18.).max(0.) / photo.width as f32).min(158. / photo.height as f32);
                 el.child(
                     div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
                         .w_full()
                         .h(px(158.))
                         .rounded(px(9.))
@@ -163,7 +169,8 @@ impl Torque {
                         .bg(rgba(WELL))
                         .child(
                             img(photo.source.clone())
-                                .size_full()
+                                .w(px(photo.width as f32 * scale))
+                                .h(px(photo.height as f32 * scale))
                                 .object_fit(ObjectFit::Contain),
                         ),
                 )
@@ -180,7 +187,10 @@ impl Torque {
                             .truncate()
                             .font_family(MONO)
                             .text_size(px(12.))
-                            .child(target.path.clone()),
+                            .child(match target.line {
+                                Some(line) => format!("{}:{line}", target.path).into(),
+                                None => target.path.clone(),
+                            }),
                     ),
             )
             .child(dim(instruction).px(px(4.)).line_height(px(17.)))

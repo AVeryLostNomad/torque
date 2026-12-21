@@ -23,6 +23,8 @@ test('local output detection does not follow remote links or credentials', () =>
     expect(detect(url)).toBeUndefined()
     expect(() => loopback(url)).toThrow()
   }
+  expect(detect('./docs/valley.png\n./assets/company.png\n')).toBeUndefined()
+  expect(detect('./docs/valley.png\n')).toBeUndefined()
   expect(detect('Generated "output/été frame.png"')).toEqual({ kind: 'image', value: 'output/été frame.png' })
   expect(detect('xcrun simctl launch booted com.example.app')).toEqual({ kind: 'ios', value: 'booted' })
 })

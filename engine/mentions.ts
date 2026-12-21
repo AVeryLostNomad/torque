@@ -1,25 +1,13 @@
 import { existsSync } from 'node:fs'
-import { sensitive } from './git/files.ts'
-import { fields, git, root } from './git/process.ts'
+import { indexedFiles } from './git/files.ts'
 import type { Project } from './protocol.ts'
 import type { FileEntry } from './types.ts'
 
 // Like the Files filter, but include directories and keep the index for the
 // life of a search. An in-flight index can answer several keystrokes too.
 async function list(cwd: string) {
-  const top = await root(cwd)
-  const listed = fields(await git(top, ['ls-files', '-co', '--exclude-standard', '-z'], { isolated: true }))
-  const files = new Set<string>()
   const folders = new Set<string>()
-  for (const path of listed) {
-    if (path.endsWith('/') || sensitive(path)) continue
-    files.add(path)
-    for (let at = path.lastIndexOf('/'); at > 0; at = path.lastIndexOf('/', at - 1)) {
-      const folder = path.slice(0, at)
-      if (folders.has(folder)) break
-      folders.add(folder)
-    }
-  }
+  const files = await indexedFiles(cwd, folders)
   return { files, folders }
 }
 

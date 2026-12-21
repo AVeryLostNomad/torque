@@ -20,6 +20,11 @@ fn candidate(start: usize, word: &str) -> Option<Token> {
     if word.is_empty() || word.len() > 1024 || word.contains("://") {
         return None;
     }
+    let range = start..start + word.len();
+    let folder = word.strip_prefix("@folder:");
+    let word = folder
+        .or_else(|| word.strip_prefix("@file:"))
+        .unwrap_or(word);
     let (name, line) = if let Some((head, n)) = suffix(word) {
         let (name, line) = suffix(head).unwrap_or((head, n));
         (name, Some(line))
@@ -33,7 +38,7 @@ fn candidate(start: usize, word: &str) -> Option<Token> {
     if name.starts_with(['/', '\\', '~']) || name.contains([':', '*', '?', '<', '>', '|']) {
         return None;
     }
-    let directory = name.ends_with(['/', '\\']);
+    let directory = folder.is_some() || name.ends_with(['/', '\\']);
     let name = name.trim_end_matches(['/', '\\']);
     let mut path = String::with_capacity(name.len());
     for (n, part) in name.split(['/', '\\']).enumerate() {
@@ -52,7 +57,7 @@ fn candidate(start: usize, word: &str) -> Option<Token> {
         return None;
     }
     Some(Token {
-        range: start..start + word.len(),
+        range,
         path,
         line,
         directory,
@@ -124,6 +129,21 @@ pub(super) fn scan(text: &str) -> Vec<Token> {
             at += rest.find(char::is_whitespace).unwrap_or(rest.len());
             continue;
         }
+        // `find` and `ls -l` can end a line with an unquoted relative path.
+        // Try the complete name first; only verified project files become links.
+        if rest.starts_with("./") || rest.starts_with(".\\") {
+            let tail = &rest[..rest.floor_char_boundary(rest.len().min(1025))];
+            let line = tail.split(['\n', '\r']).next().unwrap().trim_end();
+            if line.contains(' ')
+                && !line.contains(" ./")
+                && !line.contains(" .\\")
+                && !line.chars().any(|c| quote(c).is_some())
+                && let Some(mut token) = candidate(at, line)
+            {
+                token.trailing = true;
+                out.push(token);
+            }
+        }
         let len = rest.find(boundary).unwrap_or(rest.len());
         if let Some(mut token) = candidate(at, &rest[..len]) {
             let tail = &text[token.range.end..];
@@ -139,6 +159,19 @@ pub(super) fn scan(text: &str) -> Vec<Token> {
 #[cfg(test)]
 mod tests {
     use super::scan;
+
+    #[test]
+    fn listing_keeps_a_relative_path_with_spaces_together() {
+        let text = "-rw-r--r-- 1 501 20 37 Dec 10 12:34 ./src/scene view.ts\n./app.ts";
+        let found = scan(text);
+        let file = found
+            .iter()
+            .find(|t| t.path == "src/scene view.ts")
+            .unwrap();
+        assert_eq!(&text[file.range.clone()], "./src/scene view.ts");
+        assert!(file.trailing);
+        assert!(found.iter().any(|t| t.path == "app.ts"));
+    }
 
     #[test]
     fn punctuation_and_line_numbers_stay_out_of_the_filename() {
@@ -171,6 +204,18 @@ mod tests {
         assert_eq!(found[1].path, "Cargo.toml");
         assert_eq!(found[2].path, "new dir/a.txt");
         assert_eq!(&text[found[2].range.clone()], "%ROOT%/new dir/a.txt");
+    }
+
+    #[test]
+    fn picked_file_and_folder_keep_their_display_ranges() {
+        let text = "@file:src/tasks.ts:4, @folder:docs";
+        let found = scan(text);
+        assert_eq!(&text[found[0].range.clone()], "@file:src/tasks.ts:4");
+        assert_eq!(found[0].path, "src/tasks.ts");
+        assert_eq!(found[0].line, Some(4));
+        assert_eq!(found[1].path, "docs");
+        assert!(found[1].directory);
+        assert!(scan("@file:../other.txt @folder:/private").is_empty());
     }
 
     #[test]

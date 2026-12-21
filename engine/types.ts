@@ -131,6 +131,14 @@ export type Tree = { path: string; branch: string; head: string; detached?: bool
 export type Change = { path: string; index: string; work: string; from?: string; protected?: boolean }
 export type GitState = { root: string; branch: string; head: string; remote?: string; trees: Tree[]; changes: Change[] }
 export type Commit = { id: string; subject: string; author: string; at: number; ahead: boolean }
+export type Incoming = {
+  source: string
+  tip: string
+  remote: boolean
+  ahead: number
+  behind: number
+  commits: Pick<Commit, 'id' | 'subject'>[]
+}
 export type GitView = Omit<GitState, 'remote'> & {
   remote: string
   own: boolean
@@ -139,6 +147,11 @@ export type GitView = Omit<GitState, 'remote'> & {
   behind: number
   pr: string
   commits: Commit[]
+  incoming: Incoming[]
+  tracking?: { source: string; ahead: number; behind: number }
+  fetching: boolean
+  checked: number
+  fetchError: string
 }
 export type PreviewTarget = { kind: 'web' | 'ios' | 'window' | 'image'; value: string; label?: string }
 export type Interaction =

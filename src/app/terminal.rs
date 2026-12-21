@@ -136,7 +136,13 @@ impl Torque {
     }
     /// The devices a script can be sent to, this one first. `target` names
     /// what is choosing: a block's key, or empty for the terminal.
-    pub(super) fn runner_menu(&self, target: &str, current: &str, cx: &mut Context<Self>) -> Div {
+    pub(super) fn runner_menu(
+        &self,
+        target: &str,
+        current: &str,
+        source: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let here = &self.workspace.hardware.id;
         let mut list = col().gap(px(2.));
         let mut devices = self.workspace.devices.iter().collect::<Vec<_>>();
@@ -158,8 +164,8 @@ impl Torque {
                 "Offline".into()
             } else if !device.accepting {
                 "Execution off".into()
-            } else if !usable {
-                "Shared projects only".into()
+            } else if self.local_project() {
+                self.remote_hint().into()
             } else {
                 device.os.clone()
             };
@@ -179,6 +185,17 @@ impl Torque {
                 .map(|el| {
                     if !usable {
                         return el.still().opacity(0.5);
+                    }
+                    if !local && self.local_project() {
+                        let source = source.map(str::to_owned);
+                        return el.on_click(cx.listener(move |this, _, w, cx| {
+                            this.begin_sync(
+                                &this.workspace.project.clone(),
+                                projects::Target::Terminal(id.clone(), source.clone()),
+                                w,
+                                cx,
+                            )
+                        }));
                     }
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         let device = if id == this.workspace.hardware.id {
@@ -315,6 +332,20 @@ impl Torque {
             .w_full()
             .flex_shrink_0()
             .child(head)
+            .when(job.exit == Some(0) && shown.is_empty(), |el| {
+                el.child(
+                    row()
+                        .pl(px(17.))
+                        .gap(px(7.))
+                        .text_size(px(11.))
+                        .text_color(rgb(FAINT))
+                        .child("No output · exit 0")
+                        .when(!job.cwd.is_empty(), |el| {
+                            el.child(glyph("folder", 11.))
+                                .child(div().min_w_0().truncate().child(job.cwd.clone()))
+                        }),
+                )
+            })
             .when(cut > 0, |el| {
                 el.child(
                     dim("Earlier output is hidden. Copy the output to read all of it.")
@@ -728,7 +759,7 @@ impl Torque {
                         }
                     }))
                     .child(eyebrow("Runs on").px(px(9.)).py(px(6.)))
-                    .child(self.runner_menu("", &self.console.device, cx)),
+                    .child(self.runner_menu("", &self.console.device, None, cx)),
             );
         }
         div().w_full().pt(px(GAP)).child(card)
