@@ -29,9 +29,6 @@ mod native {
     }
 
     fn build() -> Result<(TrayIcon, async_channel::Receiver<Pick>), Box<dyn std::error::Error>> {
-        let pixels = image::load_from_memory(include_bytes!("../assets/tray.png"))?.into_rgba8();
-        let (width, height) = pixels.dimensions();
-        let icon = Icon::from_rgba(pixels.into_raw(), width, height)?;
         let open = MenuItem::new("Open Torque", true, None);
         let quit = MenuItem::new("Quit Torque", true, None);
         let menu = Menu::new();
@@ -57,10 +54,19 @@ mod native {
         }));
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Torque")
-            .with_icon_templated(icon)
-            .build()?;
-        Ok((tray, inbox))
+            .with_tooltip("Torque");
+        // The menu bar recolours the black mark to match itself. A black mark
+        // would vanish on a dark taskbar, so Windows shows the app icon that
+        // assets/torque.rc embeds as resource 1, at the tray's size.
+        #[cfg(target_os = "macos")]
+        let tray = {
+            let pixels = image::load_from_memory(include_bytes!("../assets/tray.png"))?.into_rgba8();
+            let (width, height) = pixels.dimensions();
+            tray.with_icon_templated(Icon::from_rgba(pixels.into_raw(), width, height)?)
+        };
+        #[cfg(target_os = "windows")]
+        let tray = tray.with_icon(Icon::from_resource(1, None)?);
+        Ok((tray.build()?, inbox))
     }
 
     pub fn install(cx: &mut App) {
