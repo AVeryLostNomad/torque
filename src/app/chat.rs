@@ -68,10 +68,8 @@ pub(super) fn prose_view(view: TextView, stream: bool) -> TextView {
         .line_height(px(23.))
 }
 impl Torque {
-    fn empty_chat(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        let project = self.project().unwrap();
+    fn suggestions(&self, plain: bool, cx: &mut Context<Self>) -> Div {
         let mut suggestions = col().max_w(px(460.)).w_full().gap(px(6.)).mt(px(15.));
-        let plain = self.plain_folder();
         let starters = if plain {
             [
                 (
@@ -136,19 +134,24 @@ impl Torque {
                     })),
             );
         }
-        let title = self
-            .thread()
-            .filter(|t| t.title != "New conversation")
-            .map(|t| t.title.clone())
-            .unwrap_or_else(|| {
-                if plain {
-                    "What do you want to build?"
-                } else {
-                    "New conversation"
-                }
-                .into()
-            });
-        let message = if self.readonly() {
+        suggestions
+    }
+
+    fn empty_chat(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let project = self.project().unwrap();
+        let plain = self.plain_folder();
+        let title = if !self.backups.is_empty() {
+            "Conversation cleared"
+        } else if let Some(t) = self.thread().filter(|t| t.title != "New conversation") {
+            &t.title
+        } else if plain {
+            "What do you want to build?"
+        } else {
+            "New conversation"
+        };
+        let message = if !self.backups.is_empty() {
+            "Earlier messages are saved in History. New requests start here without them.".into()
+        } else if self.readonly() {
             "You have view access. Ask a project owner to enable editing.".into()
         } else if plain {
             format!(
@@ -190,7 +193,7 @@ impl Torque {
                             .text_size(px(if compact { 22. } else { 27. }))
                             .line_height(px(34.))
                             .font_weight(FontWeight::BOLD)
-                            .child(short(&title, 95)),
+                            .child(short(title, 95)),
                     )
                     .child(
                         label(message)
@@ -198,7 +201,14 @@ impl Torque {
                             .text_size(px(14.))
                             .line_height(px(21.)),
                     )
-                    .when(!self.readonly(), |e| e.child(suggestions)),
+                    .when(!self.backups.is_empty(), |e| {
+                        e.child(button("open-history", "View History", "clock").on_click(
+                            cx.listener(|this, _, w, cx| this.open_panel(Panel::History, w, cx)),
+                        ))
+                    })
+                    .when(!self.readonly() && self.backups.is_empty(), |e| {
+                        e.child(self.suggestions(plain, cx))
+                    }),
             )
     }
     pub(super) fn image_tile(
@@ -226,7 +236,7 @@ impl Torque {
                     .object_fit(ObjectFit::Contain),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.zoom = Some(photo.clone());
+                this.zoom = Some(image_viewer::Viewer::new(photo.clone()));
                 cx.notify()
             }))
     }

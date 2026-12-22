@@ -20,6 +20,8 @@ export type Chat =
   | { role: 'user'; text: string; images?: Picture[] }
   | { role: 'assistant'; text: string; calls: Call[]; reasoning?: string }
   | { role: 'tool'; id: string; name: string; text: string; image?: Picture; failed?: boolean }
+// Short guidance and image references can survive even when the surrounding turn cannot.
+export type HistoryEntry = Chat & { highlights?: string[] }
 export type Completion = {
   text: string
   calls: Call[]
@@ -43,7 +45,7 @@ export type DirectRequest = Omit<HarnessRequest, 'mcp'> & {
   callTool?(name: string, args: Record<string, unknown>): Promise<Inspection>
   diagnosticsIfActive?(path: string): Promise<string | undefined>
   mcp?: HarnessRequest['mcp']
-  history?: Chat[]
+  history?: HistoryEntry[]
   builtins?: Tool[]
   memory?: { list(): { id: string; text: string }[]; save(id: string, text: string): void; remove(id: string): void }
   ask?(question: string, options: string[]): Promise<string>

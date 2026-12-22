@@ -202,7 +202,10 @@ test('inspection and mutation each require consent; stale rows and changes durin
   const original = await readFile(database())
   req.approve = async () => false
   await expect(editRow()).rejects.toThrow('denied')
-  req.approve = async (_, detail) => { reviews.push(detail); return reviews.length === 1 }
+  req.approve = async (_, detail, target) => {
+    reviews.push(detail)
+    return typeof target === 'object' && target.category === 'file-read'
+  }
   await expect(editRow()).rejects.toThrow('denied')
   expect(reviews[1]).toContain('first')
   expect(reviews[1]).toContain('updated')

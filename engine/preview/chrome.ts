@@ -59,8 +59,18 @@ async function connect(profile: string, child: Bun.Subprocess, signal: AbortSign
 
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: Timer }
 
-function protocol(socket: WebSocket, signal: AbortSignal) {
+function protocol(socket: WebSocket, signal: AbortSignal, target: URL) {
   let id = 0
+  let mainFrame: string | undefined
+  let pageUrl: string | undefined
+  function navigate(value: string) {
+    const url = URL.parse(value)
+    // The browser can also report error pages, data URLs and blocked redirects.
+    // Only offer links on the loopback origin we opened, never embedded credentials.
+    pageUrl = url && url.protocol === target.protocol && url.origin === target.origin && !url.username && !url.password
+      ? url.href
+      : undefined
+  }
   const pending = new Map<number, Pending>()
   const disconnect = () => {
     for (const item of pending.values()) {
@@ -94,12 +104,21 @@ function protocol(socket: WebSocket, signal: AbortSignal) {
       clearTimeout(item.timer)
       if (message.error) item.reject(new Error(`Preview browser: ${message.error.message}`))
       else item.resolve(message.result)
+    } else if (message.method === 'Page.frameNavigated') {
+      const { frame } = message.params
+      if (!frame.parentId) {
+        mainFrame = frame.id
+        navigate(frame.url + (frame.urlFragment ?? ''))
+      }
+    } else if (message.method === 'Page.navigatedWithinDocument' && message.params.frameId === mainFrame) {
+      // Hash changes and the History API need not change a single pixel.
+      navigate(message.params.url)
     } else if (message.method === 'Page.domContentEventFired') loaded.resolve()
     else if (message.method === 'Page.javascriptDialogOpening' && !signal.aborted) {
       void send('Page.handleJavaScriptDialog', { accept: false }, message.sessionId).catch(() => {})
     }
   }
-  return { send, loaded: loaded.promise }
+  return { send, loaded: loaded.promise, pageUrl: () => pageUrl }
 }
 
 export async function launch(url: URL, signal: AbortSignal) {
@@ -153,12 +172,12 @@ export async function launch(url: URL, signal: AbortSignal) {
       { cwd: profile, windowsHide: true, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }
     )
     socket = await connect(profile, child, signal)
-    const { send, loaded } = protocol(socket, signal)
+    const { send, loaded, pageUrl } = protocol(socket, signal, url)
     await send('Browser.setDownloadBehavior', { behavior: 'deny' })
     const { targetId } = await send<{ targetId: string }>('Target.createTarget', { url: 'about:blank' })
     const { sessionId } = await send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true })
     const call = <T = void>(method: string, params?: object) => send<T>(method, params, sessionId)
-    return { call, loaded, close }
+    return { call, loaded, pageUrl, close }
   } catch (error) {
     await close()
     throw error

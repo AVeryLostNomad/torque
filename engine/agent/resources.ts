@@ -47,20 +47,24 @@ async function githubResource(ws: Workspace, reader: Tool, scheme: string, addre
 function history(req: DirectRequest, address: string, params: URLSearchParams) {
   options(params, 'turns')
   if (address && params.has('turns')) throw Error('Use history://N or history://?turns=1,3-5,-2.')
-  const turns: string[][] = []
-  for (const item of req.history ?? []) {
-    if (item.role === 'user') turns.push([])
-    if (!turns.length || (item.role !== 'assistant' && item.role !== 'user')) continue
-    const text = visible(item.text)
-    if (text) turns.at(-1)!.push(`${item.role}: ${text}`)
-  }
+  const history = req.history ?? []
+  const turns: number[] = []
+  for (let i = 0; i < history.length; i++) if (history[i].role === 'user') turns.push(i)
   if (!turns.length) return 'No prior conversation.'
   const selected: string[] = []
   const seen = new Set<number>()
   for (const n of indices(address || params.get('turns') || '', turns.length)) {
     if (seen.has(n)) throw Error('Use non-overlapping history turns.')
     seen.add(n)
-    selected.push(`Turn ${n}\n${turns[n - 1].join('\n')}`)
+    const lines: string[] = []
+    const end = turns[n] ?? history.length
+    for (let i = turns[n - 1]; i < end; i++) {
+      const item = history[i]
+      if (item.role === 'tool') continue
+      const text = visible(item.text)
+      if (text) lines.push(`${item.role}: ${text}`)
+    }
+    selected.push(`Turn ${n}\n${lines.join('\n')}`)
   }
   return selected.join('\n\n')
 }

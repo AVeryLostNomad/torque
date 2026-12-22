@@ -8,8 +8,8 @@ import { join, resolve } from 'node:path'
 //   A patch reaches whatever runs while a view is drawn, and the handlers it
 //   creates. Code that runs elsewhere (engine event handling, start-up) and
 //   changes to a struct's fields need a rebuild: press `r` in this terminal.
-// - Engine: the app runs it under `bun --watch`, so saving a file under
-//   engine/ restarts the engine behind the open window.
+// - Engine: the worker watches engine/ and reloads behind the open window
+//   once its active work finishes. Rebuilding the UI only reconnects it.
 // Without dx installed, Rust changes rebuild and reopen the window instead.
 // Extra arguments go to the build, e.g. `npm run dev -- --features driver`.
 

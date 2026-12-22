@@ -371,13 +371,17 @@ impl Torque {
                 }
             }
             let auto = self.workspace.approvals != "ask";
-            let note = if flagged {
-                ""
-            } else if !auto {
-                "Auto mode is off, so every command waits for you."
+            let once_only = request.once_only;
+            let note = if once_only {
+                "The tool didn’t identify the target, so this permission can’t be saved.".to_owned()
+            } else if let Some(scope) = &request.always_scope {
+                format!(
+                    "Approve Always covers {scope} in this project, across chats and models on these devices."
+                )
             } else {
-                "Auto mode could not check this one."
+                "Approve Always remembers this action and its arguments for this model and checkout on these devices.".to_owned()
             };
+            let always = id.clone();
             card = card
                 .child(
                     nested_scroll(inset(), format!("request-detail-{id}"), w, cx)
@@ -392,10 +396,21 @@ impl Torque {
                             .flex_shrink_0(),
                         ),
                 )
+                .when(!flagged, |el| {
+                    el.child(
+                        col()
+                            .gap(px(4.))
+                            .when(auto, |el| {
+                                el.child(dim("Auto mode could not check this one."))
+                            })
+                            .child(dim(note)),
+                    )
+                })
                 .child(
                     row()
+                        .flex_wrap()
+                        .justify_end()
                         .gap(px(8.))
-                        .child(dim(note).flex_1().min_w_0())
                         .when(!flagged && !auto, |el| {
                             el.child(
                                 ghost("approvals-on", "Turn on auto mode", "shield-check")
@@ -409,6 +424,18 @@ impl Torque {
                                 this.issue(json!({"op":"approve","id":deny,"allow":false}), cx)
                             },
                         )))
+                        .when(!flagged, |el| {
+                            el.child(
+                                button("allow-always", "Approve Always", "check")
+                                    .when(once_only, |el| el.still().opacity(0.45))
+                                    .when(!once_only, |el| {
+                                        el.on_click(cx.listener(move |this, _, _, cx| {
+                                            let cmd = json!({"op":"approve","id":always,"allow":true,"always":true});
+                                            this.issue(cmd, cx)
+                                        }))
+                                    }),
+                            )
+                        })
                         .child(
                             if flagged {
                                 button("allow", "Run anyway", "triangle-alert")

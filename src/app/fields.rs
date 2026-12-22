@@ -48,7 +48,7 @@ impl Fields {
             ("context", "Search files, repositories, machines and cards"),
             ("action", "Name this script"),
             ("login", "GitHub username"),
-            ("url", "http://localhost:3000"),
+            ("url", "Enter a local URL"),
             ("type", "Type in the preview"),
             ("cards", "Find a card"),
             ("folder", "Path to a project folder"),

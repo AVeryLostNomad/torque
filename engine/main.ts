@@ -1,59 +1,15 @@
-import { createInterface } from 'node:readline'
 import { z } from 'zod'
-import { configurePath, profile } from './profile.ts'
-import { Desktop, type Command } from './desktop.ts'
+import { configurePath } from './profile.ts'
+import { bridge, failure } from './bridge.ts'
 import { compile, guide, run, skill, type Shell } from './actions/index.ts'
 import { mcpServer, toolRequest } from './tools.ts'
 
 const [mode, ...args] = process.argv.slice(2)
-function send(event: string, fields: Record<string, unknown>) {
-  process.stdout.write(JSON.stringify({ event, ...fields }) + '\n')
-}
-function failure(error: unknown) {
-  if (error instanceof z.ZodError)
-    return `Invalid ${error.issues[0].path.join('.') || 'value'}: ${error.issues[0].message}`
-  return error instanceof Error ? error.message : String(error)
-}
-async function bridge() {
-  // Under `npm run dev` the engine restarts in place when its source changes;
-  // this tells the window that whatever it was waiting for is gone.
-  send('boot', {})
-  const desktop = new Desktop(await profile(), send)
-  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
-  let closing = false
-  async function stop() {
-    if (closing) return
-    closing = true
-    await desktop.close()
-    process.exit(0)
-  }
-  const ready = desktop.start().catch((err) => send('error', { message: failure(err) }))
-  process.once('SIGTERM', () => void stop())
-  process.once('SIGINT', () => void stop())
-  for await (const line of lines) {
-    if (!line.trim()) continue
-    let q: Command
-    try {
-      q = JSON.parse(line)
-    } catch {
-      send('error', { message: 'Invalid desktop request.' })
-      continue
-    }
-    if (q.op === 'quit') break
-    await ready
-    void desktop
-      .execute(q)
-      .catch((err) => send('error', { message: failure(err), op: q.op }))
-      .finally(() => {
-        if (q.ticket) send('complete', { ticket: q.ticket, op: q.op })
-      })
-  }
-  await stop()
-}
 
 configurePath()
 try {
-  if (mode === 'bridge') await bridge()
+  if (mode === 'bridge') await bridge(Number(args[0]) || 0)
+  else if (mode === 'worker') await (await import('./worker.ts')).worker()
   else if (mode === 'acp') await (await import('./editor.ts')).serveEditor()
   else if (mode === 'mcp') await mcpServer()
   else if (mode === 'tool') {
@@ -89,12 +45,14 @@ try {
     }
   } else {
     console.log(
-      `Torque\n  torque-engine acp   Start the editor Agent Client Protocol on stdio\n  torque-engine run script.trs [args...]   Run a Torque Script file; -f runs a file of any name\n  torque-engine run 'script'   Run Torque Script source; omit it to read from stdin\n  torque-engine compile script.trs   Print the translation for this system\n  torque-engine skill   Print the Torque Script reference\n  run and compile accept --shell bash|powershell|cmd first to pick the target; run then requires portable syntax.\n  Scripts may use if, while, until and for on every system, and %ROOT% for the worktree or checkout root.\n\n${guide}`
+      `Torque\n  torque-engine worker   Run this profile’s background worker without a window\n  torque-engine bridge   Connect the desktop protocol on stdio, starting a worker if needed\n  torque-engine acp   Start the editor Agent Client Protocol on stdio\n  torque-engine run script.trs [args...]   Run a Torque Script file; -f runs a file of any name\n  torque-engine run 'script'   Run Torque Script source; omit it to read from stdin\n  torque-engine compile script.trs   Print the translation for this system\n  torque-engine skill   Print the Torque Script reference\n  run and compile accept --shell bash|powershell|cmd first to pick the target; run then requires portable syntax.\n  Scripts may use if, while, until and for on every system, and %ROOT% for the worktree or checkout root.\n\n${guide}`
     )
     if (mode && !['--help', 'help', '-h'].includes(mode)) process.exitCode = 2
   }
 } catch (err) {
-  if (mode === 'bridge') send('fatal', { message: failure(err) })
-  else console.error(failure(err))
+  const message = failure(err)
+  if (mode === 'worker' && process.send) process.send({ error: message })
+  else if (mode === 'bridge') console.log(JSON.stringify({ event: 'fatal', message }))
+  else console.error(message)
   process.exitCode = 1
 }

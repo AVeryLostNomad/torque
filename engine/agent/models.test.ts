@@ -63,6 +63,16 @@ function sse(...events: unknown[]) {
 }
 const answer = { choices: [{ message: { content: 'Done.' }, finish_reason: 'stop' }] }
 
+test('catalogue context windows apply to explicit model choices only on their own endpoint', async () => {
+  const name = 'team/model'
+  const a = serve(Response.json({ data: [{ id: name, context_length: 8192 }] }))
+  const b = serve(Response.json({ data: [{ id: name, max_model_len: 65536 }] }))
+  expect((await resolveModel('default', a.env)).context).toBe(8192)
+  expect((await resolveModel('default', b.env)).context).toBe(65536)
+  expect((await resolveModel(`openai/${name}`, a.env)).context).toBe(8192)
+  expect(a.requests.map((r) => r.url)).toEqual(['/v1/models'])
+})
+
 test('custom discovery, parallel fragmented calls, trailing usage, media ordering and JSON follow-up', async () => {
   const { env, requests } = serve(
     Response.json({ data: [{ id: 'text-embedding-3' }, { id: 'team/agent:latest' }] }),

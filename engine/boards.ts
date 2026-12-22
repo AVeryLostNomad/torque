@@ -12,6 +12,12 @@ export class Boards {
   private collections = new Map<string, Collection>()
   private requests = new Map<string, Promise<Collection>>()
   private polling = false
+  get busy() {
+    return this.polling
+  }
+  get configured() {
+    return !!this.mesh.profile.store.latest(this.scope)
+  }
   private readonly scope: string
   constructor(
     private mesh: Mesh,

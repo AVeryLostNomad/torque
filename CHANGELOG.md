@@ -13,8 +13,21 @@ Review the changes, then commit and push to `main` to publish the update.
 
 ## Unreleased
 
+## 1.1.0 — 2026-12-21
+
 ### New
 
+- **Conversation history.** Type `/clear` to start fresh in the same chat
+  and worktree. Open **History** or type `/history` to read or restore the
+  saved messages. `/clear draft` clears only unsent text and attachments.
+- **Image viewer.** Click a chat image to zoom, pan or fit it to the window.
+- **Approve Always.** Allow all file reads or all image previews in a project
+  across chats and models. Commands still match their exact arguments.
+  Forget saved approvals in Settings › General.
+- **Background work.** Quit or restart the UI without interrupting agents
+  or commands. Reopen Torque to see live progress, terminal output and
+  unanswered questions. To end the work too, choose **Stop worker and quit**
+  under Settings › General.
 - **Project handoffs.** Type `@`, pick another sidebar project and send your
   feedback to start a new chat in its own worktree. Follow the link in the
   new chat to return, or choose **Use as context only** before sending to
@@ -26,11 +39,16 @@ Review the changes, then commit and push to `main` to publish the update.
 
 ### Improved
 
+- Live preview shows the local page address, **Copy URL** and **Open in
+  system browser**, including when you reopen a running preview. Moving
+  pages no longer flash blank between frames.
 - Torque restores your projects and conversations without waiting for
   background refreshes.
+- Long conversations are compacted to fit the model’s context before each
+  request. The full transcript stays available in chat.
 - Codex’s **View image** shows a clickable preview in the conversation.
-  If a screenshot is in the system temp folder rather than the checkout,
-  Torque asks before sharing it.
+  Local screenshots in the system temp folder no longer need a second approval.
+- Corrected a few pain points when guiding Codex and Claude Code mid-task.
 
 ## 1.0.0 — 2026-12-20
 

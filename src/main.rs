@@ -76,7 +76,7 @@ fn main() {
                 MenuItem::action("Settings…", Preferences),
                 MenuItem::action("What’s New", WhatsNew),
                 MenuItem::separator(),
-                MenuItem::action("Quit Torque", Quit),
+                MenuItem::action("Quit Torque UI", Quit),
             ]),
             Menu::new("File").items([
                 MenuItem::action("New Conversation", NewConversation),

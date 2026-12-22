@@ -110,7 +110,12 @@ export function claude(req?: HarnessRequest, account?: (name: string) => void): 
           })
           return
         }
-        const allowed = await approve(req, `Allow ${request.tool_name}?`, request.input)
+        const allowed = await approve(
+          req,
+          `Allow ${request.tool_name}?`,
+          request.input,
+          request.tool_name === 'Read' ? { category: 'file-read' } : undefined
+        )
         const response = allowed
           ? { behavior: 'allow', updatedInput: request.input }
           : { behavior: 'deny', message: 'User declined' }

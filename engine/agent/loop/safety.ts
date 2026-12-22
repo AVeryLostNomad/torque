@@ -70,7 +70,7 @@ export function guarded(req: DirectRequest, clean: Clean, readOnly: boolean): Di
         image: event.image?.name ? { ...event.image, name: clean(event.image.name).slice(0, 256) } : event.image,
       })
     },
-    async approve(title, detail) {
+    async approve(title, detail, target) {
       signal.throwIfAborted()
       if (readOnly) return false
       if (detail.length > 32_768 || clean(detail) !== detail || clean(title) !== title)
@@ -79,7 +79,7 @@ export function guarded(req: DirectRequest, clean: Clean, readOnly: boolean): Di
         )
       const key = `${title}\n${detail}`
       if (refused.has(key)) return false
-      const allowed = await interruptible(signal, req.approve(title, detail))
+      const allowed = await interruptible(signal, req.approve(title, detail, target))
       if (!allowed) refused.add(key)
       return allowed && !signal.aborted
     },

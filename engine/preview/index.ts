@@ -19,6 +19,7 @@ export async function discover(cwd: string): Promise<PreviewTarget[]> {
 
 type Source = {
   capture(): Promise<Picture | undefined>
+  pageUrl?(): string | undefined
   interact?(action: Interaction): Promise<Inspection>
   close?(): Promise<void>
 }
@@ -67,7 +68,7 @@ export async function feedback(
 export async function open(
   target: PreviewTarget,
   cwd: string,
-  frame: (image: Picture) => void,
+  frame: (image: Picture, url?: string) => void,
   failure: (message: string) => void,
   signal: AbortSignal
 ) {
@@ -76,6 +77,7 @@ export async function open(
   const lifetime = AbortSignal.any([signal, stop.signal])
   const source = await sourceFor(target, cwd, lifetime)
   let last: Picture | undefined
+  let lastUrl: string | undefined
   let timer: Timer | undefined
   let closing: Promise<void> | undefined
   let tail = Promise.resolve()
@@ -109,11 +111,14 @@ export async function open(
   async function refresh() {
     const image = await source.capture()
     lifetime.throwIfAborted()
-    if (image && image.base64 !== last?.base64) {
-      last = image
-      frame(image)
-    }
+    const url = source.pageUrl?.()
+    const changed = image && image.base64 !== last?.base64
+    if (changed) last = image
     if (!last) throw new Error('No preview frame available')
+    if (changed || url !== lastUrl) {
+      lastUrl = url
+      frame(last, url)
+    }
     return last
   }
   const interval = target.kind === 'image' ? 500 : 160

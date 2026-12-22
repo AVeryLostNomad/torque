@@ -39,7 +39,7 @@ const definitions = {
   },
   torque_preview: {
     description:
-      'Show a local website, an iOS simulator, a native window or a workspace image in the shared preview. With no target, discover available outputs.',
+      'Show a local website, iOS simulator, native window or workspace image in the shared preview. An absolute local temporary image path returns a one-time chat preview. With no target, discover available outputs.',
     schema: z.object({
       kind: z.enum(['web', 'ios', 'window', 'image']).optional(),
       value: z.string().max(2048).optional(),

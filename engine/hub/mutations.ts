@@ -2,7 +2,7 @@ import { id, type Actor, type Document, type Message, type Request, type Thread,
 
 export type Mutation = Extract<
   Request,
-  { op: 'thread' | 'title' | 'rewind' | 'discard' | 'begin' | 'abort' | 'output' | 'action' | 'env' }
+  { op: 'thread' | 'title' | 'rewind' | 'clearHistory' | 'restoreHistory' | 'discard' | 'begin' | 'abort' | 'output' | 'action' | 'env' }
 >
 export type Snapshot = {
   get<T extends Document>(name: string): T | undefined
@@ -70,9 +70,31 @@ export function mutate(
       ready(before.head)
       snapshot.history(before.head, req.head)
       if (before.head === req.head) return { documents: [], thread: before }
-      const archive = { ...before, id: id(), title: `Before rewind · ${before.title}`, origin: before.id }
+      const archive = { ...before, backups: undefined, id: id(), title: `Before rewind · ${before.title}`, origin: before.id }
       const thread = { ...before, head: req.head, at: Date.now() }
       return { documents: [archive, thread], thread }
+    }
+    case 'clearHistory':
+    case 'restoreHistory': {
+      const before = load(req.thread, req.expected)
+      const last = ready(before.head)
+      const head = req.op === 'restoreHistory' ? req.head : ''
+      const backups = before.backups ?? []
+      // Only the server adds completed heads to this thread's index. Never
+      // accept an arbitrary message ID, even from another chat in the project.
+      if (head && !backups.some((entry) => entry.head === head)) throw Error('Backup not found in this conversation.')
+      if (head === before.head) return { documents: [], thread: before }
+      const at = Date.now()
+      const thread = { ...before, head, at }
+      if (last) {
+        thread.checkout ??= { id: last.id, userId: last.userId, device: last.checkoutDevice ?? last.device }
+        if (!backups.some((entry) => entry.head === last.id)) {
+          const excerpt = last.parts.findLast((p) => p.kind === 'text' && p.text)?.text || ''
+          const preview = excerpt.slice(0, 160).replace(/[\ud800-\udbff]$/, '').replace(/\s+/g, ' ').trim()
+          thread.backups = [{ head: last.id, at, preview, beforeRestore: !!head }, ...backups]
+        }
+      }
+      return { documents: [thread], thread }
     }
     case 'discard': {
       const t = load(req.thread, req.expected)
@@ -85,8 +107,10 @@ export function mutate(
       const t = load(req.thread, req.expected)
       const previous = ready(t.head)
       // Do not change ownership of the checkout until the new executor actually acquired it.
-      const checkoutDevice =
-        previous && previous.userId === actor.user.id ? (previous.checkoutDevice ?? previous.device) : actor.deviceId
+      const holder = t.checkout ?? previous
+      const checkoutDevice = holder?.userId === actor.user.id
+        ? t.checkout?.device ?? previous?.checkoutDevice ?? holder.device
+        : actor.deviceId
       const executor = snapshot.executor(req.device)
       const user: Message = {
         kind: 'message',
@@ -115,6 +139,7 @@ export function mutate(
       const message: Message = { ...user, id: id(), parent: user.id, role: 'assistant', state: 'running', parts: [] }
       const thread = {
         ...t,
+        checkout: undefined,
         head: message.id,
         at: user.at,
         title:

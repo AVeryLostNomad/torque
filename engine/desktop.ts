@@ -29,7 +29,7 @@ import { Assist, assistHarnesses, namingInstructions, titleFrom, type Choice } f
 import { Notifier, notificationKeys, preferences, type Outlets, type Place } from './notify.ts'
 import { sounds } from './chime.ts'
 import { Runnables, type Runnable, type Survey } from './runnables.ts'
-import { effort, efforts, emptyDraft, id, identifier, picture, provider, type Edit, type Project } from './protocol.ts'
+import { ancestry, effort, efforts, emptyDraft, id, identifier, picture, provider, type Edit, type Project } from './protocol.ts'
 import type { Message } from './protocol.ts'
 import { Usage } from './usage.ts'
 import { openRouterWallet } from './openrouter.ts'
@@ -164,6 +164,8 @@ export class Desktop {
   private lists = new Map<string, string>()
   private heads = new WeakMap<Room, Map<string, Head>>()
   private historyHead = ''
+  // A turn sent elsewhere still needs this device to receive its questions.
+  private delegated = new Set<string>()
   private ui: unknown
   private updater: Updater
   // What an update on its way changes, once its release has said.
@@ -349,7 +351,7 @@ export class Desktop {
   private changelog() {
     this.send('changelog', { releases: shipped, pending: this.incoming })
   }
-  private state() {
+  private state(snapshot = false) {
     if (this.closing || !this.mesh) return
     const { settings, hardware } = this.profile
     const mesh = this.mesh
@@ -359,7 +361,7 @@ export class Desktop {
     const fresh = catalog !== this.catalog
     const reconnected = mesh.connected && !this.connected
     this.connected = mesh.connected
-    if (fresh) {
+    if (fresh || snapshot) {
       this.catalog = catalog
       const visible = new Set(projects.filter(inSidebar).map((p) => p.id))
       for (const key of this.lists.keys()) if (!visible.has(key)) this.lists.delete(key)
@@ -392,6 +394,7 @@ export class Desktop {
       harnesses: this.harnesses,
       version,
       approvals: settings.approvals ?? 'auto',
+      hasApprovals: this.agents.hasApprovals,
       guardModel: this.guardModel,
       assist: {
         provider: this.assistModel?.provider ?? '',
@@ -510,7 +513,7 @@ export class Desktop {
     if (room !== this.mesh.active) return
     const messages = room.conversation
     this.historyHead = messages.at(-1)?.id ?? ''
-    this.send('history', { project: room.project.id, thread: room.selected, messages })
+    this.send('history', { project: room.project.id, thread: room.selected, messages, backups: room.thread?.backups })
   }
   private change(room: Room, edits: Edit[]) {
     if (this.closing) return
@@ -533,8 +536,12 @@ export class Desktop {
       // Begin advances the thread head, but completion, failure, and stop
       // only update the message. Streaming deltas stay out of the lists.
       if (value.kind === 'message' && value.role === 'assistant' && value.state !== 'running') list = true
-      if (value.kind === 'message' && value.role === 'assistant')
+      if (value.kind === 'message' && value.role === 'assistant') {
+        const here = this.mesh.actor.deviceId
+        if (value.state !== 'running') this.delegated.delete(value.id)
+        else if (value.sender === here && value.device !== here) this.delegated.add(value.id)
         this.notifier.turn(value, () => this.turnPlace(room, value))
+      }
       if (!active) continue
       if (value.kind === 'action') state = true
       if (value.kind === 'env') this.send('environmentChanged', { file: value.file, project: room.project.id })
@@ -747,7 +754,41 @@ export class Desktop {
       this.refreshing = false
     }
   }
+  /** Rebuild the window from authoritative state, not a log of UI events.
+   * No await here: a live delta cannot overtake the corresponding snapshot. */
+  attach(pids: number[]) {
+    this.lists.clear()
+    this.state(true)
+    const room = this.mesh.active
+    if (room) {
+      this.history(room)
+      void this.trees.refresh(room).catch((err) => this.background(err))
+    }
+    this.cachedLists()
+    this.agents.replayApprovals(this.send)
+    this.output.replay()
+    this.changelog()
+    this.updater.attach(pids)
+    this.usage?.publish(true)
+  }
+  detach() {
+    this.notifier.active = false
+    this.output.watch(false)
+    this.openFiles.close()
+    this.members.close()
+  }
+  get busy() {
+    return this.submitting || this.switching || !!this.projectTask || !!this.agents.running.size ||
+      !!this.delegated.size || this.output.busy || this.mesh.busy || this.boards.busy
+  }
+  get onDuty() {
+    return (!!this.mesh.online && this.profile.hardware.accepting) || this.boards.configured
+  }
+  get updateReady() {
+    return this.updater.staged
+  }
   private async disconnect() {
+    this.delegated.clear()
     clearInterval(this.polling)
     clearInterval(this.rules)
     clearInterval(this.sidebar)
@@ -767,7 +808,7 @@ export class Desktop {
     // A just-created remote must be recorded before closing the encrypted store.
     await this.projectTask?.catch(() => {})
     await this.disconnect()
-    // Quitting installs an update that is ready.
+    // Only a worker shutdown, never a window detach, may swap the installation.
     await this.updater.close()
     this.profile.store.close()
   }
@@ -1041,7 +1082,7 @@ export class Desktop {
     const room = this.mesh.active
     if (this.projectTask && ['removeProject', 'link', 'add', 'addRepo', 'project', 'open', 'send', 'run',
       'checkout', 'stage', 'commit', 'discard', 'merge', 'pullRequest', 'push', 'updateWorktree',
-      'new', 'deleteThread', 'fork', 'rewind', 'thread', 'preview', 'card'].includes(q.op))
+      'new', 'deleteThread', 'fork', 'rewind', 'clearHistory', 'restoreHistory', 'thread', 'preview', 'card'].includes(q.op))
       throw Error('Wait for the current project operation to finish.')
     switch (q.op) {
       case 'createProject':
@@ -1222,6 +1263,7 @@ export class Desktop {
       case 'checkUpdate':
         return this.updater.check(true)
       case 'installUpdate':
+        if (this.busy) throw Error('Finish or stop active work and previews before updating Torque.')
         // The window quits itself on `restart`; the helper then swaps the install.
         if (await this.updater.install()) this.send('restart', {})
         return
@@ -1317,10 +1359,15 @@ export class Desktop {
           color: typeof q.color === 'string' ? q.color : undefined,
         })
       case 'approve':
-        this.agents.approve(key, typeof q.answer === 'string' ? q.answer.slice(0, 8192) : q.allow === true)
+        this.agents.approve(key, typeof q.answer === 'string' ? q.answer.slice(0, 8192) : q.allow === true, q.always === true)
+        if (q.always === true) this.state()
         return
       case 'stopJob':
         this.output.jobs.get(key)?.abort.abort()
+        return
+      case 'forgetJobs':
+        for (const id of z.array(z.string()).parse(q.ids))
+          if (this.output.jobs.get(id)?.exit !== undefined) this.output.jobs.delete(id)
         return
       case 'attach': {
         const mime = mimeTypes[path.split('.').at(-1)?.toLowerCase() || '']
@@ -1388,6 +1435,16 @@ export class Desktop {
     switch (q.op) {
       case 'thread':
         return this.selectThread(room, key)
+      case 'clearApprovals':
+        this.agents.clearApprovals()
+        this.state()
+        this.send('notice', { message: 'Forgot saved approvals for this project.' })
+        return
+      case 'viewHistory':
+        if (q.thread !== room.selected || !room.thread?.backups?.some((entry) => entry.head === key))
+          throw Error('Backup not found in this conversation.')
+        this.send('historyPreview', { project, thread: room.selected, head: key, messages: ancestry(room.messages, key) })
+        return
       case 'files':
       case 'file':
         return this.trees.browse(room, path, q.op === 'file', str(q.query).trim(), key)
@@ -1493,6 +1550,23 @@ export class Desktop {
       case 'rewind': {
         await room.write({ op: 'rewind', project, thread: room.selected, head: key, expected: room.thread?.head || '' })
         this.history(room)
+        return
+      }
+      case 'clearHistory':
+      case 'restoreHistory': {
+        const thread = room.thread
+        if (this.submitting) throw Error('Wait for the current message to send.')
+        if (!thread || thread.id !== q.thread || thread.head !== q.expected)
+          throw Error('The conversation changed. Review it and try again.')
+        const target = { project, thread: thread.id, expected: thread.head }
+        if (q.op === 'clearHistory') {
+          if (!thread.head) throw Error('This conversation is already empty.')
+          await room.write({ op: 'clearHistory', ...target })
+        } else {
+          await room.write({ op: 'restoreHistory', ...target, head: identifier.parse(key) })
+        }
+        if (this.mesh.active === room && room.selected === thread.id)
+          this.send('notice', { message: q.op === 'clearHistory' ? 'Conversation saved in History.' : 'Conversation restored.' })
         return
       }
       case 'send':

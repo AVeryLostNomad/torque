@@ -1,16 +1,17 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { listModels } from './agent/models.ts'
-import { dataDir, profile } from './profile.ts'
+import { dataDir, profile, type Profile } from './profile.ts'
 import { serve, type Configuration } from './editor/server.ts'
 
-async function configuration(): Promise<Configuration> {
+async function configuration(open: () => Promise<Profile>): Promise<Configuration> {
   let model = 'default'
   let env: Record<string, string> = {}
-  // Don't initialize a desktop profile (or prompt for a new keychain entry) for a standalone editor.
-  if (existsSync(join(dataDir, 'desktop.sqlite'))) {
-    const { settings, store } = await profile()
-    store.close()
+  // A standalone editor only needs a keychain entry if the user explicitly
+  // asks to save a decision. An existing profile also supplies model settings.
+  const existing = existsSync(join(dataDir, 'desktop.sqlite')) ? await open() : undefined
+  if (existing) {
+    const { settings } = existing
     env = { ...settings.apiKeys }
     if (settings.provider === 'omp') model = settings.model
   }
@@ -38,9 +39,15 @@ async function configuration(): Promise<Configuration> {
     delete process.env[name]
   }
   if (env.OPENAI_MODEL && model === 'default') model = `openai/${env.OPENAI_MODEL}`
-  return { env, model, models: await listModels(env) }
+  return { env, model, models: await listModels(env), profile: existing, open }
 }
 
 export async function serveEditor(): Promise<void> {
-  await serve(process.stdin, process.stdout, configuration)
+  let opened: Promise<Profile> | undefined
+  const open = () => (opened ??= profile())
+  try {
+    await serve(process.stdin, process.stdout, () => configuration(open))
+  } finally {
+    (await opened)?.store.close()
+  }
 }

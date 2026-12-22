@@ -1140,7 +1140,7 @@ test('a conversation continues on this device while the device holding its check
   const reply = b.room.messages.get(second)!
   expect(reply.state).toBe('done')
   // The laptop left a clean tree on a commit this device has: nothing was lost.
-  expect(reply.parts).toEqual([{ kind: 'text', text: 'from Desk' }])
+  expect(reply.parts.filter((p) => p.kind === 'status').map((p) => p.title)).toEqual(['Context'])
   expect(text(reply)).toBe('from Desk')
   expect(reply.checkoutDevice).toBe(b.hardware.id)
   expect(used).toEqual([b.room.bound(thread.id)])
@@ -1404,6 +1404,71 @@ test('a hub from before ways of working still takes the turn, which runs as aske
   ])
   expect([...a.errors, ...b.errors]).toEqual([])
 }, 20_000)
+
+test('clearing starts a clean lineage on both devices; restore cannot graft arbitrary messages or interrupt a turn', async () => {
+  const { root, url } = hub()
+  const { left, right } = clones(root)
+  const release = Promise.withResolvers<void>()
+  const prompts: string[] = []
+  let original = ''
+  let archiveRead = ''
+  const run = async (req: HarnessRequest) => {
+    prompts.push(req.prompt)
+    if (prompts.length === 2) {
+      try {
+        await tool(req, 'torque_history_image', { message: original, index: 1 })
+        archiveRead = 'unexpected access'
+      } catch (error) {
+        archiveRead = String(error)
+      }
+      await release.promise
+    }
+    req.emit({ kind: 'text', text: `Answer ${prompts.length}` })
+  }
+  const a = await session(root, url, 'Book', run)
+  const b = await session(root, url, 'Desk', run)
+  cleanup.push(() => release.resolve())
+  a.room.setPath(left, '')
+  b.room.setPath(right, '')
+  const thread = (await a.room.create()).id
+  a.room.select(thread)
+  const turn = { images: [], provider: 'codex' as const, model: 'default', device: a.hardware.id }
+  const first = await a.agents.submit(a.room, a.room.thread!, {
+    ...turn, prompt: 'archived prompt', images: [{ mime: 'image/png', base64: 'iVBORw0KGgo=' }],
+  })
+  await until(() => a.room.messages.get(first)?.state !== 'running', 'first answer')
+  const saved = a.room.conversation
+  original = saved[0].id
+  const path = a.room.path()
+  await b.room.pull()
+  b.room.select(thread)
+  const clear = { op: 'clearHistory' as const, project, thread, expected: first }
+  await b.room.write(clear)
+  await expect(a.room.write(clear)).rejects.toThrow('Another device')
+  await a.room.pull()
+  expect(a.room.conversation).toEqual([])
+  expect(a.room.path()).toBe(path)
+  const restore = { op: 'restoreHistory' as const, project, thread, head: first }
+  await expect(a.room.write({ ...restore, expected: '', head: original })).rejects.toThrow('Backup not found')
+  const second = await a.agents.submit(a.room, a.room.thread!, { ...turn, prompt: 'fresh prompt' })
+  await expect(b.room.write({ ...restore, expected: second })).rejects.toThrow('in progress')
+  await expect(a.room.write({ ...clear, expected: second })).rejects.toThrow('in progress')
+  release.resolve()
+  await until(() => a.room.messages.get(second)?.state !== 'running', 'fresh answer')
+  expect(prompts[1]).toBe('fresh prompt')
+  expect(archiveRead).toContain('existing image from this conversation')
+  await b.room.write({ ...restore, expected: second })
+  await a.room.pull()
+  expect(a.room.conversation).toEqual(saved)
+  expect(a.room.thread!.backups?.map((entry) => entry.head)).toEqual([second, first])
+  const third = await a.agents.submit(a.room, a.room.thread!, { ...turn, prompt: 'after restore' })
+  await until(() => a.room.messages.get(third)?.state !== 'running', 'restored answer')
+  expect(prompts[2]).toContain('archived prompt')
+  expect(prompts[2]).toContain('Answer 1')
+  expect(prompts[2]).not.toContain('fresh prompt')
+  expect(a.room.path()).toBe(path)
+  expect([...a.errors, ...b.errors]).toEqual([])
+}, 15_000)
 
 test('a discarded conversation leaves the lists on every device and can never be continued', async () => {
   const { root, url } = hub()

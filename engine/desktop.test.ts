@@ -527,6 +527,58 @@ test('a turn carries the chosen checkout paths as references without reading fil
   expect(prompt).not.toContain('not part of the prompt')
 })
 
+test('History survives restart, preserves the whole chat and does not leak cleared or displaced turns to a model', async () => {
+  const requests: string[] = []
+  const model = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(req) {
+      if (req.method === 'GET') return Response.json({ data: [{ id: 'quick' }] })
+      requests.push(await req.text())
+      return Response.json({ choices: [{ message: { content: `Reply ${requests.length}` }, finish_reason: 'stop' }] })
+    },
+  })
+  cleanup.push(() => model.stop(true))
+  const d = await desktop({ OPENAI_BASE_URL: model.url.origin, OPENAI_API_KEY: 'local-test-key' })
+  let app = d.app
+  const last = (event: string) => d.events.findLast(([kind]) => kind === event)?.[1]
+  const send = async (prompt: string) => {
+    await app.execute({ op: 'send', provider: 'omp', model: 'openai/quick', prompt })
+    const id = last('sent')!.message
+    const answer = () => last('message')?.message as Message | undefined
+    await until(() => answer()?.id === id && answer()?.state !== 'running')
+    expect(answer()).toMatchObject({ id, state: 'done' })
+    return answer()!
+  }
+  await app.execute({ op: 'createProject', parent: d.directory, name: 'Private' })
+  await send('/chat old-topic')
+  const final = await send('/chat original-end')
+  const { project, thread, cwd } = d.states.at(-1)!
+  const target = { project, thread }
+  const original = [...(last('history')!.messages as Message[]).slice(0, -1), final]
+  await expect(app.execute({ op: 'clearHistory', ...target, expected: final.id, thread: id() })).rejects.toThrow('changed')
+  await app.execute({ op: 'clearHistory', ...target, expected: final.id })
+  expect(last('history')).toMatchObject({ ...target, messages: [], backups: [{ head: final.id }] })
+  await expect(app.execute({ op: 'clearHistory', ...target, expected: '' })).rejects.toThrow('already empty')
+  app = await d.restart()
+  expect(d.states.at(-1)).toMatchObject({ ...target, cwd })
+  expect(last('history')).toMatchObject({ messages: [], backups: [{ head: final.id }] })
+  await app.execute({ op: 'viewHistory', ...target, id: final.id })
+  expect(last('historyPreview')!.messages).toEqual(original)
+  const next = await send('/chat new-topic')
+  expect(requests.at(-1)).toContain('new-topic')
+  expect(requests.at(-1)).not.toMatch(/old-topic|original-end|Reply 1|Reply 2/)
+  await app.execute({ op: 'restoreHistory', ...target, expected: next.id, id: final.id })
+  expect(last('history')!.messages).toEqual(original)
+  expect(last('history')!.backups).toMatchObject([{ head: next.id, beforeRestore: true }, { head: final.id }])
+  const continued = await send('/chat continued')
+  expect(requests.at(-1)).toContain('old-topic')
+  expect(requests.at(-1)).toContain('Reply 2')
+  expect(requests.at(-1)).not.toContain('new-topic')
+  await app.execute({ op: 'restoreHistory', ...target, expected: continued.id, id: next.id })
+  expect((last('history')!.messages as Message[]).map((m) => m.id)).toEqual([next.parent, next.id])
+  expect(d.errors).toEqual([])
+})
+
 test('a project chip starts a separate worktree and links back without forwarding either chat history', async () => {
   const requests: string[] = []
   const model = Bun.serve({
@@ -767,6 +819,66 @@ test('a turn that ends rings once when asked to, and never for one stopped or wa
   expect(banners.at(-1)).toEqual([`${basename(folder)} · /chat hello`, 'Finished: echo slow'])
   expect(errors).toEqual([])
 })
+
+test('two temporary images need no permission; one workspace image grant covers other previews and earlier images', async () => {
+  const files: string[] = []
+  let prior = ''
+  const endpoint = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(req) {
+      if (req.method === 'GET') return Response.json({ data: [{ id: 'quick' }] })
+      const body = await req.json() as { tools: { function: { name: string } }[] }
+      const call = (name: string, args: unknown) =>
+        ({ id: id(), type: 'function', function: { name, arguments: JSON.stringify(args) } })
+      const calls = []
+      if (!body.tools.some((t) => t.function.name === 'torque_preview')) {
+        calls.push(call('load_tools', { names: ['torque_preview', 'torque_history_image'] }))
+      } else if (files.length) {
+        for (const value of files.splice(0)) calls.push(call('torque_preview', { kind: 'image', value }))
+      } else if (prior) {
+        calls.push(call('torque_history_image', { message: prior, index: 2 }))
+        prior = ''
+      }
+      const message = calls.length ? { content: null, tool_calls: calls } : { content: 'Finished.' }
+      return Response.json({ choices: [{ message, finish_reason: calls.length ? 'tool_calls' : 'stop' }] })
+    },
+  })
+  cleanup.push(() => endpoint.stop(true))
+  const d = await desktop({ OPENAI_BASE_URL: endpoint.url.origin, OPENAI_API_KEY: 'local-test-key' }, { approvals: 'ask' })
+  const { app, directory, events } = d
+  await app.execute({ op: 'createProject', parent: directory, name: 'Photos' })
+  const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvQAAAAAElFTkSuQmCC', 'base64')
+  for (const name of ['one.png', 'two.png']) {
+    writeFileSync(join(directory, name), pixel)
+    writeFileSync(join(directory, 'Photos', name), pixel)
+    files.push(realpathSync(join(directory, name)))
+  }
+  const last = (event: string) => events.findLast(([name]) => name === event)?.[1]
+  const turn = async (model: string, grant = false) => {
+    await app.execute({ op: 'send', prompt: 'Show the pictures', provider: 'omp', model: 'openai/' + model })
+    const mid = last('sent')!.message
+    const reply = () => last('message')?.message as Message | undefined
+    if (grant) {
+      await until(() => !!last('approval'))
+      expect(last('approval')!.alwaysScope).toContain('all image previews')
+      await app.execute({ op: 'approve', id: last('approval')!.id, allow: true, always: true })
+    }
+    await until(() => reply()?.id === mid && reply()?.state !== 'running')
+    expect(reply()!.state).toBe('done')
+    return reply()!
+  }
+  const temp = await turn('quick')
+  expect(temp.parts.filter((p) => p.image)).toHaveLength(2)
+  expect(last('approval')).toBeUndefined()
+  files.push('one.png', 'two.png')
+  const workspace = await turn('quick', true)
+  expect(workspace.parts.filter((p) => p.image)).toHaveLength(2)
+  prior = temp.id
+  const history = await turn('another')
+  expect(history.parts.filter((p) => p.image)).toHaveLength(1)
+  expect(events.filter(([name]) => name === 'approval')).toHaveLength(1)
+  expect(d.errors).toEqual([])
+}, 12_000)
 
 test('a question from an agent rings as a request, once', async () => {
   const args = JSON.stringify({ question: 'Which environment?', options: ['Staging', 'Production'] })

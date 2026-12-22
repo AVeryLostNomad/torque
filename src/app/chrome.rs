@@ -1675,6 +1675,7 @@ impl Torque {
         }
         if self.project().is_some() {
             for p in [
+                Panel::History,
                 Panel::Files,
                 Panel::Source,
                 Panel::Boards,
@@ -1685,6 +1686,9 @@ impl Torque {
                 let mut tool = icon_button(format!("tab-{}", p.icon()), p.title(), p.icon())
                     .when(self.panel == p, |e| picked(e).text_color(rgb(ACCENT)))
                     .on_click(cx.listener(move |this, _, w, cx| this.toggle_panel(p, w, cx)));
+                if p == Panel::History && !self.backups.is_empty() && !compact {
+                    tool = tool.w_auto().px(px(9.)).gap(px(5.)).child(dim("History"));
+                }
                 let count = match p {
                     Panel::Source => self.git.data.as_ref().map_or(0, |git| git.changes.len()),
                     _ => 0,
@@ -1918,18 +1922,13 @@ impl Torque {
         if open {
             surface = surface.occlude();
         }
-        if let Some(photo) = &self.zoom {
+        if self.zoom.is_some() {
             surface = surface
-                .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.zoom = None;
                     cx.notify()
                 }))
-                .child(
-                    img(photo.source.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                );
+                .child(self.image_viewer(w, cx));
         } else if let Some((key, dialog)) = dialog {
             let enter = Presence::new(key, true)
                 .transition(spring(340))
@@ -2003,7 +2002,7 @@ impl Torque {
         let (icon, text) = match release.state.as_str() {
             "ready" => (
                 "sparkles",
-                format!("Torque {version} is ready. It installs when you restart or quit."),
+                format!("Torque {version} is ready. Restart or quit once work finishes."),
             ),
             "installing" => ("rotate-cw", format!("Installing Torque {version}…")),
             _ => (

@@ -41,11 +41,21 @@ export function acp(cwd: string, req?: HarnessRequest): Protocol {
           send({ jsonrpc, id, error: { code: -32601, message: 'Unsupported host request' } })
           return
         }
-        const call = { ...tools.get(params.toolCall.toolCallId), ...params.toolCall }
+        const { toolCallId, ...call } = { ...tools.get(params.toolCall.toolCallId), ...params.toolCall }
         const allow = params.options.find((opt: Frame) => opt.kind === 'allow_once')
         const deny = params.options.find((opt: Frame) => opt.kind === 'reject_once')
-        const selected =
-          allow && (await approve(req, `Allow ${call.title || call.kind || 'tool'}?`, call)) ? allow : deny
+        // Only the transport ID changes on each execution. A bare display
+        // title with no arguments or target isn't a reusable permission.
+        const identified = call.rawInput != null || !!call.locations?.length || !!call.content?.length
+        // Only the protocol kind identifies a read. A diff or terminal
+        // describes a different action, even under a conflicting read label.
+        const read =
+          call.kind === 'read' &&
+          (call.content == null ||
+            (Array.isArray(call.content) && call.content.every((block: Frame) => block?.type === 'content')))
+        const title = `Allow ${call.title || call.kind || 'tool'}?`
+        const target = read ? { category: 'file-read' as const } : identified ? undefined : false
+        const selected = allow && (await approve(req, title, call, target)) ? allow : deny
         const outcome = selected ? { outcome: 'selected', optionId: selected.optionId } : { outcome: 'cancelled' }
         send({ jsonrpc, id, result: { outcome } })
         return

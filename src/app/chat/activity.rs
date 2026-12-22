@@ -89,6 +89,7 @@ fn status(part: &Part, mut body: impl FnMut(&str) -> Option<AnyElement>) -> Div 
             );
         }
         Some("Usage") => ("chart-no-axes-column", FAINT),
+        Some("Context") => ("gauge", MUTED),
         _ if text.starts_with("Committed ") => ("git-commit-horizontal", MINT),
         _ if text.starts_with("Changes were not committed")
             || text.ends_with("were not carried over.") =>

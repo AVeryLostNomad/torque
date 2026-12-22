@@ -8,6 +8,8 @@ mod editor;
 mod fields;
 mod file_tabs;
 mod fuzzy;
+mod history;
+mod image_viewer;
 mod inspector;
 mod links;
 mod notifications;
@@ -49,6 +51,7 @@ use std::{
 enum Panel {
     #[default]
     Closed,
+    History,
     Files,
     Source,
     Boards,
@@ -60,6 +63,7 @@ enum Panel {
 impl Panel {
     fn title(self) -> &'static str {
         match self {
+            Self::History => "History",
             Self::Files => "Files",
             Self::Source => "Source control",
             Self::Boards => "GitHub Projects",
@@ -72,6 +76,7 @@ impl Panel {
     }
     fn icon(self) -> &'static str {
         match self {
+            Self::History => "clock",
             Self::Files => "files",
             Self::Source => "git-branch",
             Self::Boards => "columns-3",
@@ -171,7 +176,7 @@ struct BoardView {
 }
 #[derive(Default)]
 struct PreviewView {
-    image: Option<Photo>,
+    frames: preview::Frames,
     label: String,
     device: String,
     targets: Vec<Target>,
@@ -259,6 +264,7 @@ struct Composer {
 }
 pub struct Torque {
     bridge: Option<Bridge>,
+    worker: u32,
     fatal: Option<String>,
     focus: FocusHandle,
     fields: Fields,
@@ -266,6 +272,8 @@ pub struct Torque {
     projects: Vec<Project>,
     threads: HashMap<String, Vec<Thread>>,
     messages: Vec<Message>,
+    backups: Vec<Backup>,
+    history_preview: Option<(String, Vec<Message>)>,
     ready: bool,
     prefs: Option<Prefs>,
     // The terminal under the conversation.
@@ -318,7 +326,7 @@ pub struct Torque {
     setup: Option<projects::Setup>,
     resume_sync: Option<String>,
     approvals: VecDeque<Approval>,
-    zoom: Option<Photo>,
+    zoom: Option<image_viewer::Viewer>,
     pending: HashMap<u64, String>,
     sequence: u64,
     notice: Option<(bool, String)>,
@@ -361,8 +369,7 @@ impl Torque {
         let fields = Fields::new(window, cx);
         file_tabs::install(cx);
         let composer = Composer::new(window, cx);
-        // Closing the window leaves Torque running, so this device stays
-        // reachable for delegated work. Quit ends it.
+        // The tray keeps the UI warm. The worker doesn't depend on it.
         let stay = Rc::new(Cell::new(crate::tray::available()));
         let keep = stay.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -371,16 +378,11 @@ impl Torque {
             }
             !keep.get()
         });
-        cx.on_release(|this, _| {
-            if let Some(bridge) = &this.bridge {
-                bridge.send(json!({"op":"quit"}));
-            }
-        })
-        .detach();
         cx.observe_window_activation(window, |this, window, _| this.report_focus(window))
             .detach();
         Self {
             bridge,
+            worker: 0,
             fatal,
             focus,
             fields,
@@ -389,6 +391,8 @@ impl Torque {
             projects: vec![],
             threads: HashMap::new(),
             messages: vec![],
+            backups: vec![],
+            history_preview: None,
             ready: false,
             prefs: None,
             dock: false,
@@ -495,7 +499,7 @@ impl Torque {
             self.pending.insert(self.sequence, op);
         }
         if !self.bridge.as_ref().is_some_and(|b| b.send(value)) {
-            self.fatal = Some("The local engine disconnected. Reopen Torque to continue.".into())
+            self.fatal = Some("The worker disconnected. Reopen Torque to reconnect.".into())
         }
         cx.notify();
     }
@@ -566,7 +570,8 @@ impl Torque {
                 self.notify(message, true, cx)
             }
             Event::Notice { message } => self.notify(message, false, cx),
-            Event::Boot => {
+            Event::Boot { worker } => {
+                self.worker = worker;
                 self.setup = None;
                 self.runnables
                     .save_failed("The engine restarted. Check the saved commands and try again.");
@@ -628,9 +633,12 @@ impl Torque {
                     }
                     self.switch_draft(&state, window, cx);
                     self.messages.clear();
+                    self.backups.clear();
+                    self.history_preview = None;
                     self.expanded.clear();
                     self.chat_scroll = ScrollHandle::new();
                     self.preview = PreviewView::default();
+                    self.fields.set("url", "", window, cx);
                     if self.popup.composer() {
                         self.popup = Popup::None;
                     }
@@ -764,8 +772,31 @@ impl Torque {
                 thread: t,
                 project: p,
                 messages,
+                backups,
             } if &t == thread && &p == project => {
+                self.backups = backups;
+                if self
+                    .messages
+                    .first()
+                    .is_some_and(|old| messages.first().is_none_or(|new| new.id != old.id))
+                {
+                    self.zoom = None;
+                    self.expanded.clear();
+                    self.composer.sent_keys.clear();
+                    self.chat_scroll = ScrollHandle::new();
+                }
                 self.receive_history(messages);
+                if self.busy("restoreHistory") && self.panel == Panel::History {
+                    self.open_panel(Panel::Closed, window, cx);
+                }
+            }
+            Event::HistoryPreview {
+                thread: t,
+                project: p,
+                head,
+                messages,
+            } if &t == thread && &p == project && self.panel == Panel::History => {
+                self.history_preview = Some((head, messages));
             }
             Event::Message { thread: t, message } if &t == thread => {
                 if let Some(last) = self.messages.last_mut().filter(|m| m.id == message.id) {
@@ -891,16 +922,29 @@ impl Torque {
             } if &p == project => self.on_runnables(cwd, items, suggesting),
             Event::Frame {
                 image,
+                url,
                 label,
                 device,
                 thread: t,
             } if t.as_ref() == Some(thread) => {
-                self.preview.image = image;
-                self.preview.label = label.unwrap_or_default();
-                self.preview.device = device.unwrap_or_default();
+                let label = label.unwrap_or_default();
+                let device = device.unwrap_or_default();
+                if image.is_none() || self.preview.label != label || self.preview.device != device {
+                    self.preview.frames = preview::Frames::default();
+                    self.preview.label = label;
+                    self.preview.device = device;
+                    cx.notify();
+                }
+                if let Some(photo) = image {
+                    self.preview.frames.push(photo.source, url, window, cx);
+                }
+                return;
             }
             Event::PreviewStarted { thread: t, label } if &t == thread => {
-                self.preview.label = label;
+                if self.preview.label != label {
+                    self.preview.frames = preview::Frames::default();
+                    self.preview.label = label;
+                }
                 self.open_panel(Panel::Preview, window, cx);
             }
             Event::Inspection { image, text } => {
@@ -936,7 +980,7 @@ impl Torque {
                 }
                 self.release = (release.state != "current").then_some(release);
             }
-            Event::Restart => cx.quit(),
+            Event::Restart | Event::Quit => cx.quit(),
             // The language reference reads best where commands are typed.
             Event::Compiled { script } => {
                 self.console.jobs.retain(|j| j.id != "reference");
@@ -963,16 +1007,24 @@ impl Torque {
                 source,
                 device,
                 tag,
+                restored,
+                text,
+                exit,
             } => {
                 let tab = terminal::job_tab(&tag);
-                if tab == TerminalTab::Run {
-                    // Opening on the engine's reply avoids an empty tab if
-                    // preparing the checkout failed or the user moved on.
-                    if project == self.workspace.project && thread == self.workspace.thread {
+                if project == self.workspace.project && thread == self.workspace.thread {
+                    if restored && exit.is_none() {
+                        // Show live output without stealing focus from the composer.
+                        self.console.tab = tab;
+                        self.dock = true;
+                    } else if !restored && tab == TerminalTab::Run {
                         self.show_terminal(tab, window, cx);
                     }
-                } else if let Some(block) = self.blocks.get_mut(&tag) {
+                }
+                if tab != TerminalTab::Run && !tag.is_empty() {
+                    let block = self.blocks.entry(tag).or_default();
                     block.job.clone_from(&id);
+                    block.device.clone_from(&device);
                 }
                 self.console.push_job(Job {
                     id,
@@ -982,8 +1034,8 @@ impl Torque {
                     thread,
                     source,
                     device,
-                    text: String::new(),
-                    exit: None,
+                    text,
+                    exit,
                 });
             }
             Event::Terminal { id, text } => {
@@ -1027,6 +1079,8 @@ impl Torque {
                 project: p,
                 thread: t,
                 flagged,
+                once_only,
+                always_scope,
                 reason,
                 intent,
             } => {
@@ -1038,6 +1092,8 @@ impl Torque {
                     project: p,
                     thread: t,
                     flagged,
+                    once_only,
+                    always_scope,
                     reason,
                     intent,
                 });
@@ -1148,6 +1204,9 @@ impl Torque {
         if self.panel == Panel::Preview && panel != Panel::Preview {
             self.issue(json!({"op":"watch","enabled":false}), cx)
         }
+        if panel != Panel::History {
+            self.history_preview = None;
+        }
         self.panel = panel;
         self.load_panel(panel, window, cx);
         match panel {
@@ -1215,7 +1274,7 @@ impl Torque {
             "fileAsk" => self.request_file_edit(window, cx),
             "commit" => self.commit_changes(window, cx),
             "envKey" | "envValue" => self.save_env_row(window, cx),
-            "url" => self.preview_url(cx),
+            "url" => self.preview_url(window, cx),
             "type" => self.preview_type(window, cx),
             "device" => self.update_device(self.workspace.hardware.accepting, cx),
             _ => {}

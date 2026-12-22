@@ -117,6 +117,57 @@ test.if(process.env.TORQUE_TEST_IOS === '1')(
 )
 
 test.if(process.env.TORQUE_TEST_CHROME === '1')(
+  'preview links track top-level redirects, history-only URL changes and back, not iframes',
+  async () => {
+    const back = Promise.withResolvers<void>()
+    const site = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req) {
+        const { pathname } = new URL(req.url)
+        if (pathname === '/') return Response.redirect(new URL('/world/?seed=Rowan#north', req.url).href)
+        if (pathname === '/back') back.resolve()
+        const html = pathname === '/world/'
+          ? `<iframe hidden src="/inner"></iframe><script>
+              onclick = () => history.pushState(null, '', '?seed=Birch#east')
+              onpopstate = () => fetch('/back')
+            </script>`
+          : `<script>location.hash = 'iframe'</script>`
+        return new Response(html, { headers: { 'Content-Type': 'text/html' } })
+      },
+    })
+    const addresses: (string | undefined)[] = []
+    const errors: string[] = []
+    try {
+      const preview = await open(
+        { kind: 'web', value: site.url.href, label: 'World viewer' },
+        '.',
+        (_, url) => addresses.push(url),
+        (error) => errors.push(error),
+        new AbortController().signal
+      )
+      try {
+        const original = `${site.url}world/?seed=Rowan#north`
+        expect(addresses.at(-1)).toBe(original)
+        await preview.interact({ kind: 'click', x: 0.5, y: 0.5 })
+        await preview.interact({ kind: 'snapshot' })
+        expect(addresses.at(-1)).toBe(`${site.url}world/?seed=Birch#east`)
+        await preview.interact({ kind: 'back' })
+        await back.promise
+        await preview.interact({ kind: 'snapshot' })
+        expect(addresses.at(-1)).toBe(original)
+        expect(errors).toEqual([])
+      } finally {
+        await preview.close()
+      }
+    } finally {
+      await site.stop(true)
+    }
+  },
+  15_000
+)
+
+test.if(process.env.TORQUE_TEST_CHROME === '1')(
   'isolated browser renders a local page, limits network, inspects, clicks, types and crops',
   async () => {
     let foreignRequests = 0

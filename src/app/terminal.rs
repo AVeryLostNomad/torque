@@ -106,6 +106,15 @@ impl Torque {
         }
     }
     fn clear_terminal(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<_> = self
+            .console
+            .jobs_for(&self.workspace, self.console.tab)
+            .filter(|job| job.exit.is_some())
+            .map(|job| &job.id)
+            .collect();
+        if !ids.is_empty() {
+            self.issue(json!({"op":"forgetJobs","ids":ids}), cx);
+        }
         self.console
             .clear_finished(&self.workspace, self.console.tab);
         cx.notify();

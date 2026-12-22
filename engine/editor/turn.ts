@@ -8,7 +8,7 @@ import { redactor } from '../agent/loop/safety.ts'
 import { runAgent } from '../agent/run.ts'
 import { allowed } from '../agent/workspace/safe.ts'
 import { id, picture } from '../protocol.ts'
-import type { Activity, Picture } from '../types.ts'
+import type { Activity, ApprovalTarget, Picture } from '../types.ts'
 import { check, object, RpcError, type Fields, type Send } from './protocol.ts'
 
 export async function workspace(cwd: unknown) {
@@ -67,7 +67,13 @@ const kinds: Record<string, string> = {
 }
 const content = (text: string) => ({ type: 'content', content: { type: 'text', text } })
 
-type Permission = (sessionId: string, toolCall: Fields, signal: AbortSignal) => Promise<boolean>
+export type Permission = (
+  sessionId: string,
+  toolCall: Fields & { title: string; rawInput: string },
+  model: string,
+  signal: AbortSignal,
+  target?: ApprovalTarget
+) => Promise<boolean>
 export type Session = {
   sessionId: string
   cwd: string
@@ -142,14 +148,14 @@ export async function prompt(
       } else update({ sessionUpdate: 'agent_message_chunk', content: block })
     }
   }
-  async function approve(title: string, detail: string) {
+  const approve: DirectRequest['approve'] = async (title, detail, target) => {
     signal.throwIfAborted()
     // Startup actions (e.g. project MCP discovery) can require consent before the model calls any tool.
     const active = tool && tool.result === undefined ? tool : undefined
     const toolCallId = active?.toolCallId ?? id()
     const call = { toolCallId, title, status: 'pending', content: [content(detail)], rawInput: detail }
     update({ sessionUpdate: active ? 'tool_call_update' : 'tool_call', ...call })
-    const allowed = await permission(sessionId, call, signal)
+    const allowed = await permission(sessionId, call, model, signal, target)
     if (!active || !signal.aborted) {
       const status = allowed && !signal.aborted ? (active ? 'in_progress' : 'completed') : 'failed'
       update({ sessionUpdate: 'tool_call_update', toolCallId, status })

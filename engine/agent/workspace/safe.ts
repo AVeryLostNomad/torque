@@ -6,7 +6,7 @@ import { z } from 'zod'
 import { hasPrivateKey, sensitive, statIfPresent, validate } from '../../git/files.ts'
 import { MiB } from '../../git/process.ts'
 import { hasCredentials, privatePath } from '../../git/safety.ts'
-import type { Inspection } from '../../types.ts'
+import type { ApprovalTarget, Inspection } from '../../types.ts'
 import type { DirectRequest, Tool } from '../contracts.ts'
 import { interruptible, redactor, type Clean } from '../loop/safety.ts'
 
@@ -159,7 +159,8 @@ export class Workspace {
     databasePath(path)
     await this.approve(
       `Inspect SQLite database: ${path}`,
-      'Allow one read-only preview of tables or rows. Data may be shared with the model.'
+      'Allow a read-only preview of tables or rows. Data may be shared with the model.',
+      { category: 'file-read' }
     )
     return this.#read(path, fileLimit, databasePath)
   }
@@ -197,11 +198,11 @@ export class Workspace {
     return text
   }
 
-  async approve(title: string, diff: string) {
+  async approve(title: string, diff: string, target?: ApprovalTarget) {
     this.checkContent(diff)
     this.signal.throwIfAborted()
     if (this.clean(diff) !== diff || this.clean(title) !== title) throw new Error('Cannot approve a sensitive diff.')
-    const approved = await interruptible(this.signal, this.req.approve(title, diff))
+    const approved = await interruptible(this.signal, this.req.approve(title, diff, target))
     this.signal.throwIfAborted()
     if (!approved) throw new Error(`Permission denied: ${title}`)
   }

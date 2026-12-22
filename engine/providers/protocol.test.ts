@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { link, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, realpath, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import type { Activity, HarnessRequest, Provider } from '../types.ts'
 import { NativeSteering } from '../agent/loop/steering.ts'
 import { acp } from './acp.ts'
@@ -36,6 +36,92 @@ function context(provider: Provider) {
     },
   }
 }
+
+const allowReads: HarnessRequest['approve'] = async (_, detail, target) => {
+  expect(detail).not.toContain('not-in-prose')
+  return typeof target === 'object' && target.category === 'file-read'
+}
+
+test('Codex: a read grant covers both filesystem schemas but no mixed grants or shell commands', async () => {
+  const { req, frames, send } = context('codex')
+  req.approve = allowReads
+  const wire = codex(req)
+  const ask = async (permissions: Frame) => {
+    const params = { permissions, reason: 'Read a file', cwd: req.cwd }
+    await wire.receive({ id: 1, method: 'item/permissions/requestApproval', params }, send)
+    return frames.at(-1)?.result
+  }
+  const read = ['/tmp/not-in-prose.json']
+  const entry = { path: { type: 'path', path: '/other.txt' }, access: 'read' }
+  const entries = [entry, { path: { type: 'special', value: { kind: 'project_roots' } }, access: 'read' }]
+  for (const permissions of [
+    { fileSystem: { read, write: [], entries: null }, network: null },
+    { fileSystem: { entries, read: null, write: null }, network: { enabled: false } },
+    { fileSystem: { entries: [{ path: { type: 'glob_pattern', pattern: '*.md' }, access: 'read' }], globScanMaxDepth: 3 } },
+  ]) {
+    expect(await ask(permissions)).toEqual({ permissions, scope: 'turn' })
+  }
+  for (const permissions of [
+    { fileSystem: { read, write: ['/output'] } },
+    { fileSystem: { read, entries: [...entries, { ...entry, access: 'write' }] } },
+    { fileSystem: { read }, network: { enabled: true } },
+    { fileSystem: { read }, network: { enabled: false, hosts: ['example.org'] } },
+    { fileSystem: { entries }, other: { enabled: true } },
+    { fileSystem: { entries, execute: ['/bin/sh'] } },
+    { fileSystem: { entries: [{ ...entry, write: true }] } },
+    { fileSystem: { entries: [{ ...entry, path: { ...entry.path, write: true } }] } },
+    { fileSystem: { entries: [{ access: 'read' }] } },
+    { fileSystem: { read: [], entries: [] } },
+  ]) {
+    expect(await ask(permissions)).toEqual({ permissions: {}, scope: 'turn' })
+  }
+  const params = {
+    command: 'cat a > b',
+    commandActions: [{ type: 'read', name: 'a', path: 'a', command: 'cat a' }],
+    additionalPermissions: { fileSystem: { read } },
+  }
+  await wire.receive({ id: 2, method: 'item/commandExecution/requestApproval', params }, send)
+  expect(frames.at(-1)?.result).toEqual({ decision: 'decline' })
+})
+
+test('Claude: only native Read uses the file grant, even with redacted paths', async () => {
+  const { req, frames, send } = context('claude')
+  req.approve = allowReads
+  const wire = claude(req)
+  const ask = async (tool_name: string, input: Frame) => {
+    const request = { subtype: 'can_use_tool', tool_name, input }
+    await wire.receive({ type: 'control_request', request_id: 'p', request }, send)
+    return frames.at(-1)?.response.response.behavior
+  }
+  expect(await ask('Read', { file_path: '/a', offset: 3 })).toBe('allow')
+  expect(await ask('Read', { file_path: '/not-in-prose.png' })).toBe('allow')
+  for (const tool of ['mcp__other__Read', 'ReadMcpResourceTool', 'Edit', 'Bash', 'SendUserFile']) {
+    expect(await ask(tool, { file_path: '/a.png', kind: 'read', category: 'file-read' })).toBe('deny')
+  }
+})
+
+test('ACP: only structured reads qualify, including a kind supplied by the pending tool call', async () => {
+  const { req, frames, send } = context('agy')
+  req.approve = allowReads
+  const wire = acp(req.cwd, req)
+  const sessionId = 's'
+  await wire.receive({ id: 2, result: { sessionId } }, send)
+  const options = [{ kind: 'allow_once', optionId: 'once' }, { kind: 'reject_once', optionId: 'no' }]
+  const ask = async (toolCall: Frame) => {
+    const params = { sessionId, toolCall, options }
+    await wire.receive({ id: 42, method: 'session/request_permission', params }, send)
+    return frames.at(-1)?.result.outcome.optionId
+  }
+  const update = { sessionUpdate: 'tool_call', kind: 'read', toolCallId: 'a', locations: [{ path: 'a' }] }
+  await wire.receive({ method: 'session/update', params: { sessionId, update } }, send)
+  expect(await ask({ toolCallId: 'a' })).toBe('once')
+  expect(await ask({ toolCallId: 'a', kind: 'edit' })).toBe('no')
+  expect(await ask({ toolCallId: 'b', kind: 'read', rawInput: { path: 'b' } })).toBe('once')
+  const lookalike = { toolCallId: 'c', title: 'Read', name: 'read_file', rawInput: { kind: 'read', path: 'c.png' } }
+  expect(await ask({ ...lookalike, _meta: { kind: 'read' } })).toBe('no')
+  expect(await ask({ ...lookalike, kind: 'execute' })).toBe('no')
+  expect(await ask({ ...lookalike, kind: 'read', content: [{ type: 'diff', path: 'c', newText: 'changed' }] })).toBe('no')
+})
 
 test('Codex: only active-thread text, one-time denied grant, raw and saved image generations', async () => {
   const { req, events, frames, send } = context('codex')
@@ -216,21 +302,58 @@ test('Codex: a view stores one bounded preview in order, never reads unrelated o
     expect(results.every((e) => e.title === 'Failed' && e.text !== 'Completed')).toBe(true)
 
     const screenshot = join(root, 'screenshot.png')
-    await writeFile(screenshot, png)
-    const asked: string[] = []
-    req.confirmPreview = async (path) => {
-      asked.push(path)
-      return asked.length > 1
-    }
-    await view('traversal', '../other.png')
-    await view('refused', screenshot)
-    expect(events.at(-1)).toMatchObject({ kind: 'status', text: 'Preview not shared.' })
-    expect(events.find((e) => e.kind === 'result' && e.id === 'refused')?.title).toBe('View image')
+    await writeFile(screenshot, Buffer.concat([png, Buffer.from('private trailer')]))
+    await view('remote', screenshot)
+    req.temporaryPreviews = true
+    await view('traversal', '../screenshot.png')
     await view('hardlink', outside)
+    const secret = join(root, '.env.png')
+    await writeFile(secret, png)
+    await view('private', secret)
+    await mkdir(join(root, '.git'))
+    const metadata = join(root, '.git', 'secret.png')
+    await writeFile(metadata, png)
+    await view('metadata', metadata)
+    if (process.platform !== 'win32') {
+      const alias = join(root, 'alias.png')
+      await symlink(screenshot, alias)
+      await view('link', alias)
+    }
     expect(events.some((e) => e.image)).toBe(false)
     await view('allowed', screenshot)
-    expect(asked).toEqual([screenshot, outside, screenshot])
-    expect(events.filter((e) => e.image).map((e) => e.id)).toEqual(['allowed'])
+    const previews = events.filter((e) => e.image)
+    expect(previews.map((e) => e.id)).toEqual(['allowed'])
+    expect(Buffer.from(previews[0].image!.base64, 'base64').includes('private trailer')).toBe(false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('Codex: separate temporary PNG and JPEG views display without any approval', async () => {
+  const { req, events, send } = context('codex')
+  const root = await mkdtemp(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'torque previews '))
+  try {
+    req.cwd = join(root, 'checkout')
+    await mkdir(req.cwd)
+    req.temporaryPreviews = true
+    let approvals = 0
+    req.approve = async () => {
+      approvals++
+      return false
+    }
+    const wire = codex(req)
+    await wire.receive({ id: 2, result: { thread: { id: 't' } } }, send)
+    const first = join(root, 'first.png')
+    const second = join(root, 'second.jpg')
+    const bytes = Buffer.from(pixel, 'base64')
+    await writeFile(first, bytes)
+    await writeFile(second, await new Bun.Image(bytes).jpeg().buffer())
+    for (const [id, path] of [['first', first], ['second', await realpath(second)]]) {
+      const item = { type: 'imageView', id, path }
+      await wire.receive({ method: 'item/completed', params: { threadId: 't', item } }, send)
+    }
+    expect(events.filter((e) => e.kind === 'image').map((e) => e.id)).toEqual(['first', 'second'])
+    expect(approvals).toBe(0)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

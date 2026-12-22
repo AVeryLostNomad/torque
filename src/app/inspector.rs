@@ -114,6 +114,9 @@ impl Torque {
         self.panel == Panel::Source && self.git.viewing
     }
     pub(super) fn step_back(&mut self) -> bool {
+        if self.panel == Panel::History && self.history_preview.take().is_some() {
+            return true;
+        }
         if !self.reading() {
             return false;
         }
@@ -352,6 +355,7 @@ impl Torque {
                 .on_click(cx.listener(|this, _, w, cx| this.open_panel(Panel::Closed, w, cx))),
         );
         let child = match panel {
+            Panel::History => self.history_panel(cx),
             Panel::Files => self.file_panel(w, cx),
             Panel::Source => self.git_panel(w, cx),
             Panel::Settings => self.settings(w, cx),

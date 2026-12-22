@@ -109,6 +109,7 @@ pub struct Workspace {
     pub accounts: Vec<AccountRow>,
     /// `auto`: a small model clears routine commands; `ask`: every one waits for a person.
     pub approvals: String,
+    pub has_approvals: bool,
     /// The model auto mode asks; empty when none is available.
     pub guard_model: String,
     /// The small model that names conversations and makes suggestions.
@@ -368,6 +369,14 @@ pub struct Suggestion {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Backup {
+    pub head: String,
+    pub at: i64,
+    pub preview: String,
+    pub before_restore: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Message {
     pub id: String,
     pub role: String,
@@ -607,9 +616,24 @@ pub struct Approval {
     pub thread: String,
     /// Auto mode stopped this one: why, and what the agent says it was doing.
     pub flagged: bool,
+    pub once_only: bool,
+    pub always_scope: Option<String>,
     pub reason: String,
     pub intent: String,
 }
+
+/// A worker can outlive the UI version that launched it. An omitted address
+/// is distinct from a worker explicitly reporting no link for this frame.
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+pub enum FrameUrl {
+    Page(String),
+    Unavailable,
+    #[default]
+    #[serde(skip)]
+    Unreported,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 pub enum Event {
@@ -623,8 +647,10 @@ pub enum Event {
     Notice {
         message: String,
     },
-    /// The engine has just started. A second one means it was restarted under us.
-    Boot,
+    /// Attached to a worker, which may already be running a turn.
+    Boot {
+        worker: u32,
+    },
     Complete {
         ticket: u64,
         op: String,
@@ -658,6 +684,14 @@ pub enum Event {
     History {
         thread: String,
         project: String,
+        messages: Vec<Message>,
+        #[serde(default)]
+        backups: Vec<Backup>,
+    },
+    HistoryPreview {
+        thread: String,
+        project: String,
+        head: String,
         messages: Vec<Message>,
     },
     Message {
@@ -756,6 +790,8 @@ pub enum Event {
     },
     Frame {
         image: Option<Photo>,
+        #[serde(default)]
+        url: FrameUrl,
         label: Option<String>,
         device: Option<String>,
         thread: Option<String>,
@@ -801,6 +837,7 @@ pub enum Event {
         release: Release,
     },
     Restart,
+    Quit,
     Compiled {
         script: String,
     },
@@ -815,6 +852,11 @@ pub enum Event {
         device: String,
         #[serde(default)]
         tag: String,
+        #[serde(default)]
+        restored: bool,
+        #[serde(default)]
+        text: String,
+        exit: Option<i32>,
     },
     Terminal {
         id: String,
@@ -859,6 +901,10 @@ pub enum Event {
         thread: String,
         #[serde(default)]
         flagged: bool,
+        #[serde(default, rename = "onceOnly")]
+        once_only: bool,
+        #[serde(rename = "alwaysScope")]
+        always_scope: Option<String>,
         #[serde(default)]
         reason: String,
         #[serde(default)]

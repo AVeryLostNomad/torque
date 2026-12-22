@@ -15,7 +15,7 @@ export const text = (message: Message) =>
 // Conversations are saved by their first message. Earlier versions saved a
 // placeholder for every "New conversation" click: those are not listed.
 export const emptyDraft = (thread: Thread) =>
-  !thread.head && !thread.card && !thread.origin && thread.title === 'New conversation'
+  !thread.head && !thread.backups?.length && !thread.card && !thread.origin && thread.title === 'New conversation'
 export type Identity = { id: number; login: string }
 export type Actor = { user: Identity; deviceId: string }
 export type Project = {
@@ -39,6 +39,11 @@ export type Thread = {
   origin?: string
   card?: string
   deleted?: boolean
+  // A finished transcript is immutable. A saved head retains all of it,
+  // including pictures and tool output, without copying it into the index.
+  backups?: { head: string; at: number; preview: string; beforeRestore: boolean }[]
+  // Clearing/restoring text does not move the worktree back in time.
+  checkout?: { id: string; userId: number; device: string }
 }
 export type Message = {
   kind: 'message'
@@ -193,6 +198,8 @@ export const operation = z.discriminatedUnion('op', [
   // A conversation is named after its first message once a small model has read it.
   z.object({ op: z.literal('title'), project, thread, title: short }),
   z.object({ op: z.literal('rewind'), project, thread, head: parent, expected: identifier }),
+  z.object({ op: z.literal('clearHistory'), project, thread, expected: identifier }),
+  z.object({ op: z.literal('restoreHistory'), project, thread, expected: parent, head: identifier }),
   z.object({ op: z.literal('discard'), project, thread, expected: parent }),
   z.object({
     op: z.literal('begin'),

@@ -219,7 +219,7 @@ impl Torque {
                 .child(Textarea::new(&self.fields.automation).aria_label("Automation prompt"))
                 .child(row().gap(px(7.)).child(primary("enable-rule","Save rule","check").on_click(cx.listener(move|this,_,_,cx|{
                     let prompt=this.fields.automation.read(cx).value().to_string();if prompt.trim().is_empty(){this.notify("Enter an automation prompt.",true,cx);return}
-                    this.prompt("Start automatic agent runs?",format!("New cards will start {} in new worktrees on {}. This may use model credits.",provider_label(&this.composer.provider),this.workspace.hardware.name),"Enable",json!({"op":"workflow","board":key,"provider":this.composer.provider,"model":this.composer.model,"prompt":prompt}),cx)
+                    this.prompt("Start automatic agent runs?",format!("New cards will start {} in new worktrees on {}, even after you quit the UI. This may use model credits.",provider_label(&this.composer.provider),this.workspace.hardware.name),"Enable",json!({"op":"workflow","board":key,"provider":this.composer.provider,"model":this.composer.model,"prompt":prompt}),cx)
                 }))).when(rule.is_some(),|e|e.child(button("disable-rule","Disable","").on_click(cx.listener(move|this,_,_,cx|{
                     this.board.automating=false;this.issue(json!({"op":"workflow","board":off,"provider":this.composer.provider,"prompt":""}),cx)
                 }))))));

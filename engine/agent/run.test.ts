@@ -437,6 +437,39 @@ test('condenses old turns without orphaning tool results or duplicating the requ
   expect(compact.events.at(-1)).toMatchObject({ kind: 'status', title: 'Torque compact', text: 'History compacted.' })
 })
 
+test('direct context uses the resolved window, keeps fitting long turns and accounts for live tool batches', async () => {
+  const history: DirectRequest['history'] = [{ role: 'user', text: `Original task: ${'界'.repeat(18_000)}` }]
+  const large = fixture({ history, prompt: '/chat What now?' })
+  await large.run(async () => response('Continue.'))
+  expect(large.requests[0].messages[0].text).toBe(history[0].text)
+  expect(large.events.find((e) => e.title === 'Context')?.text).not.toContain('compacted')
+
+  const small = fixture({ history })
+  small.loaders.workspaceTools = async () => ({
+    tools: [readOnly(async () => ({ text: `Evidence: ${'𐐀'.repeat(8000)} end of report` }))],
+  })
+  await small.run(
+    async () =>
+      small.requests.length === 1 ? response('', [{ name: 'read', id: 'batch', args: {} }]) : response('Done.'),
+    4096
+  )
+  const messages = small.requests[1].messages
+  expect(messages[0].text).toContain('Original task:')
+  expect(messages[1]).toMatchObject({ role: 'user', text: small.req.prompt })
+  expect(messages[2].text).toContain('end of report')
+  expect(messages.some((m) => m.role === 'tool' || (m.role === 'assistant' && m.calls.length))).toBe(false)
+  expect(small.events.findLast((e) => e.title === 'Context')?.text).toContain('1 earlier turn compacted · 1 step compacted')
+})
+
+test('a direct prompt that cannot fit with its attachment fails before sending', async () => {
+  const f = fixture({
+    prompt: `/chat ${'字'.repeat(1600)}`,
+    images: [{ mime: 'image/png', base64: 'aGVsbG8=' }],
+  })
+  await expect(f.run(async () => response('Unexpected.'), 4096)).rejects.toThrow('exceeds the model context')
+  expect(f.requests).toEqual([])
+})
+
 test('literal rule interrupts split tokens before dispatch and advisor can reject a revised proposal', async () => {
   let executed = false
   const f = fixture({ prompt: '/rule risky => inspect first\n/advisor /think low Fix it ultrathink' })

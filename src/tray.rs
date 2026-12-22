@@ -1,6 +1,4 @@
-//! Keeps Torque alive without a window. Closing the window hides it and a
-//! tray icon brings it back, so this device stays reachable for work
-//! delegated from another one.
+//! Hides and restores the UI. The worker doesn't need a tray or a window.
 use gpui::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -30,7 +28,7 @@ mod native {
 
     fn build() -> Result<(TrayIcon, async_channel::Receiver<Pick>), Box<dyn std::error::Error>> {
         let open = MenuItem::new("Open Torque", true, None);
-        let quit = MenuItem::new("Quit Torque", true, None);
+        let quit = MenuItem::new("Quit Torque UI", true, None);
         let menu = Menu::new();
         menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit])?;
         let (picks, inbox) = async_channel::unbounded();

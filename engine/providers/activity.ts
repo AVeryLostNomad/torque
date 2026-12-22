@@ -1,6 +1,6 @@
 import { todoText } from '../todo.ts'
 import { MiB } from '../git/process.ts'
-import type { HarnessRequest } from '../types.ts'
+import type { ApprovalTarget, HarnessRequest } from '../types.ts'
 import { redact, type Frame } from './process.ts'
 
 function display(value: unknown): string {
@@ -17,7 +17,7 @@ function display(value: unknown): string {
   return text.length > 32_768 ? text.slice(0, 32_768) + '\n[truncated]' : text
 }
 
-export async function approve(req: HarnessRequest, title: string, detail: unknown) {
+export async function approve(req: HarnessRequest, title: string, detail: unknown, target?: ApprovalTarget) {
   if (req.signal.aborted) return false
   const description = typeof detail === 'string' ? detail : JSON.stringify(detail ?? {}, null, 2)
   // Don't approve an operation whose full details could not be shown.
@@ -25,7 +25,14 @@ export async function approve(req: HarnessRequest, title: string, detail: unknow
     req.emit({ kind: 'status', text: 'Denied: request too large to review in full.' })
     return false
   }
-  return (await req.approve(redact(title, req), redact(description, req))) && !req.signal.aborted
+  const label = redact(title, req)
+  const preview = redact(description, req)
+  // Keep raw secrets out of the approval card, the wire and the database.
+  // Bind redacted exact approvals to their full input. A provider's typed
+  // category or explicit refusal to remember is independent of the preview.
+  if (target === undefined && (label !== title || preview !== description))
+    target = Bun.CryptoHasher.hash('sha256', JSON.stringify([title, description]), 'hex')
+  return (await req.approve(label, preview, target)) && !req.signal.aborted
 }
 
 export class Activities {

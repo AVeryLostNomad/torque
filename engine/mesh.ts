@@ -44,6 +44,10 @@ export class Mesh {
   private ack: string[] = []
   private seen = new Set<string>()
   private pending = new Map<string, Pending>()
+  private receiving = 0
+  get busy() {
+    return this.receiving > 0 || this.pending.size > 0
+  }
   private timer?: ReturnType<typeof setTimeout>
   private lastCatalog = 0
   private savedCatalog = ''
@@ -414,7 +418,10 @@ export class Mesh {
           this.ack.push(item.id)
           if (!this.seen.has(item.id)) {
             this.seen.add(item.id)
-            void this.receive(item).catch((err) => this.hooks.error(String(err)))
+            this.receiving++
+            void this.receive(item)
+              .catch((err) => this.hooks.error(String(err)))
+              .finally(() => this.receiving--)
           }
         }
       } catch (err) {

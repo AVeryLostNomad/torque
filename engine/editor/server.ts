@@ -2,21 +2,29 @@ import { once } from 'node:events'
 import type { Readable, Writable } from 'node:stream'
 import { modelId } from '../agent/loop/controls.ts'
 import { publicSetting } from '../agent/roles.ts'
+import { approvalId, approvalLabels, completeApproval } from '../approvals.ts'
+import type { Profile, Settings } from '../profile.ts'
 import { id } from '../protocol.ts'
 import { check, frames, object, RpcError, type Fields, type Id, type Send } from './protocol.ts'
-import { prompt, workspace, type Session } from './turn.ts'
+import { prompt, workspace, type Permission, type Session } from './turn.ts'
 
-export type Configuration = { env: Record<string, string>; model: string; models: string[] }
-
-type Catalog = {
+type ApprovalProfile = Pick<Profile, 'store' | 'key'> & { settings: Pick<Settings, 'identity' | 'hub' | 'deviceId'> }
+export type Configuration = {
   env: Record<string, string>
+  model: string
+  models: string[]
+  profile?: ApprovalProfile
+  open: () => Promise<ApprovalProfile>
+}
+
+type Catalog = Pick<Configuration, 'env' | 'profile' | 'open'> & {
   ids: Set<string>
   current: string
   availableModels: { modelId: string; name: string }[]
   configOptions(current: string): Fields[]
 }
 
-function catalog({ env, model, models }: Configuration): Catalog {
+function catalog({ env, model, models, profile, open }: Configuration): Catalog {
   const secrets = Object.entries(env)
     .filter(([key, value]) => value && !publicSetting(key))
     .map(([, value]) => value)
@@ -41,7 +49,7 @@ function catalog({ env, model, models }: Configuration): Catalog {
   const configOptions = (currentValue: string) => [
     { type: 'select', id: 'model', category: 'model', name: 'Model', currentValue, options },
   ]
-  return { env, ids, current, availableModels, configOptions }
+  return { env, ids, current, availableModels, configOptions, profile, open }
 }
 
 const initialized = {
@@ -55,15 +63,20 @@ const initialized = {
   },
   authMethods: [],
 }
-const options = [
+const onceOptions = [
   { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
   { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
 ]
 
+type PendingPermission = {
+  respond(response: Fields): void
+  applyGrant?(profile: ApprovalProfile, granted: string): void
+}
+
 class Editor {
   private ready = false
   private readonly sessions = new Map<string, Session>()
-  private readonly permissions = new Map<string, (response: Fields) => void>()
+  private readonly permissions = new Map<string, PendingPermission>()
   private readonly requests = new Map<Id, Promise<void>>()
   private loading?: Promise<Catalog>
   private models?: Catalog
@@ -74,28 +87,69 @@ class Editor {
     private readonly configure: () => Promise<Configuration>
   ) {}
 
-  private permission = (sessionId: string, toolCall: Fields, signal: AbortSignal) => {
+  private permission: Permission = async (sessionId, toolCall, model, signal, target) => {
     signal.throwIfAborted()
+    const { cwd } = this.sessions.get(sessionId)!
+    const catalog = this.models!
+    const { title, rawInput } = toolCall
+    const category = typeof target === 'object' ? target.category : undefined
+    const reusable = target !== false && (target !== undefined || completeApproval(title, rawInput))
+    // The editor's workspace is its project. A category has its own key,
+    // distinct from desktop grants and from any previously approved exact action.
+    const grant = ({ key, settings }: ApprovalProfile) => {
+      const { identity, hub, deviceId } = settings
+      const account = identity?.id ?? 0
+      if (category) return approvalId(key, 'editor', account, hub, deviceId, cwd, category)
+      const input = typeof target === 'string' ? [rawInput, target] : rawInput
+      return approvalId(key, 'editor', account, hub, deviceId, cwd, model, title, input)
+    }
+    const scope = 'editor:approvals'
+    const grantId = reusable && catalog.profile ? grant(catalog.profile) : undefined
+    if (grantId && catalog.profile?.store.get(scope, grantId) === true) return true
     const key = id()
-    const { promise, resolve } = Promise.withResolvers<boolean>()
-    const finish = (allowed: boolean) => {
+    const { promise, resolve } = Promise.withResolvers<'once' | 'always' | false>()
+    const finish = (choice: 'once' | 'always' | false) => {
       clearTimeout(timer)
       signal.removeEventListener('abort', abort)
       this.permissions.delete(key)
-      resolve(allowed && !signal.aborted)
+      resolve(choice)
     }
     const abort = () => finish(false)
     const timer = setTimeout(abort, 300_000)
     signal.addEventListener('abort', abort, { once: true })
-    this.permissions.set(key, (response) => {
+    const respond = (response: Fields) => {
       const outcome = object(response.result) && response.result.outcome
       if (response.jsonrpc !== '2.0' || 'error' in response || 'params' in response || !object(outcome))
         return finish(false)
       if (outcome.outcome === 'cancelled') this.sessions.get(sessionId)?.turn?.controller.abort()
-      else finish(outcome.outcome === 'selected' && outcome.optionId === 'allow-once')
-    })
+      else if (outcome.outcome !== 'selected') finish(false)
+      else if (outcome.optionId === 'allow-once') finish('once')
+      else if (outcome.optionId === 'allow-always' && reusable) finish('always')
+      else finish(false)
+    }
+    const pending: PendingPermission = { respond }
+    if (category) pending.applyGrant = (profile, granted) => {
+      if ((grantId ?? grant(profile)) === granted) finish('once')
+    }
+    this.permissions.set(key, pending)
+    let options = onceOptions
+    if (reusable) {
+      const label = category
+        ? `${approvalLabels[category]} for any model in this workspace`
+        : 'same action, model and workspace'
+      options = [...onceOptions, { optionId: 'allow-always', name: `Approve Always · ${label} on this device`, kind: 'allow_always' }]
+    }
     this.send({ id: key, method: 'session/request_permission', params: { sessionId, toolCall, options } })
-    return promise
+    const choice = await promise
+    if (!choice || signal.aborted) return false
+    if (choice === 'always') {
+      const profile = (catalog.profile ??= await catalog.open())
+      signal.throwIfAborted()
+      const granted = grantId ?? grant(profile)
+      profile.store.put(scope, granted, true)
+      if (category) for (const request of this.permissions.values()) request.applyGrant?.(profile, granted)
+    }
+    return true
   }
 
   private async setup(method: string, params: Fields) {
@@ -229,7 +283,7 @@ class Editor {
       return this.fail(null, new RpcError(-32700, 'Parse error'))
     }
     if (object(message) && !('method' in message) && ('result' in message || 'error' in message)) {
-      if (typeof message.id === 'string') this.permissions.get(message.id)?.(message)
+      if (typeof message.id === 'string') this.permissions.get(message.id)?.respond(message)
       return
     }
     if (

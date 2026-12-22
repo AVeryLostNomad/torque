@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { outsideCheckout } from '../../preview/attachment.ts'
 import { todoText } from '../../todo.ts'
 import type { Inspection } from '../../types.ts'
 import type { DirectRequest, Tool, Toolbox } from '../contracts.ts'
@@ -149,13 +150,20 @@ export function nativeTools(req: DirectRequest): Toolbox {
         ...builtin,
         readOnly: false,
         async run(input) {
-          const { kind, action } = input as { kind?: string; action?: { kind: string } }
-          const needsConsent =
-            builtin.name === 'torque_preview'
-              ? kind === 'web' || kind === 'image'
-              : action && !['inspect', 'snapshot', 'crop'].includes(action.kind)
-          if (needsConsent && !(await req.approve('Control the shared preview?', JSON.stringify(input, null, 2))))
-            throw Error('Preview action declined. Do not retry.')
+          const { kind, value, action } = input as { kind?: string; value?: string; action?: { kind: string } }
+          if (builtin.name === 'torque_preview') {
+            // The host either returns a safe, one-shot temporary image for
+            // outside paths or refuses them. They never start a live share.
+            if (kind === 'image' && typeof value === 'string' && value && !outsideCheckout(req.cwd, value)) {
+              if (!(await req.approve('Show this image in the shared preview?', value, { category: 'image-display' })))
+                throw Error('Preview action declined. Do not retry.')
+            } else if (kind === 'web' && !(await req.approve('Control the shared preview?', JSON.stringify(input, null, 2))))
+              throw Error('Preview action declined. Do not retry.')
+          } else if (action && !['inspect', 'snapshot', 'crop'].includes(action.kind)) {
+            // The active surface can move to another device between identical gestures.
+            if (!(await req.approve('Control the shared preview?', JSON.stringify(input, null, 2), false)))
+              throw Error('Preview action declined. Do not retry.')
+          }
           req.signal.throwIfAborted()
           return builtin.run(input)
         },

@@ -1,6 +1,6 @@
 {
   "name": "torque-workspace",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,6 +10,7 @@
     "start": "bun --env-file=.env.local tools/start-cloud.ts",
     "migrate": "bun --env-file=.env.local tools/migrate.ts",
     "hub": "bun run engine/hub/main.ts",
+    "worker": "bun --no-env-file run engine/main.ts worker",
     "bridge": "bun --no-env-file run engine/main.ts bridge",
     "typecheck": "tsc --noEmit && tsc -p cloud/portal --noEmit",
     "test": "bun test engine",

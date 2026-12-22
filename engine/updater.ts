@@ -294,6 +294,14 @@ export class Updater {
   private running?: Promise<void>
   private ready?: { version: string; staged: string }
   private installing = false
+  private clients: number[] = []
+  get staged() {
+    return !!this.ready
+  }
+  attach(pids: number[]) {
+    this.clients = pids
+    if (this.last) this.options.send(JSON.parse(this.last))
+  }
   private last = ''
   private noted = false
   private timers: ReturnType<typeof setTimeout>[] = []
@@ -469,9 +477,9 @@ export class Updater {
     const reason = target.blocked()
     if (reason) throw new Refusal(reason)
     const dir = join(this.root, `v${ready.version}`)
-    // The window is this engine's parent. Both must be gone before the swap.
+    // The worker's original parent may have exited many windows ago.
     const helper = target.helper({
-      pids: [process.ppid, process.pid],
+      pids: [...this.clients, process.pid],
       staged: ready.staged,
       relaunch,
       log: join(dir, 'install.log'),

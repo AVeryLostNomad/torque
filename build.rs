@@ -1,6 +1,17 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    #[cfg(feature = "hot-reload")]
+    {
+        // dx 0.7 clears this file before every full build, but its fingerprint
+        // invalidation misses Cargo 1.100's new layout. Relink only Torque so
+        // dx can capture fresh linker arguments on restart and manual rebuild.
+        println!("cargo:rerun-if-env-changed=DX_LINK_ARGS_FILE");
+        if let Some(path) = env::var_os("DX_LINK_ARGS_FILE") {
+            println!("cargo:rerun-if-changed={}", PathBuf::from(path).display());
+        }
+    }
+
     if env::var_os("CARGO_CFG_TARGET_OS").as_deref() != Some(std::ffi::OsStr::new("windows")) {
         return;
     }

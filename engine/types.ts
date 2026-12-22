@@ -5,6 +5,10 @@ export type Role = 'owner' | 'editor' | 'viewer'
 // How hard a model should think, lowest first. Each model takes some of them.
 export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type HarnessId = Exclude<Provider, 'omp'>
+// Only adapters that know the operation can assign a category. Display
+// strings, filenames and shell syntax are never permission metadata.
+export type ApprovalCategory = 'file-read' | 'image-display'
+export type ApprovalTarget = string | false | { category: ApprovalCategory }
 // What a model picker shows. `id` is the selector sent back to run a turn.
 // `efforts` are the reasoning levels the model accepts on its harness, lowest
 // first, then the harness's other ways of working (Codex: `ultra`,
@@ -128,9 +132,11 @@ export type HarnessRequest = {
   emit: (event: Activity) => void
   mcp: { command: string; args: string[]; env: Record<string, string> }
   env?: Record<string, string>
-  approve: (title: string, detail: string) => Promise<boolean>
-  // Only the person on the executing device can share a temporary screenshot.
-  confirmPreview?: (path: string) => Promise<boolean>
+  // A category authorizes a class of requests. Otherwise a string binds an
+  // exact action to data not in the preview; false means no stable identity.
+  approve: (title: string, detail: string, target?: ApprovalTarget) => Promise<boolean>
+  // Only a locally initiated turn can preview a structured temporary screenshot.
+  temporaryPreviews?: boolean
 }
 export type Tree = { path: string; branch: string; head: string; detached?: boolean; locked?: boolean }
 export type Change = { path: string; index: string; work: string; from?: string; protected?: boolean }

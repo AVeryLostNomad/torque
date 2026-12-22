@@ -217,9 +217,14 @@ function usable(id: string, row: Record<string, unknown>, e: Endpoint): boolean 
   )
 }
 
+// Reuse the picker’s discovery request. Identical model names can be served
+// with different context limits at different endpoints, especially locally.
+const windows = new Map<string, Map<string, number>>()
+
 async function discover(e: Endpoint): Promise<string[]> {
   const signal = AbortSignal.timeout(loopback(new URL(e.base)) ? 1200 : 4000)
   const ids = new Set<string>()
+  const limits = new Map<string, number>()
   let path = e.api === 'google' ? '/models?pageSize=1000' : '/models'
   const endpoint = e.id === 'opencode' ? { ...e, base: 'https://opencode.ai/inference/v1' } : e
   for (let page = 0; page < 10; page++) {
@@ -237,6 +242,8 @@ async function discover(e: Endpoint): Promise<string[]> {
       const id = e.api === 'google' ? raw.replace(/^models\//, '') : raw
       if (!validModel(id, e.key) || !usable(id, row, e)) continue
       ids.add(id)
+      const limit = Number(row.context_length ?? row.max_model_len ?? row.max_context_length ?? row.inputTokenLimit ?? row.max_input_tokens)
+      if (Number.isSafeInteger(limit) && limit > 0) limits.set(id, limit)
       if (e.id === 'openrouter' && array(row.supported_parameters).includes('reasoning')) reasoners.add(id)
     }
     if (e.api === 'google' && typeof result.nextPageToken === 'string' && result.nextPageToken)
@@ -245,6 +252,8 @@ async function discover(e: Endpoint): Promise<string[]> {
       path = '/models?after_id=' + encodeURIComponent(result.last_id)
     else break
   }
+  if (limits.size) windows.set(e.base, limits)
+  else windows.delete(e.base)
   return [...ids]
 }
 
@@ -312,10 +321,15 @@ export async function listModels(env: Env): Promise<string[]> {
   return ['default', ...models.flat()]
 }
 
-function context(id: string, e: Endpoint): number {
-  if (loopback(new URL(e.base))) return 32_768
-  if (/gemini-|gpt-4\.1|gpt-5\.[45](?!-(mini|nano))/.test(id)) return 1_000_000
-  if (/claude-|gpt-5|^o[134]/.test(id)) return 200_000
+// Shared by resolved API models and offline CLI selectors. Local servers often
+// run with a smaller window than the model family would otherwise suggest.
+export function context(selector: string, e?: Endpoint): number {
+  const advertised = e && windows.get(e.base)?.get(selector)
+  if (advertised) return advertised
+  const id = selector.toLowerCase()
+  if (e ? loopback(new URL(e.base)) : /^(ollama|lm-?studio)\//.test(id)) return 32_768
+  if (/gemini-|gpt-4\.1|gpt-5\.[45](?!-(mini|nano))|\[1m\]$/.test(id)) return 1_000_000
+  if (/claude(?:-|$)|gpt-5|(?:^|\/)o[134]|^(codex|opus|sonnet|haiku)$/.test(id)) return 200_000
   return 128_000
 }
 

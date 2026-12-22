@@ -160,7 +160,7 @@ impl Torque {
     pub(super) fn update_device(&mut self, accepting: bool, cx: &mut Context<Self>) {
         let q = json!({"op":"device","name":self.fields.get("device",cx),"accepting":accepting});
         if accepting && !self.workspace.hardware.accepting {
-            self.prompt("Allow remote execution?","Your other signed-in devices can start agents and copy Git changes on this computer. Only enable this on a trusted hub and computer.","Allow",q,cx)
+            self.prompt("Allow remote execution?","Your other signed-in devices can start agents and copy Git changes on this computer, even after you quit the UI. Only enable this on a trusted hub and computer.","Allow",q,cx)
         } else {
             self.issue(q, cx)
         }
@@ -285,7 +285,7 @@ impl Torque {
                 panel=panel.child(section("This device")).child(row().gap(px(6.)).child(div().flex_1().child(self.fields.input("device"))).child(button("save-device","Save","check").on_click(cx.listener(|this,_,_,cx|this.update_device(this.workspace.hardware.accepting,cx)))))
                     .child(dim("Use this name after @ in a message to route a turn here."))
                     .child(option("remote-access","Allow remote execution",if hardware.accepting{"square-check"}else{"square"},hardware.accepting).on_click(cx.listener(|this,_,_,cx|this.update_device(!this.workspace.hardware.accepting,cx))))
-                    .child(dim("Only devices signed in to your account can request execution. Other project members can follow the conversation."));
+                    .child(dim("Your signed-in devices can send work here even after you quit the UI. Other project members can follow the conversation."));
                 if !self.workspace.connected {
                     panel = panel.child(
                         button("setup-sync", "Connect a collaboration hub", "network").on_click(
@@ -1404,7 +1404,7 @@ impl Torque {
             Some("installing") => "Installing…".to_owned(),
             Some("failed") => release.map(|r| r.message.clone()).unwrap_or_default(),
             _ if self.busy("checkUpdate") => "Checking…".to_owned(),
-            _ => "Updates download in the background and install when you restart.".to_owned(),
+            _ => "Updates install when you restart or quit with no active work.".to_owned(),
         };
         panel
             .child(
@@ -1463,7 +1463,7 @@ impl Torque {
             .child(
                 option(
                     "approvals-ask",
-                    "Ask before every command",
+                    "Ask before running commands",
                     "hand",
                     !auto,
                 )
@@ -1472,20 +1472,46 @@ impl Torque {
                 })),
             )
             .child(dim(if !auto {
-                "Every command an agent wants to run waits for you.".to_owned()
+                "Approve Always covers a whole category for file reads or image previews in this project. Commands still match their exact arguments.".to_owned()
             } else if guard.is_empty() {
-                "Auto mode needs a model to check commands and none is connected, so every command still waits for you. Connect a provider, or set the guard model under Providers › Model roles.".to_owned()
+                "Without a reviewer, Torque asks about actions you haven’t approved. Connect a provider or set the guard model under Providers › Model roles.".to_owned()
             } else {
                 format!("{guard} reads each command before it runs. Routine work goes ahead; anything alarming stops and shows you why, with a Run anyway button. Change the model under Providers › Model roles › guard.")
             }))
+            .when(self.workspace.has_approvals, |panel| {
+                panel.child(
+                    button("forget-approvals", "Forget saved approvals for this project", "rotate-ccw")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.issue(json!({"op":"clearApprovals","project":this.workspace.project}), cx)
+                        })),
+                )
+            })
             .child(rule())
             .map(|panel| self.notification_settings(panel, w, cx))
+            .child(rule())
+            .child(heading("Background worker"))
+            .child(dim(format!(
+                "Worker {} keeps agents, commands and previews running even after you quit the UI. Reopen Torque to pick up where you left off.",
+                self.worker
+            )))
+            .child(
+                button("stop-worker", "Stop worker and quit", "square")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.prompt(
+                            "Stop the background worker?",
+                            "This cancels agents, commands and previews on this device and closes Torque. To keep work running, cancel and quit the UI instead.",
+                            "Stop worker and quit",
+                            json!({"op":"stopWorker"}),
+                            cx,
+                        )
+                    })),
+            )
             .child(rule())
             .child(heading("When the window closes"))
             .child(
                 option(
                     "stay-running",
-                    "Keep Torque running in the tray",
+                    "Keep the UI in the tray",
                     if stay && tray {
                         "square-check"
                     } else {
@@ -1503,9 +1529,9 @@ impl Torque {
                 }),
             )
             .child(dim(if tray {
-                "Closing the window keeps this device awake for work sent from your other devices. Open it again from the tray icon; quit from there or with the Quit shortcut."
+                "Close the window to hide it. Use the tray icon to reopen it or quit the UI."
             } else {
-                "No tray is available here, so closing the window quits Torque."
+                "No tray is available here. Closing the window quits the UI, not the worker."
             }))
     }
 }

@@ -19,6 +19,7 @@ enum Command {
     Terminal,
     New,
     Clear,
+    ClearDraft,
     Attach,
     Sidebar,
 }
@@ -107,9 +108,21 @@ const COMMANDS: &[Shortcut] = &[
     ("/new", "New conversation", "plus", Command::New),
     (
         "/clear",
-        "Clear draft and attachments",
+        "Save in History and clear the conversation",
         "eraser",
         Command::Clear,
+    ),
+    (
+        "/clear draft",
+        "Clear unsent text and attachments only",
+        "eraser",
+        Command::ClearDraft,
+    ),
+    (
+        "/history",
+        "View and restore saved conversations",
+        "clock",
+        Command::Panel(Panel::History),
     ),
     (
         "/settings",
@@ -714,7 +727,7 @@ impl Composer {
                 let id = atom.id.clone();
                 let _ = viewer.update(cx, |this, cx| {
                     if let Some(photo) = this.composer.pictures.get(id.as_ref()) {
-                        this.zoom = Some(photo.clone());
+                        this.zoom = Some(image_viewer::Viewer::new(photo.clone()));
                         cx.notify()
                     }
                 });
@@ -923,7 +936,7 @@ impl Torque {
         cx: &mut Context<Self>,
     ) {
         self.popup = Popup::None;
-        let clear = matches!(action, Command::Clear);
+        let clear = matches!(action, Command::ClearDraft);
         self.composer.field.update(cx, |field, cx| {
             let text = field.text().to_owned();
             let end = field.cursor();
@@ -968,7 +981,8 @@ impl Torque {
                     self.toggle_dock(w, cx)
                 }
             }
-            Command::Clear => self.composer.pictures.clear(),
+            Command::Clear => self.change_history(None, cx),
+            Command::ClearDraft => self.composer.pictures.clear(),
             Command::New => self.issue(json!({"op":"new"}), cx),
             Command::Attach => self.choose_path("attach", w, cx),
             Command::Sidebar => self.toggle_slim(cx),
@@ -1241,11 +1255,19 @@ impl Torque {
     fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let field = self.composer.field.read(cx);
         let command = field.text().trim();
-        if let Some(shortcut) = COMMANDS.iter().find(|(name, _, _, action)| {
-            !matches!(action, Command::Prefix)
-                && (*name == command || *name == "/clear" && command == "/clear draft")
-        }) {
+        if let Some(shortcut) = COMMANDS
+            .iter()
+            .find(|(name, _, _, action)| !matches!(action, Command::Prefix) && *name == command)
+        {
             return self.run_command(shortcut, w, cx);
+        }
+        if self.editing_history() {
+            self.notify(
+                "Wait for the conversation to update before sending.",
+                true,
+                cx,
+            );
+            return;
         }
         if self.composer.submitted.is_some() || command.is_empty() {
             return;

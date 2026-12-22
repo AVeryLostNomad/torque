@@ -23,11 +23,6 @@ impl Bridge {
         } else if cfg!(debug_assertions) {
             let mut dev = Command::new("bun");
             dev.arg("--no-env-file");
-            // `npm run dev` asks for an engine that restarts when its source
-            // is saved. The pipes to this window survive the restart.
-            if env::var_os("TORQUE_DEV_WATCH").is_some() {
-                dev.arg("--watch").arg("--no-clear-screen");
-            }
             dev.arg("run")
                 .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("engine/main.ts"));
             dev
@@ -39,12 +34,14 @@ impl Bridge {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
+        // Only the relay belongs to this window. The worker outlives both.
         let mut child = cmd
             .arg("bridge")
+            .arg(std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .context("Could not start Torque’s local engine")?;
+            .context("Could not connect to Torque’s background worker")?;
         let stdout = child.stdout.take().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -61,7 +58,7 @@ impl Bridge {
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut line = Vec::new();
-            let mut fatal = false;
+            let mut expected = false;
             while let Ok(n) = reader.read_until(b'\n', &mut line) {
                 if n == 0 {
                     break;
@@ -71,16 +68,16 @@ impl Bridge {
                         message: format!("Invalid engine event: {err}"),
                         op: None,
                     });
-                fatal |= matches!(event, Event::Fatal { .. });
+                expected |= matches!(event, Event::Fatal { .. } | Event::Quit | Event::Restart);
                 if events.send_blocking(event).is_err() {
                     break;
                 }
                 line.clear();
             }
             let _ = child.wait();
-            if !fatal {
+            if !expected {
                 let _ = events.send_blocking(Event::Fatal {
-                    message: "The local engine stopped. Reopen Torque to reconnect.".into(),
+                    message: "Worker disconnected. Reopen Torque to reconnect.".into(),
                 });
             }
         });

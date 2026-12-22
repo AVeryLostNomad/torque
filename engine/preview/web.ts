@@ -73,7 +73,7 @@ type Details = { result: { value?: { selector: string; text: string } } }
 
 export async function webSource(value: string, signal: AbortSignal) {
   const url = loopback(value)
-  const { call, loaded, close } = await launch(url, signal)
+  const { call, loaded, pageUrl, close } = await launch(url, signal)
   try {
     await call('Page.enable')
     await call('Page.setInterceptFileChooserDialog', { enabled: true })
@@ -158,5 +158,5 @@ export async function webSource(value: string, signal: AbortSignal) {
     } else throw new Error('Unsupported browser interaction')
     return { text: action.kind }
   }
-  return { capture, interact, close }
+  return { capture, interact, pageUrl, close }
 }

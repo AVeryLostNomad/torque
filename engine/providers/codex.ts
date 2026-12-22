@@ -1,60 +1,10 @@
-import { realpath } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { entryStat, hasPrivateKey, projectRoot, sensitive, validate, workingFile } from '../git/files.ts'
-import { MiB } from '../git/process.ts'
-import { privatePath } from '../git/safety.ts'
-import { picture } from '../preview/picture.ts'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import { chatImage, imageFile } from '../preview/attachment.ts'
 import type { HarnessRequest, ModelRow } from '../types.ts'
 import { Activities, approve } from './activity.ts'
 import { effort } from '../protocol.ts'
 import { bounded, harnessEnv, modelRow, type Frame, type Protocol } from './process.ts'
-
-// Only structured Codex items can name a file. Check the relative name before
-// touching it: even realpath on an untrusted UNC path can contact a server.
-function childPath(base: string, resolved: string, target: string) {
-  // The CLI can report the canonical spelling of cwd (e.g. /private/var on macOS).
-  for (const dir of [base, resolved]) {
-    const path = relative(dir, target)
-    if (path && path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path))
-      return path.split(sep).join('/')
-  }
-}
-
-async function imageFile(dir: string, name: unknown, confirm?: HarnessRequest['confirmPreview']) {
-  if (typeof name !== 'string' || !name || name.length > 4096 || /^[/\\]{2}/.test(name)) return
-  const target = resolve(dir, name)
-  let root = await projectRoot(dir)
-  let path = childPath(dir, root, target)
-  if (!path) {
-    // Browser screenshots are often in /tmp. Never probe a provider-supplied
-    // outside path before consent, and never let automatic approvals opt in.
-    if (!confirm || !isAbsolute(name) || !/\.(png|jpe?g|webp|gif)$/i.test(target) || name.split(/[/\\]/).includes('..'))
-      return
-    for (const base of process.platform === 'win32' ? [tmpdir()] : [tmpdir(), '/tmp']) {
-      root = await realpath(base)
-      path = childPath(base, root, target)
-      if (path) break
-    }
-    if (!path || sensitive(path) || privatePath(path)) return
-    validate(path)
-    // A declined share is not a decoding error or a failed Codex tool call.
-    if (!(await confirm(target))) return null
-  } else if (sensitive(path) || privatePath(path)) return
-  // Checkout reads reject traversal, Git metadata, symlinks and special files.
-  const stat = await entryStat(root, path)
-  if (!stat?.isFile() || stat.nlink !== 1) return
-  const { buffer } = await workingFile(root, path, 10 * MiB)
-  if (!hasPrivateKey(buffer)) return buffer
-}
-
-async function viewedImage(item: Frame, req: HarnessRequest) {
-  const bytes = await imageFile(req.cwd, item.path, req.confirmPreview)
-  if (bytes === null) return null
-  // The log may be shared. Render a bounded preview instead of uploading the
-  // source file, which could include EXIF or unrelated bytes after the image.
-  if (bytes && !req.signal.aborted) return picture(bytes, true)
-}
 
 async function generatedImage(item: Frame, req: HarnessRequest, events: Activities) {
   if (item.result && events.image(item.result, undefined, item.id)) return true
@@ -69,28 +19,80 @@ async function generatedImage(item: Frame, req: HarnessRequest, events: Activiti
   return false
 }
 
-async function permission(method: string, p: Frame, req: HarnessRequest) {
+async function permission(method: string, params: Frame, req: HarnessRequest) {
+  // Do not include transport IDs in the action, or strip anything nested
+  // inside an actual command, patch, MCP schema or permission description.
+  const { threadId, turnId, itemId, approvalId, ...p } = params ?? {}
   switch (method) {
     case 'item/commandExecution/requestApproval':
     case 'item/fileChange/requestApproval': {
+      // A Torque grant never authorizes a provider session or policy change.
+      if (Array.isArray(p.availableDecisions) && !p.availableDecisions.includes('accept'))
+        return { decision: p.availableDecisions.includes('decline') ? 'decline' : 'cancel' }
       const title = method.includes('fileChange') ? 'Allow file changes?' : 'Allow command?'
-      return { decision: (await approve(req, title, p)) ? 'accept' : 'decline' }
+      const identified = method.includes('fileChange') ? !!p.changes?.length : !!p.command || !!p.networkApprovalContext
+      return { decision: (await approve(req, title, p, identified ? undefined : false)) ? 'accept' : 'decline' }
     }
-    case 'item/permissions/requestApproval':
-      return {
-        permissions: (await approve(req, 'Grant permissions for this turn?', p)) ? p.permissions : {},
-        scope: 'turn',
-      }
+    case 'item/permissions/requestApproval': {
+      const allowed = await approve(
+        req,
+        'Grant permissions for this turn?',
+        p,
+        readOnlyPermissions(p.permissions) ? { category: 'file-read' } : undefined
+      )
+      return { permissions: allowed ? p.permissions : {}, scope: 'turn' }
+    }
     case 'mcpServer/elicitation/request': {
       const accepted =
         p.mode === 'form' &&
         !p.requestedSchema?.required?.length &&
-        (await approve(req, `Allow request from ${p.serverName}?`, p.message))
+        (await approve(req, `Allow request from ${p.serverName}?`, p))
       return { action: accepted ? 'accept' : 'decline', content: accepted ? {} : null, _meta: null }
     }
     case 'item/tool/requestUserInput':
       req.emit({ kind: 'status', text: (p.questions || []).map((q: Frame) => q.question).join('\n') })
       return { answers: {} }
+  }
+}
+
+// The whole profile is granted together. Allow only Codex's legacy read
+// lists and structured read entries, never extra or future permissions.
+function readOnlyPermissions(profile: Frame) {
+  if (!profile?.fileSystem || Object.keys(profile).some((key) => key !== 'fileSystem' && key !== 'network')) return false
+  const { fileSystem, network } = profile
+  if (network != null) {
+    if (typeof network !== 'object' || Array.isArray(network) || Object.keys(network).some((key) => key !== 'enabled'))
+      return false
+    if (network.enabled != null && network.enabled !== false) return false
+  }
+  for (const key in fileSystem) {
+    if (key !== 'read' && key !== 'write' && key !== 'entries' && key !== 'globScanMaxDepth') return false
+  }
+  const { read, write, entries, globScanMaxDepth } = fileSystem
+  if (globScanMaxDepth != null && (!Number.isInteger(globScanMaxDepth) || globScanMaxDepth < 1)) return false
+  if (write != null && (!Array.isArray(write) || write.length)) return false
+  if (read != null && (!Array.isArray(read) || !read.every((path) => typeof path === 'string' && path))) return false
+  if (entries != null && (!Array.isArray(entries) || !entries.every(readEntry))) return false
+  return !!read?.length || !!entries?.length
+}
+
+function readEntry(entry: Frame) {
+  if (entry?.access !== 'read' || Object.keys(entry).some((key) => key !== 'path' && key !== 'access')) return false
+  const path = entry.path
+  if (!path || Object.keys(path).length !== 2) return false
+  switch (path.type) {
+    case 'path':
+      return typeof path.path === 'string' && !!path.path
+    case 'glob_pattern':
+      return typeof path.pattern === 'string' && !!path.pattern
+    case 'special': {
+      const { value } = path
+      return typeof value?.kind === 'string' && Object.keys(value).every((key) =>
+        key === 'kind' || ((key === 'path' || key === 'subpath') && (value[key] == null || typeof value[key] === 'string'))
+      )
+    }
+    default:
+      return false
   }
 }
 
@@ -198,7 +200,9 @@ export function codex(req?: HarnessRequest): Protocol {
       }
       if (error) throw new Error(error.message)
       if (id != null && method) {
-        const details = method === 'item/fileChange/requestApproval' ? { ...p, changes: changes.get(p.itemId) } : p
+        const details = method === 'item/fileChange/requestApproval'
+          ? { ...p, changes: p.changes ?? changes.get(p.itemId) }
+          : p
         const answer = req && (await permission(method, details, req))
         send(answer ? { id, result: answer } : { id, error: { code: -32601, message: 'Unsupported host request' } })
         return
@@ -326,12 +330,9 @@ export function codex(req?: HarnessRequest): Protocol {
             events.result(item.id, item.error?.message || item.failure || 'Image view failed', true)
             break
           }
-          const image = await viewedImage(item, req).catch(() => undefined)
+          const image = await chatImage(req.cwd, item.path, req.temporaryPreviews, req.signal).catch(() => undefined)
           if (req.signal.aborted) break
-          if (image === null) {
-            events.result(item.id, 'Viewed image')
-            req.emit({ kind: 'status', text: 'Preview not shared.' })
-          } else if (!image) {
+          if (!image) {
             events.result(
               item.id,
               'Preview unavailable. Choose a readable image in this checkout (up to 10 MiB and 40 megapixels).',

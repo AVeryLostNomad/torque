@@ -86,26 +86,28 @@ export function configurePath() {
   ].join(delimiter)
 }
 
+const credential = { service: 'dev.trytorque.desktop', name: `workspace-${profileKey(dataDir)}` }
+export async function localKey() {
+  return process.env.TORQUE_LOCAL_KEY || Bun.secrets.get(credential)
+}
+
 export type Profile = { directory: string; key: Buffer; store: Store; settings: Settings; hardware: Hardware }
 export async function profile(): Promise<Profile> {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   const file = join(dataDir, 'desktop.sqlite')
-  const credential = { service: 'dev.trytorque.desktop', name: `workspace-${profileKey(dataDir)}` }
-  let encoded = process.env.TORQUE_LOCAL_KEY
+  const reading = localKey()
   delete process.env.TORQUE_LOCAL_KEY
   delete process.env.TORQUE_HUB_KEY
   // A development checkout may contain the production hub's Neon variables.
   for (const key of Object.keys(process.env))
     if (/^(?:DATABASE_URL(?:_UNPOOLED)?|NEON_.*|TORQUE_DATABASE_.*|CLOUDFLARE_API_TOKEN)$/i.test(key))
       delete process.env[key]
+  let encoded = await reading
   if (!encoded) {
-    encoded = (await Bun.secrets.get(credential)) ?? undefined
-    if (!encoded) {
-      if (existsSync(file))
-        throw Error('The Torque key is missing from your credential store. Restore it to reopen this profile.')
-      encoded = randomBytes(32).toString('base64')
-      await Bun.secrets.set({ ...credential, value: encoded, persist: 'local' })
-    }
+    if (existsSync(file))
+      throw Error('The Torque key is missing from your credential store. Restore it to reopen this profile.')
+    encoded = randomBytes(32).toString('base64')
+    await Bun.secrets.set({ ...credential, value: encoded, persist: 'local' })
   }
   const key = keyBytes(encoded)
   const store = new Store(file, key)

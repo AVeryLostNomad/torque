@@ -12,12 +12,24 @@ type Feed = {
   target: PreviewTarget
   abort: AbortController
   last?: Picture
+  url?: string
   session?: { interact(action: Interaction): Promise<Inspection>; close(): Promise<void> }
   sending: boolean
   lastSent?: Picture
   timer?: ReturnType<typeof setInterval>
 }
-type Job = { room: Room; thread: string; abort: AbortController; source: string; output: string; exit?: number }
+type Job = {
+  room: Room
+  thread: string
+  abort: AbortController
+  source: string
+  device: string
+  tag: string
+  cwd: string
+  output: string
+  exit?: number
+  done?: Promise<ScriptResult>
+}
 // `tag` is the caller's own label for the job, sent back with it. `exited`
 // hears the exit code once the job has ended.
 type RunOptions = { shell?: actions.Shell; signal?: AbortSignal; tag?: string; exited?: (code: number) => void }
@@ -29,6 +41,21 @@ export class Outputs {
     private mesh: Mesh,
     private send: Broadcast
   ) {}
+  get busy() {
+    if (this.feeds.size) return true
+    for (const job of this.jobs.values()) if (job.exit === undefined) return true
+    return false
+  }
+  private describe(id: string, { room, thread, source, device, tag, cwd }: Job) {
+    return { id, project: room.project.id, thread, source, device, tag, cwd }
+  }
+  replay() {
+    for (const [id, job] of this.jobs)
+      this.send('job', { ...this.describe(id, job), restored: true, text: job.output, exit: job.exit })
+    const room = this.mesh.active
+    const feed = room && this.feeds.get(room.selected)
+    if (feed?.session) this.send('previewStarted', { thread: feed.thread, label: feed.target.label || feed.target.value })
+  }
   private here(room: Room, thread: string) {
     return this.mesh.active === room && room.selected === thread
   }
@@ -61,6 +88,9 @@ export class Outputs {
     if (this.mesh.watching && feed.last && this.here(feed.room, feed.thread))
       this.send('frame', {
         image: feed.last,
+        // Keep this local. Explicit null means no link (native capture or
+        // blocked navigation); older workers sent only a display label.
+        url: feed.url ?? null,
         label: feed.target.label || feed.target.value,
         device: this.mesh.actor.deviceId,
         thread: feed.thread,
@@ -93,9 +123,10 @@ export class Outputs {
       const session = await preview.open(
         target,
         cwd,
-        (image) => {
+        (image, url) => {
           if (feed.abort.signal.aborted) return
           feed.last = image
+          feed.url = url
           this.render(feed)
         },
         failed,
@@ -164,10 +195,10 @@ export class Outputs {
   // after the device it runs on.
   private open(room: Room, thread: string, source: string, device: string, tag = '', cwd = '') {
     const key = id()
-    const job: Job = { room, thread, source, output: '', abort: new AbortController() }
+    const job: Job = { room, thread, source, device, tag, cwd, output: '', abort: new AbortController() }
     for (const [old, past] of this.jobs) if (this.jobs.size >= 12 && past.exit !== undefined) this.jobs.delete(old)
     this.jobs.set(key, job)
-    this.send('job', { id: key, project: room.project.id, thread, source, device, tag, cwd })
+    this.send('job', this.describe(key, job))
     const append = (text: string) => {
       job.output = (job.output + text).slice(-180_000)
       this.send('terminal', { id: key, text })
@@ -182,7 +213,7 @@ export class Outputs {
       // A preview is shared with a conversation; the draft has none.
       if (thread) this.detect(room, thread, cwd, job.output.slice(-1024))
     }
-    const done = actions
+    const done = job.done = actions
       .run(source, cwd, output, signal, options.shell, { GIT_CEILING_DIRECTORIES: dirname(cwd) }, { root: cwd })
       .then(
         (code) => code,
@@ -193,6 +224,7 @@ export class Outputs {
       )
       .then((code): ScriptResult => {
         job.exit = code
+        job.done = undefined
         this.send('jobExit', { id: key, code })
         options.exited?.(code)
         return { code, output: job.output.slice(-40_000) }
@@ -252,7 +284,12 @@ export class Outputs {
     }
   }
   async close() {
-    for (const job of this.jobs.values()) job.abort.abort()
-    await Promise.allSettled([...this.feeds.keys()].map((thread) => this.stop(thread)))
+    const closing: Promise<unknown>[] = []
+    for (const job of this.jobs.values()) {
+      job.abort.abort()
+      if (job.done) closing.push(job.done)
+    }
+    for (const thread of this.feeds.keys()) closing.push(this.stop(thread))
+    await Promise.allSettled(closing)
   }
 }

@@ -265,10 +265,10 @@ export class Usage {
     this.publish()
     this.refresh(provider)
   }
-  private publish() {
+  publish(force = false) {
     const harnesses = [...this.slots.values()].flatMap((slot) => slot.usage ?? [])
     const next = JSON.stringify(harnesses)
-    if (next === this.sent) return
+    if (!force && next === this.sent) return
     this.sent = next
     this.send(harnesses)
   }
